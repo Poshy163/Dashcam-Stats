@@ -156,14 +156,25 @@ class Metrics:
             "since": self.started_at,
             "uptime_s": round(time.time() - self.started_at, 1),
             "routes": routes,
+            # Two windows, named, because they answer different questions: is the loop
+            # stalling *now* (the last ten minutes of samples), and has it ever stalled
+            # since start. One unlabelled block mixing them made an overnight worst case
+            # read as current.
             "event_loop": {
                 "interval_ms": _ms(LAG_INTERVAL_S),
-                "samples": len(lag),
-                "p50_ms": _ms(_percentile(lag, 0.50)),
-                "p95_ms": _ms(_percentile(lag, 0.95)),
-                "p99_ms": _ms(_percentile(lag, 0.99)),
-                "max_ms": _ms(self.lag_max_s),
-                "stalls_over_100ms": self.lag_stalls,
+                "recent": {
+                    "window_s": round(len(lag) * LAG_INTERVAL_S),
+                    "samples": len(lag),
+                    "p50_ms": _ms(_percentile(lag, 0.50)),
+                    "p95_ms": _ms(_percentile(lag, 0.95)),
+                    "p99_ms": _ms(_percentile(lag, 0.99)),
+                    "max_ms": _ms(lag[-1] if lag else 0.0),
+                    "stalls_over_100ms": sum(1 for value in lag if value >= LAG_STALL_S),
+                },
+                "since_start": {
+                    "max_ms": _ms(self.lag_max_s),
+                    "stalls_over_100ms": self.lag_stalls,
+                },
             },
             "database": {
                 "lock_retries": self.lock_retries,

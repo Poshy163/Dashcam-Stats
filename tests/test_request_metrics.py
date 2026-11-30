@@ -115,6 +115,24 @@ async def test_event_loop_watch_records_a_blocked_loop():
             await watcher
 
     loop = get_metrics().describe()["event_loop"]
-    assert loop["samples"] >= 2
-    assert loop["max_ms"] >= 100
-    assert loop["stalls_over_100ms"] >= 1
+    assert loop["recent"]["samples"] >= 2
+    assert loop["recent"]["max_ms"] >= 100
+    assert loop["recent"]["stalls_over_100ms"] >= 1
+    assert loop["since_start"]["max_ms"] == loop["recent"]["max_ms"]
+    assert loop["since_start"]["stalls_over_100ms"] == loop["recent"]["stalls_over_100ms"]
+
+
+def test_recent_loop_lag_forgets_what_the_window_has_dropped():
+    """An old stall must leave the recent window while staying in the since-start totals."""
+    from app.core.metrics import LAG_SAMPLES
+
+    metrics = get_metrics()
+    metrics.record_lag(2.5)
+    for _ in range(LAG_SAMPLES):
+        metrics.record_lag(0.001)
+
+    loop = metrics.describe()["event_loop"]
+    assert loop["recent"]["max_ms"] < 100
+    assert loop["recent"]["stalls_over_100ms"] == 0
+    assert loop["since_start"]["max_ms"] == 2500.0
+    assert loop["since_start"]["stalls_over_100ms"] == 1

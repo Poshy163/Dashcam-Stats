@@ -187,17 +187,21 @@ def report(results: list[Result], bursts: list[Burst], metrics: dict | None) -> 
             )
     if metrics:
         loop, database = metrics.get("event_loop", {}), metrics.get("database", {})
+        recent, overall = loop.get("recent", {}), loop.get("since_start", {})
         # No samples means the watchdog is not running (a server started without its
         # lifespan), not a loop that never lags -- say so rather than print a zero.
         lag = (
-            f"event-loop lag p95 {loop.get('p95_ms')} ms, max {loop.get('max_ms')} ms, "
-            f"{loop.get('stalls_over_100ms')} stalls over 100 ms"
-            if loop.get("samples")
+            f"event-loop lag over the last {recent.get('window_s')} s: "
+            f"p95 {recent.get('p95_ms')} ms, max {recent.get('max_ms')} ms, "
+            f"{recent.get('stalls_over_100ms')} stalls over 100 ms "
+            f"(since start: max {overall.get('max_ms')} ms, "
+            f"{overall.get('stalls_over_100ms')} stalls)"
+            if recent.get("samples")
             else "event-loop lag not sampled (watchdog not running)"
         )
         lines += [
             "",
-            f"Server since start ({metrics.get('uptime_s', 0):,.0f} s): {lag}; "
+            f"Server up {metrics.get('uptime_s', 0):,.0f} s. {lag}. Since start: "
             f"database lock retries {database.get('lock_retries')}, "
             f"failures {database.get('lock_failures')}.",
         ]

@@ -420,8 +420,8 @@ and summarise takes 0.5 s.
 
 ## 10. Phase 0–1 results (30 November 2026)
 
-Branch `perf/phase-0-1`. Not yet deployed. The live check (run `tools/api_bench.py` against
-the deployed container) is still to do.
+Commit `c4259c3`, pushed to `main` and deployed on 30 November. The live check is below
+under "Live check".
 
 ### What changed
 
@@ -460,6 +460,42 @@ pages, page sizes, every filter and their combinations. Over HTTP, the full
 110 ms warm before and after. Tests: 4,317 passed, 186 skipped. The new guard test in
 `tests/test_vehicle_list_queries.py` fails on the old query.
 
+### Live check (1 December)
+
+On the live server at revision `c4259c3`, migration 0036, 10.7 h after the restart. All
+four workers were running detection throughout. The "before" figures (§2.2) were taken
+with the queue idle, so these comparisons favour the old code. "First" here means the
+first request of this check, not the first after a restart.
+
+| Request | Before (idle) first / warm | After (4 workers busy) first / warm |
+| --- | ---: | ---: |
+| `/api/vehicles` | 11,580 / ~1,000 ms (25,315 ms while a backup ran) | **433 / 333 ms** |
+| page 40 | not measured | 330 / 334 ms |
+| `class_label=truck` | not measured | 172 / 111 ms |
+| `has_plate=true` | not measured | 2,237 / 216 ms |
+| `has_plate=false` | not measured | 825 / 694 ms |
+| `date_from=2026-11-01` | not measured | 206 / 247 ms |
+
+Everything else in §2.2 was under 260 ms warm while the workers were busy. The slowest
+were `/api/plates` (258 ms; 125–216 ms idle), `/api/plates/quality` (251 ms) and
+`/api/telemetry/quality` (186 ms). Every response now carries `Server-Timing`, including
+refused and `/health` requests.
+
+`/api/system/metrics` at 10.7 h:
+
+* **Database lock retries: 0, failures: 0.** The write-lock workarounds of §3 were not
+  needed once in that time.
+* **Event loop: 76 stalls over 100 ms since start, the worst 2.6 s.** `/health` (1,273
+  checks) had a p99 of 15 ms but a worst case of 1.5 s. Those stalls are what every
+  request and ingest heartbeat waits behind (§3, point 1). Some of the recent ones were
+  caused by this check's own 20-request bursts, so only the since-start totals are quoted.
+* **Bursts with the workers busy:** 20 parallel `/api/plates` took 2.8 s (2.1 s idle
+  before), `/api/status` 0.8 s and `/api/journeys` 0.6 s.
+
+The first version of `/api/system/metrics` reported the event-loop percentiles over the last
+ten minutes but the maximum and stall count since start, in one unlabelled block. The
+follow-up commit splits them into `recent` and `since_start`.
+
 ### What is left
 
 * **Deep pages are still slow.** Page 2,000 of 23,675 takes about 450 ms and the last page
@@ -468,7 +504,10 @@ pages, page sizes, every filter and their combinations. Over HTTP, the full
   it is not part of this change.
 * **`has_plate=true` is still 2.8 s cold.** It reads the 16k plated sightings by primary
   key, scattered across the table. It is 131 ms warm.
-* **Concurrency (§2.3) is unchanged,** and this phase was never going to change it.
+* **Concurrency (§2.3) is unchanged,** and this phase was never going to change it. The
+  live stall counts above are the first measured case for Phase 2. With zero lock retries
+  over 10.7 h, the single-writer limit (§3, point 2) has not bitten since the deploy; Phase 3
+  should cite fresh lock-retry numbers taken during a busy ingest before it goes ahead.
 * **Exit criterion.** Phase 1 asked for no GET over 300 ms warm or 1 s cold.
   `/api/vehicles` meets the warm half (177 ms) and misses the cold half by a little
   (1.2 s, down from 10 s). Everything else in §2.2 already met it.
