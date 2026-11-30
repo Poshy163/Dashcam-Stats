@@ -36,6 +36,7 @@ from app.ingest import (
     puller,
     radio_coordinator,
     radios,
+    sleep_policy,
     temperature_capture,
     unit_logs,
     wifi_startup,
@@ -137,6 +138,7 @@ class IngestPoller:
         await carplay_timing.shutdown()
         await temperature_capture.shutdown()
         await wifi_startup.shutdown()
+        await sleep_policy.shutdown()
         await band.shutdown()
         log.info("ingest poller stopped")
 
@@ -183,6 +185,29 @@ class IngestPoller:
                 self._idle_since = time.monotonic()
 
         task.add_done_callback(completed)
+
+    def _wants_another_pass(self, status) -> bool:
+        """Whether to start another pull at the unit already here, asked once per tick.
+
+        A sleep request in flight owns the next few seconds: a pass started now would quiet
+        the radios the vendor is about to save for the next drive.
+        """
+        return self._was_online and not sleep_policy.busy() and self._should_drain_again(status)
+
+    def _visit_complete(self, status) -> bool:
+        """Whether this visit has copied everything it will while the car stays parked.
+
+        A pass that found nothing proves the card drained. Otherwise the visit's pass
+        allowance -- the arrival backup and the pass for the drive's tail -- is spent, and
+        what the camera adds from here is the parked car. PARTIAL, ERROR and CANCELLED are
+        never complete: footage is still owed, or somebody stopped it.
+        """
+        if not self._was_online or status.running:
+            return False
+        if status.state is RunState.IDLE:
+            return True
+        limit = self._max_backups_per_visit()
+        return status.state is RunState.OK and bool(limit) and self._backups_this_visit >= limit
 
     def _should_drain_again(self, status) -> bool:
         """Whether to start another pull at a unit that is already here.
@@ -501,7 +526,7 @@ class IngestPoller:
                 # and returns False. Calling it here *and* at the branch below meant the
                 # empty-card re-check could never actually start a pull -- the unit was
                 # re-probed every thirty seconds forever and nothing was ever fetched.
-                drain_again = self._was_online and self._should_drain_again(status)
+                drain_again = self._wants_another_pass(status)
                 # Healthy results wait here for their normal re-drain clock. ERROR waits
                 # here for its bounded retry clock (or permanently once that visit's retry
                 # budget is exhausted), instead of reconnecting ADB on every poll tick.
@@ -522,6 +547,9 @@ class IngestPoller:
                     temperature_capture.on_unit_present(self._address())
                     wifi_startup.on_unit_present(self._address())
                     band.on_unit_present(self._address())
+                    sleep_policy.on_unit_present(
+                        self._address(), visit_complete=self._visit_complete(status)
+                    )
                     await asyncio.sleep(self._online_interval())
                     continue
 
@@ -655,6 +683,9 @@ class IngestPoller:
                     temperature_capture.on_unit_present(info.address)
                     wifi_startup.on_unit_present(info.address)
                     band.on_unit_present(info.address)
+                    sleep_policy.on_unit_present(
+                        info.address, visit_complete=self._visit_complete(status)
+                    )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

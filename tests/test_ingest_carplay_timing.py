@@ -141,6 +141,9 @@ async def test_parked_poll_fast_path_recovers_retained_timing_only_after_acc_off
     ):
         monkeypatch.setattr(module, "on_unit_present", lambda _address: None)
     monkeypatch.setattr(poller_module.wifi_startup, "on_unit_present", startup_guard_checks.append)
+    monkeypatch.setattr(
+        poller_module.sleep_policy, "on_unit_present", lambda _address, **_kwargs: None
+    )
     monkeypatch.setattr(poller_module.asyncio, "sleep", stop_after_tick)
     if running:
         # A known, unchanged sampler is not restarted by backup polls. Initial or

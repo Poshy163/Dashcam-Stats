@@ -232,6 +232,7 @@ async def test_poller_reads_before_capped_visit_skip(monkeypatch, clock):
         poller_module.carplay_timing,
         poller_module.wifi_startup,
         poller_module.band,
+        poller_module.sleep_policy,
     ):
         monkeypatch.setattr(module, "on_unit_present", Mock())
 

@@ -222,6 +222,19 @@ What that means in practice:
     reverts by itself at the next start), and the restart briefly drops the control
     channel — if it does not come back, that one window is lost and the next engine start
     fixes it. Off by default, and it does nothing unless the radio quieting above is on.
+- **The unit goes to sleep once the backup is done.** Its sleep countdown is fixed when
+  the ignition goes off (20 minutes here), so after a five-minute backup it used to stay
+  awake, and hot, for the rest. **Put the unit to sleep once the backup is done** sends it
+  to sleep through the unit's own countdown-end path as soon as this visit's backups have
+  copied everything, the ignition reads off on both the vendor flag and the hardware line,
+  and Bluetooth and the hotspot are back on. It never acts sooner than two and a half
+  minutes after the ignition goes off, so the drive's last minute is collected first. Both radios must be on first because the unit
+  restores whatever they were at that moment on the next start. If it does not go to sleep,
+  the flag is put back and its own countdown carries on. On by default.
+  - **Repair the unit's sleep settings** checks two vendor settings whenever the unit is
+    home. A restart with the ignition off switched both off on one unit, and every key-off
+    then showed a 3-second shutdown countdown instead of the 20-minute sleep one. Either one
+    found off is switched back on, and nothing else is changed. On by default.
 - **The transfer can insist on the fast band.** The unit's single-stream WiFi moves
   ~32 MB/s on 5 GHz and ~5 MB/s on 2.4 GHz, and once it has joined 2.4 it stays there —
   Android does not roam off a link that still works. **WiFi band for transfers** set to

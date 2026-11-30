@@ -1719,6 +1719,36 @@ SETTINGS: tuple[SettingDef, ...] = (
         read_only=True,
     ),
     SettingDef(
+        "ingest.sleep_after_backup",
+        "Put the unit to sleep once the backup is done",
+        "bool",
+        True,
+        "ingest",
+        "The unit's sleep countdown is fixed when the ignition goes off, so after a backup "
+        "that took five minutes it used to stay awake, and hot, for the rest of its twenty. "
+        "With this on, once this visit's backups have copied everything, the ignition is "
+        "off and Bluetooth and the hotspot are back on, the unit is sent to sleep through its "
+        "own countdown-end path, never sooner than two and a half minutes after the ignition "
+        "goes off so the drive's last minute is collected. Both radios have to be on first "
+        "because the unit restores whatever they were at that moment when you next start "
+        "the car. The camera stops recording the parked car then, as it does when the "
+        "countdown ends. If the unit does not go to sleep, its own countdown carries on.",
+        requires="ingest.enabled",
+    ),
+    SettingDef(
+        "ingest.repair_sleep_settings",
+        "Repair the unit's sleep settings",
+        "bool",
+        True,
+        "ingest",
+        "Two settings on the unit decide whether switching the ignition off starts its "
+        "20-minute sleep countdown or a 3-second shutdown. A restart with the ignition off "
+        "has switched both off before, and the unit then showed a 3-second countdown at "
+        "every key-off. With this on, whenever the unit is home, either one found switched "
+        "off is switched back on. Nothing else on the unit is changed.",
+        requires="ingest.enabled",
+    ),
+    SettingDef(
         "ingest.delete_after_verify",
         "Delete from the card after copying",
         "bool",
