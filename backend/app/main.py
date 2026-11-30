@@ -49,6 +49,7 @@ from app.core.logging import (
     set_log_level,
     shutdown_db_sink,
 )
+from app.core.metrics import RequestTimingMiddleware, install_sql_timing, watch_event_loop
 from app.core.settings_service import get_settings_service, init_settings_service
 from app.db.session import dispose_engine, get_session_factory, init_db
 from app.hardware.detect import detect_hardware_async
@@ -221,6 +222,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # blocking here would delay the health check and the UI for no benefit. The first job
     # simply waits on the same shared cache this fills.
     warm = asyncio.create_task(warm_models(), name="warm-models")
+    loop_watch = asyncio.create_task(watch_event_loop(), name="event-loop-watch")
 
     try:
         yield
@@ -232,6 +234,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         warm.cancel()
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await warm
+        loop_watch.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await loop_watch
         obd_reconcile.cancel()
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await obd_reconcile
@@ -265,6 +270,10 @@ def create_app() -> FastAPI:
     )
 
     app.add_middleware(AuthGate)
+    # Added after the gate so it wraps it: a refused request is timed too, and the
+    # Server-Timing header reaches the browser on every response. See app.core.metrics.
+    app.add_middleware(RequestTimingMiddleware)
+    install_sql_timing()
 
     # There is no CORS middleware here any more, and its absence is the tightening its own
     # comment asked for -- "tighten this before exposing the app beyond a private network"

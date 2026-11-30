@@ -598,6 +598,21 @@ class TrackedObject(Base):
     __table_args__ = (
         UniqueConstraint("recording_id", "track_key", name="uq_track_recording_key"),
         Index("ix_tracks_recording_time", "recording_id", "first_seen_offset_s"),
+        # The Vehicles page: every visible sighting of a vehicle class, newest first, and
+        # how many there are. Recording first, so the visible-recordings semi-join probes
+        # one short range per recording; class and time next, so the page filters, counts
+        # and ranks 1.2 M sightings from the index alone and reads table rows only for the
+        # fifty it returns. Partial on crop_path because the page lists only sightings with
+        # a picture, and the predicate is what lets SQLite answer that filter from here.
+        # Measured on the live library: count 1.2 s -> 0.13 s, first page 1.0 s -> 0.05 s.
+        Index(
+            "ix_tracks_vehicle_list",
+            "recording_id",
+            "class_label",
+            "first_seen_at",
+            sqlite_where=text("crop_path IS NOT NULL"),
+            postgresql_where=text("crop_path IS NOT NULL"),
+        ),
     )
 
 

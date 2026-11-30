@@ -1478,13 +1478,15 @@ async def list_vehicles(
     exists today: one row per physical vehicle followed across a recording, which is what
     the UI already described itself as showing.
     """
-    stmt = (
-        select(TrackedObject)
-        .join(Recording, Recording.id == TrackedObject.recording_id)
-        .where(
-            TrackedObject.crop_path.is_not(None),
-            visible_revision(Recording.detection_revision),
-        )
+    # Visible recordings as a semi-join, not a join. With a join SQLite walks recordings
+    # and then sorts every qualifying sighting -- 1.2 M rows on the live library -- to
+    # return one page. As an IN list it walks ix_tracks_vehicle_list instead, which holds
+    # the class and time this filters and sorts on, so the count and the page are both
+    # answered from the index. A recording id is unique, so no row can be doubled.
+    visible_recordings = select(Recording.id).where(visible_revision(Recording.detection_revision))
+    stmt = select(TrackedObject).where(
+        TrackedObject.crop_path.is_not(None),
+        TrackedObject.recording_id.in_(visible_recordings),
     )
     stmt = stmt.where(
         TrackedObject.class_label == class_label
@@ -1496,13 +1498,16 @@ async def list_vehicles(
         stmt = stmt.where(TrackedObject.first_seen_at >= _day_start(date_from))
     if date_to:
         stmt = stmt.where(_before_end_of(TrackedObject.first_seen_at, date_to))
-    if has_plate is not None:
-        read = (
-            select(PlateObservation.id)
+    if has_plate:
+        # From the plate side: a few thousand reads rather than an existence probe for
+        # each of a million sightings (2 s -> 0.05 s for the count).
+        stmt = stmt.where(TrackedObject.id.in_(select(PlateObservation.tracked_object_id)))
+    elif has_plate is not None:
+        stmt = stmt.where(
+            ~select(PlateObservation.id)
             .where(PlateObservation.tracked_object_id == TrackedObject.id)
             .exists()
         )
-        stmt = stmt.where(read if has_plate else ~read)
 
     total = int(
         (

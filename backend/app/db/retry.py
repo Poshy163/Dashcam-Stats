@@ -39,6 +39,7 @@ from typing import TypeVar
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.logging import get_logger
+from app.core.metrics import get_metrics
 
 log = get_logger(__name__)
 
@@ -113,13 +114,13 @@ async def retry_on_locked(
         try:
             return await operation()
         except Exception as exc:
-            if (
-                not is_locked_error(exc)
-                or attempt >= attempts
-                or (can_retry is not None and not can_retry())
-            ):
+            locked = is_locked_error(exc)
+            if not locked or attempt >= attempts or (can_retry is not None and not can_retry()):
+                if locked:
+                    get_metrics().record_lock_failure()
                 raise
             last = exc
+            get_metrics().record_lock_retry(what)
             if on_retry is not None:
                 await on_retry()
             delay = base_delay_s * (2 ** (attempt - 1)) * (0.5 + random.random())

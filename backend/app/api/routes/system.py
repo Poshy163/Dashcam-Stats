@@ -41,6 +41,7 @@ from app.api.visibility import drive_filter, journey_has_visible_recording, visi
 from app.auth.service import ensure_credential_loaded
 from app.config import get_config
 from app.core.logging import get_logger
+from app.core.metrics import get_metrics
 from app.core.paths import FOOTAGE_MEASURE_TTL_S
 from app.core.settings_service import (
     SettingValidationError,
@@ -991,6 +992,16 @@ async def system_info(session: SessionDep):
             "active": get_worker_pool().current_jobs(),
         },
     }
+
+
+@router.get("/system/metrics")
+async def system_metrics(response: Response):
+    """Per-route latency, event-loop lag and database-lock retries since this process started.
+
+    In memory only; see ``app.core.metrics``. ``tools/api_bench.py`` reads it after a run.
+    """
+    response.headers["Cache-Control"] = "private, no-store"
+    return get_metrics().describe()
 
 
 @router.get("/system/map-revision")
