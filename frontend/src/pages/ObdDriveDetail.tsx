@@ -8,6 +8,7 @@ import { ObdLifecycleBadge, ObdLifecycleExplanation, ObdLifecycleReason } from '
 import { ObdAppEventTimeline } from '@/components/ObdAppEventTimeline'
 import { ObdPollTiming } from '@/components/ObdPollTiming'
 import { ObdRecordingGaps } from '@/components/ObdRecordingGaps'
+import { ObdCameraGps } from '@/components/ObdCameraGps'
 import { ObdIgnitionCoverage } from '@/components/ObdIgnitionCoverage'
 import { ObdCarPlayOutcome } from '@/components/ObdCarPlayOutcome'
 import ObdFaultSummary from '@/components/ObdFaultSummary'
@@ -860,6 +861,7 @@ export default function ObdDriveDetail() {
 
       <ObdRecordingGaps drive={drive} />
       <ObdCarPlayOutcome driveId={drive.driveId} />
+      <ObdCameraGps driveId={drive.driveId} />
       <ObdIgnitionCoverage driveId={drive.driveId} />
       {drive.producerMissingDataDurationS != null && <p className="text-xs text-content-muted">
         Camera-reported missing time: {formatDuration(drive.producerMissingDataDurationS)}.

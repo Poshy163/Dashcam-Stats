@@ -150,6 +150,49 @@ class _Cluster:
         return max(as_utc(r.ended_at or r.started_at) for r in self.recordings if r.started_at)
 
 
+def _stale_window_start(clusters: list[_Cluster], min_recordings: int) -> datetime | None:
+    """The rebuild cutoff for these clusters, or ``None`` when storage already matches.
+
+    A cluster is stale exactly when ``needs_recluster`` always said so: a short cluster
+    still attached to something, a cluster spread over several journeys or none, or a
+    journey another cluster already claimed. A stale cluster's journeys may also hold
+    recordings from an *earlier* cluster (two drives sharing one journey), so the window
+    opens at the first cluster holding any of them. One more cluster back keeps the first
+    rebuilt boundary identical to the whole-library answer, because ``_cluster`` compares
+    each recording with whatever extends furthest before it.
+    """
+    first_cluster_of: dict[int, int] = {}
+    for index, cluster in enumerate(clusters):
+        for recording in cluster.recordings:
+            if recording.journey_id is not None:
+                first_cluster_of.setdefault(recording.journey_id, index)
+
+    claimed: set[int] = set()
+    earliest: int | None = None
+    for index, cluster in enumerate(clusters):
+        ids = {r.journey_id for r in cluster.recordings}
+        if len(cluster.recordings) < min_recordings:
+            # These would be detached; they are stale unless they already are.
+            stale = ids != {None}
+        elif len(ids) != 1 or None in ids:
+            # One cluster is one journey. Several ids means the drive is currently split
+            # across journeys; None means part of it was never attached.
+            stale = True
+        else:
+            journey_id = next(iter(ids))
+            # An id another cluster already claimed means two drives share one journey.
+            stale = journey_id in claimed
+            claimed.add(journey_id)
+        if not stale:
+            continue
+        start = min([index, *(first_cluster_of[j] for j in ids if j is not None)])
+        earliest = start if earliest is None else min(earliest, start)
+
+    if earliest is None:
+        return None
+    return clusters[max(0, earliest - 1)].started_at
+
+
 class JourneyRefreshConflict(RuntimeError):
     """A derived plan lost a concurrent membership/content publication race."""
 
@@ -739,7 +782,25 @@ class JourneyBuilder:
         return len(stale)
 
     async def needs_recluster(self, session: AsyncSession) -> bool:
-        """Would a rebuild actually group these recordings differently?
+        """Would a rebuild actually group these recordings differently?"""
+        return await self.stale_since(session) is not None
+
+    async def stale_since(self, session: AsyncSession) -> datetime | None:
+        """Where the stored grouping first disagrees with a fresh clustering, or ``None``.
+
+        The answer is a cutoff for ``rebuild(since=...)``: the start of the earliest cluster
+        that has to move, widened to every cluster sharing a journey with one that does,
+        and then one more cluster back so the window opens on a boundary the rebuild will
+        draw the same way. Rebuilding from there gives the same grouping as rebuilding the
+        whole library, and leaves the years of settled history before it alone.
+
+        That matters because the whole-library rebuild cost six to eight minutes on the live
+        library (25,405 recordings) and the queue makes it run back to back: recordings
+        finish out of order, each one ``assign_recording`` attaches on its own becomes a
+        fragment, and the next scan rebuilds everything to fix one evening's drive -- 21
+        full rebuilds on 30 Nov 2026, over two hours, all to regroup the last few journeys.
+
+        Why the question was asked by clustering at all:
 
         Journeys are built two ways. A rebuild clusters the whole library at once and gets
         the boundaries right; ``assign_recording`` attaches one recording as it finishes and
@@ -791,27 +852,11 @@ class JourneyBuilder:
         )
         movable = [r for r in recordings if r.journey_id not in manual_ids]
         if not movable:
-            return False
+            return None
 
-        claimed: set[int] = set()
         intentional_gaps = await self._intentional_gaps(session, movable)
-        for cluster in self._cluster(movable, gap, use_gps, max_jump_m, intentional_gaps):
-            ids = {r.journey_id for r in cluster.recordings}
-            if len(cluster.recordings) < min_recordings:
-                # These would be detached; they are stale unless they already are.
-                if ids != {None}:
-                    return True
-                continue
-            # One cluster is one journey. Several ids means the drive is currently split
-            # across journeys; an id already claimed by another cluster means two drives
-            # are currently sharing one.
-            if len(ids) != 1 or None in ids:
-                return True
-            journey_id = ids.pop()
-            if journey_id in claimed:
-                return True
-            claimed.add(journey_id)
-        return False
+        clusters = self._cluster(movable, gap, use_gps, max_jump_m, intentional_gaps)
+        return _stale_window_start(clusters, min_recordings)
 
     @staticmethod
     async def _drop_empty(session: AsyncSession) -> int:

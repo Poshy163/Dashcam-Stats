@@ -23,6 +23,14 @@ export default function Journeys() {
     queryFn: () => api.journeys.motionQuality(),
     refetchInterval: 30_000,
   })
+  // Drives the engine logged but the camera's GPS stamp did not follow. They measure 0 km,
+  // so the default list hides them as parked; say so rather than let them vanish.
+  const cameraGps = useQuery({
+    queryKey: ['obd-camera-gps-recent'],
+    queryFn: () => api.obd.cameraGpsRecent(),
+    refetchInterval: 5 * 60_000,
+  })
+  const frozenDrives = cameraGps.data?.frozen ?? []
 
   const page = listPage(params.get('page'))
   const requestedSort = params.get('sort') ?? 'started_desc'
@@ -176,6 +184,22 @@ export default function Journeys() {
 
       {merge.isError && <ErrorState title="Could not merge these journeys" error={merge.error} />}
       {motion.isError && <ErrorState title="Could not load movement-check progress" error={motion.error} retry={() => void motion.refetch()} />}
+
+      {frozenDrives.length > 0 && (
+        <div role="status" className="rounded border border-state-warn/40 bg-state-warn/10 p-3 text-sm text-state-warn">
+          The camera’s GPS stamp looked frozen on {frozenDrives.length === 1 ? 'one drive' : `${frozenDrives.length} drives`} this
+          week: the engine logged the car moving, but the stamp showed almost no speed. Those journeys measure 0 km and are
+          listed as parked{includeParked ? '' : ', so this list hides them'}.{' '}
+          {frozenDrives.map((drive, index) => (
+            <span key={drive.driveId}>
+              {index > 0 && ', '}
+              <Link className="underline" to={`/obd/${encodeURIComponent(drive.driveId)}`}>
+                {new Date(drive.startedAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short', timeZone: display?.timezone })}
+              </Link>
+            </span>
+          ))}
+        </div>
+      )}
 
       {motion.data && (
         <p className="text-sm text-content-muted">

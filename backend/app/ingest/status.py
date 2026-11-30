@@ -94,6 +94,8 @@ class IngestStatus:
         #: checked" and must not be presented as an empty card.
         self.backlog_known = False
         self.active_skipped = 0
+        #: Whether the ignition was already off when the current or last run began.
+        self.started_with_ignition_off = False
         self.policy_deferred_files = 0
         self.policy_deferred_bytes = 0
         self.policy_deferred_until_utc: str | None = None
@@ -239,6 +241,9 @@ class IngestStatus:
             self.radio_quieting_hold = False
             self.radio_quieting_hold_reason = None
             self._samples.clear()
+            # Read before anything in the run can change it. The OBD app's ignition-off
+            # webhook sets the state just ahead of starting the arrival backup.
+            self.started_with_ignition_off = self.ignition_state == "off"
             self._started_at = time.monotonic()
             self._started_wall = datetime.now(UTC)
             return True
@@ -258,6 +263,27 @@ class IngestStatus:
             self._started_wall = None
             self._finished_at = time.monotonic()
             self._samples.clear()
+
+    def drained_after_ignition_off(self) -> bool:
+        """The last run began with the key already off and left nothing on the card.
+
+        With the ignition off the recorder writes nothing new, so a card that run drained
+        stays drained for as long as the key stays off. Another pass can only list the same
+        empty card again. Everything that could still put footage there fails a condition:
+        a segment the recorder was closing (``active_skipped``), files the run had to leave
+        behind (``backlog_files``), a deferral, or the key coming back on.
+        """
+        with self._lock:
+            return (
+                not self._running
+                and self.started_with_ignition_off
+                and self.ignition_state == "off"
+                and self.state in (RunState.OK, RunState.IDLE)
+                and self.backlog_known
+                and not self.backlog_files
+                and not self.active_skipped
+                and not self.policy_deferred_files
+            )
 
     def since_finished(self) -> float:
         """Seconds since the last run ended; infinite when no run has ended yet.

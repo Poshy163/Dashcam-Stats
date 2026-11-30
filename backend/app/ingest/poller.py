@@ -93,6 +93,12 @@ REDRAIN_MIN_COUNTDOWN_S = 90.0
 RUNTIME_OBSERVATION_INTERVAL_S = 5.0
 
 
+def _drained_after_ignition_off(status) -> bool:
+    """``IngestStatus.drained_after_ignition_off``, for any status-like object."""
+    check = getattr(status, "drained_after_ignition_off", None)
+    return bool(check()) if callable(check) else False
+
+
 class IngestPoller:
     def __init__(self) -> None:
         self._task: asyncio.Task[None] | None = None
@@ -204,7 +210,7 @@ class IngestPoller:
         """
         if not self._was_online or status.running:
             return False
-        if status.state is RunState.IDLE:
+        if status.state is RunState.IDLE or _drained_after_ignition_off(status):
             return True
         limit = self._max_backups_per_visit()
         return status.state is RunState.OK and bool(limit) and self._backups_this_visit >= limit
@@ -252,6 +258,15 @@ class IngestPoller:
             # Re-evaluate without another radio cycle when only analysis is pending;
             # expiry or a short/unknown native sleep budget restores ordinary upload.
             return status.since_finished() >= IDLE_RECHECK_S
+
+        if _drained_after_ignition_off(status):
+            # Nothing can appear on the card until the key turns again. Both re-checks
+            # below assume the camera is still writing: the IDLE one listed an empty card
+            # every 30 s for as long as a woken unit stayed up, and the OK one ran a second
+            # pass a minute after the arrival backup to fetch a tail that, with the key
+            # already off when that backup started, it had already copied. Either kept the
+            # unit busy, which is what kept the sleep step from ever finding a gap.
+            return False
 
         if status.state is RunState.IDLE:
             now = time.monotonic()

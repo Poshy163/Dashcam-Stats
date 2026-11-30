@@ -58,6 +58,7 @@ from app.ingest.obd_transfer import get_obd_transfer_status
 from app.journeys.motion import assess_motion
 from app.journeys.track import single_track
 from app.obd import battery
+from app.obd.camera_gps import camera_gps_check, recent_frozen_drives
 from app.obd.carplay_outcome import drive_carplay_outcome
 from app.obd.fuel import economy_coverage, fuel_consumption
 from app.obd.ignition_coverage import ignition_coverage
@@ -814,6 +815,25 @@ async def drive_ignition_coverage(drive_id: str, session: SessionDep) -> dict:
     if drive is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "OBD drive was not found")
     return await ignition_coverage(session, drive)
+
+
+@router.get(
+    "/drives/{drive_id}/camera-gps",
+    summary="Whether the camera's GPS stamp agrees with the engine that the car moved",
+)
+async def drive_camera_gps(drive_id: str, session: SessionDep) -> dict:
+    drive = await session.scalar(select(OBDDrive).where(OBDDrive.drive_id == drive_id))
+    if drive is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "OBD drive was not found")
+    return await camera_gps_check(session, drive)
+
+
+@router.get(
+    "/camera-gps/recent",
+    summary="Drives of the last week whose camera GPS stamp looked frozen",
+)
+async def recent_camera_gps(session: SessionDep) -> dict:
+    return {"frozen": await recent_frozen_drives(session)}
 
 
 @router.get("/drives/{drive_id}/carplay-outcome")

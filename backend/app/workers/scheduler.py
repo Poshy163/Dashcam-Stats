@@ -426,15 +426,13 @@ class Scheduler:
         answering the same question differently is the shape of defect this codebase has
         been bitten by most often.
         """
-        # New footage almost always extends the most recent journey, so keep boundaries
-        # fresh rather than waiting for the next full rebuild.
-        if (
-            summary.new
-            or summary.changed
-            or summary.damaged_hidden
-            or summary.damaged_deleted
-            or summary.damaged_restored
-        ):
+        # Hiding, deleting or restoring a damaged file changes which recordings exist at
+        # all, anywhere in the library, and is rare; that one still regroups everything.
+        # New or changed footage does not need to: it either lands unattached or moves a
+        # boundary, and the staleness check below finds exactly where and rebuilds from
+        # there. Rebuilding the whole library for every new file cost 6-8 minutes a time
+        # on the live server and ran back to back for as long as the queue was busy.
+        if summary.damaged_hidden or summary.damaged_deleted or summary.damaged_restored:
             async with session_scope() as session:
                 await JourneyBuilder().rebuild(session)
 
@@ -450,11 +448,13 @@ class Scheduler:
         # chronological order each create their own journey, and on a library that has
         # finished importing the scanner never reports a new file, so nothing above would
         # ever put them back together.
+        # Only from the first journey that has to move: everything before it is settled.
         async with session_scope() as session:
             builder = JourneyBuilder()
-            if await builder.needs_recluster(session):
-                log.info("journey boundaries look stale; reclustering")
-                await builder.rebuild(session)
+            since = await builder.stale_since(session)
+            if since is not None:
+                log.info("journey boundaries look stale; reclustering", since=since.isoformat())
+                await builder.rebuild(session, since=since)
 
         # Self-heal journeys whose rollups were invalidated and never recomputed -- by a
         # migration, a decoder fix, or telemetry that arrived after the journey did. Cheap
@@ -472,6 +472,16 @@ class Scheduler:
             # Journey rollups are built on these durations, so they are now stale too.
             async with session_scope() as session:
                 await JourneyBuilder().repair_stale(session)
+
+        # Say so when the camera's GPS stamp stopped tracking the drives the engine logged.
+        # Its own session and its own failure: a warning must never stop the upkeep above it.
+        try:
+            from app.obd.camera_gps import recent_frozen_drives
+
+            async with session_scope() as session:
+                await recent_frozen_drives(session)
+        except Exception as exc:
+            log.warning("could not check recent drives' camera GPS", error=type(exc).__name__)
 
     async def _run_retention(self) -> None:
         async with session_scope() as session:

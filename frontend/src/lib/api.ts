@@ -786,6 +786,26 @@ export interface OBDCarPlayOutcome {
   helper: (CarPlayMilestone & { action: 'early_retry' | 'waiting_connect' | 'waiting_cycle' }) | null
 }
 
+/** Whether the camera's burned-in GPS stamp agrees with the engine that the car moved. */
+export interface OBDCameraGps {
+  status: 'ok' | 'frozen' | 'pending' | 'no_footage' | 'not_moving' | 'unknown'
+  windowStart: string | null
+  windowEnd: string | null
+  obdMovingS: number
+  obdMovingShare: number
+  overlayReadings: number
+  overlayMovingReadings: number
+  overlayMovingShare: number
+  overlayMaxSpeedKmh: number | null
+  overlayPositions: number
+  recordings: number
+  pendingRecordings: number
+}
+
+export interface OBDCameraGpsRecent {
+  frozen: { driveId: string; startedAt: string; distanceKm: number | null }[]
+}
+
 export interface OBDIgnitionCoverageCounts {
   rows: number
   speedRows: number
@@ -1025,6 +1045,9 @@ export const api = {
     drivesSummary: () => request<OBDDrivesTotals>('/obd/drives/summary'),
     carplayOutcome: (driveId: string) =>
       request<OBDCarPlayOutcome>(`/obd/drives/${encodeURIComponent(driveId)}/carplay-outcome`),
+    cameraGps: (driveId: string) =>
+      request<OBDCameraGps>(`/obd/drives/${encodeURIComponent(driveId)}/camera-gps`),
+    cameraGpsRecent: () => request<OBDCameraGpsRecent>('/obd/camera-gps/recent'),
     ignitionCoverage: (driveId: string) =>
       request<OBDIgnitionCoverage>(`/obd/drives/${encodeURIComponent(driveId)}/ignition-coverage`),
     driveSeries: (driveId: string, query?: { start?: string; end?: string; signals?: string; maxPoints?: number; diagnosticPage?: number; diagnosticPageSize?: number }) =>

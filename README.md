@@ -235,6 +235,23 @@ What that means in practice:
     home. A restart with the ignition off switched both off on one unit, and every key-off
     then showed a 3-second shutdown countdown instead of the 20-minute sleep one. Either one
     found off is switched back on, and nothing else is changed. On by default.
+  - **A drained card ends the visit once the key is off.** With the ignition off the
+    recorder writes nothing new. So once a backup that began after the key went off has
+    left nothing on the card, there is no second pass and no 30-second re-check of the
+    empty card. The sleep step can then act a minute sooner, including after the unit is
+    woken with the key off. A segment still being closed, files left behind, or the key
+    turning back on all keep the visit open as before.
+- **Journeys are regrouped from the first one that changed.** New footage, and clips that
+  finish processing out of order, used to regroup the whole library (6–8 minutes on
+  25,000 recordings, back to back while the queue was busy). Each scan now regroups only
+  from the earliest journey whose grouping is wrong, plus one journey before it. Hiding or
+  restoring damaged files still regroups everything.
+- **A frozen camera GPS stamp is flagged.** Every journey's map, distance and speeds come
+  from the GPS line the camera burns into each frame. If that line freezes (it read
+  "0 km/h" for two days in November 2026), drives measure 0 km and the Journeys list hides
+  them as parked. Each OBD drive is now checked against the engine's own speed. A drive the
+  engine logged as moving whose stamp almost never showed a speed is marked frozen: on its
+  OBD drive page, in a banner on Journeys, and as a warning in the log.
 - **The transfer can insist on the fast band.** The unit's single-stream WiFi moves
   ~32 MB/s on 5 GHz and ~5 MB/s on 2.4 GHz, and once it has joined 2.4 it stays there —
   Android does not roam off a link that still works. **WiFi band for transfers** set to
