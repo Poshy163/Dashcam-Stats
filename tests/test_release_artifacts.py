@@ -41,12 +41,18 @@ def test_release_downloads_this_runs_tested_image_without_rebuilding():
     download = next(
         step for step in publish["steps"] if "download-artifact" in step.get("uses", "")
     )
-    # Uploaded per attempt; downloaded across this run's attempts so "Re-run failed jobs"
-    # still finds the image a passing Docker build left in an earlier attempt.
+    # Uploaded per attempt; the newest attempt's is found by name and downloaded by name, so
+    # "Re-run failed jobs" still finds the image a passing Docker build left in an earlier
+    # attempt, and never another run's (no run-id, and the prefix carries this run's id).
     assert upload["with"]["name"] == "tested-image-${{ github.run_id }}-${{ github.run_attempt }}"
-    assert download["with"]["pattern"] == "tested-image-${{ github.run_id }}-*"
-    assert "name" not in download["with"]
+    find = next(step for step in publish["steps"] if step.get("id") == "tested")
+    assert 'prefix="tested-image-${GITHUB_RUN_ID}-"' in find["run"]
+    assert "sort -t- -k4,4n | tail -n 1" in find["run"], "the newest attempt"
+    assert download["with"]["name"] == "${{ steps.tested.outputs.name }}"
+    assert "pattern" not in download["with"]
     assert "run-id" not in download["with"], "never another run's artifacts"
+    assert publish["permissions"]["actions"] == "read"
+    assert publish["timeout-minutes"] <= 30, "a stalled download must not hold publish for hours"
     assert "github.event_name != 'pull_request'" in upload["if"]
     assert steps.index(upload) > next(
         index for index, step in enumerate(steps) if step.get("name") == "Smoke test the image"
@@ -56,7 +62,6 @@ def test_release_downloads_this_runs_tested_image_without_rebuilding():
     )
     assert verification["env"]["EXPECTED_IMAGE_ID"] == "${{ needs.ci.outputs.image-id }}"
     assert 'test "$actual" = "$EXPECTED_IMAGE_ID"' in verification["run"]
-    assert "sort -t- -k4,4n | tail -n 1" in verification["run"], "load the newest attempt"
     assert 'test "$revision" = "$EXPECTED_REVISION"' in verification["run"]
 
 
