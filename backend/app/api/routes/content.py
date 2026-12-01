@@ -1158,7 +1158,9 @@ async def _best_observations(session, plate_ids: list[int]) -> dict[int, PlateOb
             func.row_number()
             .over(
                 partition_by=PlateObservation.plate_id,
-                order_by=PlateObservation.ocr_confidence.desc(),
+                # Ties go to the earliest sighting. Without a tiebreak the choice was the
+                # engine's: SQLite and PostgreSQL picked different photos for equal reads.
+                order_by=(PlateObservation.ocr_confidence.desc(), PlateObservation.id),
             )
             .label("rank"),
         )
@@ -1447,7 +1449,7 @@ async def _plates_for_tracks(session, track_ids: list[int]) -> dict[int, Plate]:
             select(PlateObservation.tracked_object_id, Plate)
             .join(Plate, Plate.id == PlateObservation.plate_id)
             .where(PlateObservation.tracked_object_id.in_(track_ids))
-            .order_by(PlateObservation.ocr_confidence.desc())
+            .order_by(PlateObservation.ocr_confidence.desc(), PlateObservation.id)
         )
     ).all()
     # Highest confidence first, so the first row seen for a track is the one to keep.
