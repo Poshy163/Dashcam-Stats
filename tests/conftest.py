@@ -182,6 +182,15 @@ def _postgres_template_name() -> str:
     return name
 
 
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    """Drop this worker's template. Each run names its own, so none would ever be reused."""
+    global _postgres_template
+    if _postgres_template is None:
+        return
+    name, _postgres_template = _postgres_template, None
+    _admin_execute(POSTGRES_ADMIN_URL, f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+
+
 def _postgres_database() -> _PostgresDatabase:
     import uuid
 
