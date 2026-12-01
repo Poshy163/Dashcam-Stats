@@ -16,6 +16,11 @@ python-multipart>=0.0.32,<0.1
 # --- data ------------------------------------------------------------------------------
 SQLAlchemy[asyncio]>=2.1.1,<2.2
 aiosqlite>=0.22.1,<0.23
+# PostgreSQL, selected with DASHCAM_DATABASE_URL (Phase 3 of
+# docs/platform-migration-plan-2026-11-30.md). asyncpg serves the application; psycopg is
+# the synchronous driver Alembic, schema creation and app.db.copy_to_postgres use.
+asyncpg>=0.31,<0.32
+psycopg[binary]>=3.3,<3.4
 alembic>=1.20.0,<1.21
 
 pydantic>=2.13.5,<3
