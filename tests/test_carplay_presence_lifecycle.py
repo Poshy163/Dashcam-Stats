@@ -222,7 +222,9 @@ async def test_storage_timeout_rolls_back_new_rows_and_preserves_prior_capture(
         inserted.set()
         await asyncio.Event().wait()
 
-    monkeypatch.setattr(timing, "RECOVERY_TIMEOUT_S", 0.05)
+    # Long enough for the rows to be written first on any database (PostgreSQL writes them
+    # one round trip each); the prune below never returns, so the limit still fires there.
+    monkeypatch.setattr(timing, "RECOVERY_TIMEOUT_S", 1.0)
     monkeypatch.setattr(timing, "_read_sampler_snapshot", AsyncMock(return_value="complete"))
     monkeypatch.setattr(timing, "parse_sampler_file", lambda _raw: [new])
     monkeypatch.setattr(unit_logs, "_prune", blocked_prune)
