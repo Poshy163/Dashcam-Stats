@@ -16,7 +16,6 @@ from app.ai.openvino_session import (
     clear_gpu_failure_state,
     read_gpu_failure_marker,
 )
-from app.ai.runtime import describe_media_policy, describe_runtime
 from app.api import map_cache
 from app.api.deps import PaginationDep, RowIdFilter, SessionDep
 from app.api.schemas import (
@@ -40,6 +39,7 @@ from app.api.schemas import (
 from app.api.visibility import drive_filter, journey_has_visible_recording, visible_revision
 from app.auth.service import ensure_credential_loaded
 from app.config import get_config
+from app.core import roles
 from app.core.logging import get_logger
 from app.core.metrics import get_metrics
 from app.core.paths import FOOTAGE_MEASURE_TTL_S
@@ -70,7 +70,6 @@ from app.db.models import (
     UnitLogEntry,
 )
 from app.db.session import current_revision
-from app.hardware.detect import detect_hardware_async
 from app.ingest import carplay_timing, temperature_capture, temperature_history
 from app.pipeline.orchestrator import expand_stages, invalidate_recordings
 from app.pipeline.revisions import outdated_stages
@@ -78,10 +77,8 @@ from app.retention import current_usage, evaluate_safety, plan_idle, plan_parked
 from app.retention import execute as run_retention
 from app.retention import plan as plan_retention
 from app.scanner.discovery import Scanner
-from app.workers import queue
-from app.workers.reset import reset_and_rebuild
-from app.workers.scheduler import get_scheduler
-from app.workers.worker import ProcessingStillRunningError, get_worker_pool
+from app.workers import queue, remote
+from app.workers.worker import ProcessingStillRunningError
 
 log = get_logger(__name__)
 
@@ -385,13 +382,14 @@ async def get_status(session: SessionDep):
         )
     ).scalar_one_or_none()
 
-    hardware = await detect_hardware_async()
-    hardware_dict = hardware.as_dict()
-    hardware_dict["inference"]["backend_name"] = describe_runtime().get("using")
+    # Probed by whichever process runs analysis; in the `web` role, read from the worker's
+    # heartbeat rather than probed again here (app.workers.remote).
+    hardware_dict = await remote.hardware()
+    hardware_dict["inference"]["backend_name"] = remote.runtime().get("using")
     # What the two consumers of the iGPU are actually doing, as opposed to what the chip
     # can do. "Decoder: software" beside a working VAAPI device is the intended state
     # whenever inference holds the GPU, and this is what says so.
-    hardware_dict["policy"] = describe_media_policy()
+    hardware_dict["policy"] = remote.media_policy()
 
     return StatusOut(
         totals=totals,
@@ -455,37 +453,26 @@ async def reset_settings(body: SettingsReset):
 
 @router.post("/scan")
 async def scan_now():
+    already = HTTPException(
+        status.HTTP_409_CONFLICT,
+        "A scan is already running. Its results will appear when it finishes.",
+    )
     try:
-        summary = await get_scheduler().scan_now()
+        return await remote.scan_now()
     except Scanner.AlreadyScanning:
         # 409 rather than a wait: the caller asked for a scan and one is happening, which is
         # a different answer from "here is your scan" and a much better one than a request
         # that hangs for the length of somebody else's walk of a network share.
-        raise HTTPException(
-            status.HTTP_409_CONFLICT,
-            "A scan is already running. Its results will appear when it finishes.",
-        ) from None
-    return {
-        "scan_id": summary.scan_run_id,
-        "seen": summary.seen,
-        "new": summary.new,
-        "changed": summary.changed,
-        "unsettled": summary.unsettled,
-        "invalid": summary.invalid,
-        "damaged_hidden": summary.damaged_hidden,
-        "damaged_deleted": summary.damaged_deleted,
-        "damaged_delete_blocked": summary.damaged_delete_blocked,
-        "damaged_restored": summary.damaged_restored,
-        "missing": summary.missing,
-        "queued": summary.queued,
-        "errors": summary.errors,
-        "error_message": summary.error_message,
-    }
+        raise already from None
+    except remote.RemoteCommandError as exc:
+        if exc.error_type == Scanner.AlreadyScanning.__name__:
+            raise already from None
+        raise
 
 
 @router.post("/process")
 async def process_new():
-    return {"queued": await get_scheduler().process_new()}
+    return {"queued": await remote.process_new()}
 
 
 @router.post("/reprocess")
@@ -509,13 +496,17 @@ async def reprocess_all(body: ReprocessAllRequest, session: SessionDep):
     """
     if not body.only_failed and not body.only_outdated:
         try:
-            summary = await reset_and_rebuild(session, stages=body.stages)
+            summary = await remote.reset_and_rebuild(session, stages=body.stages)
         except ProcessingStillRunningError as exc:
             raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+        except remote.RemoteCommandError as exc:
+            if exc.error_type == ProcessingStillRunningError.__name__:
+                raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+            raise
         return {
-            **summary.as_dict(),
+            **summary,
             "reset": True,
-            "stages": list(expand_stages(list(summary.stages))),
+            "stages": list(expand_stages(list(summary["stages"]))),
             # An operator's pause outlives a reset -- it is a decision about the machine,
             # not state belonging to a run -- so the rebuilt queue may be sitting still on
             # purpose. Said here rather than left to be discovered.
@@ -922,14 +913,13 @@ async def unit_log_tags(session: SessionDep) -> list[dict[str, object]]:
 
 @router.get("/system/hardware")
 async def system_hardware():
-    hardware = await detect_hardware_async()
-    data = hardware.as_dict()
-    data["inference"]["backend"] = describe_runtime()
+    data = await remote.hardware()
+    data["inference"]["backend"] = remote.runtime()
     # What actually executes the detection and OCR graphs, which is not the same thing as
     # the OpenVINO devices probed above: those describe the hardware, this describes where
     # inference is really scheduled.
-    data["inference"]["onnx"] = describe_runtime()
-    data["policy"] = describe_media_policy()
+    data["inference"]["onnx"] = remote.runtime()
+    data["policy"] = remote.media_policy()
     data["models"] = describe_models()
     return data
 
@@ -945,7 +935,7 @@ async def system_gpu() -> dict[str, object]:
     """
     marker = read_gpu_failure_marker()
     return {
-        "disabled_reason": describe_media_policy().get("gpu_inference_disabled"),
+        "disabled_reason": remote.media_policy().get("gpu_inference_disabled"),
         "durable_failure": marker,
         "retryable": marker is not None,
     }
@@ -968,6 +958,23 @@ async def system_gpu_retry() -> dict[str, object]:
             "The durable GPU marker could not be removed.",
         )
     log.info("cleared the durable iGPU failure marker on request")
+    # With analysis in a worker process of its own, the process to replace is that one, and
+    # this can do it now instead of asking for a container restart.
+    try:
+        restarted = await remote.restart_worker()
+    except (remote.RemoteCommandError, remote.RemoteUnavailableError) as exc:
+        log.warning("could not restart the analysis worker", error=str(exc))
+        restarted = False
+    if restarted:
+        return {
+            "cleared": True,
+            "restart_required": False,
+            "detail": (
+                "The analysis worker is restarting and will try the iGPU again. Consider "
+                "setting the decoder to CPU first, so decode and inference are not "
+                "competing for it."
+            ),
+        }
     return {
         "cleared": True,
         "restart_required": True,
@@ -986,11 +993,13 @@ async def system_info(session: SessionDep):
         "source_revision": config.source_revision,
         "data_dir": str(config.data_dir),
         "footage_dir": str(config.footage_dir),
-        "scheduler": get_scheduler().describe(),
+        "role": roles.role(),
+        "scheduler": remote.scheduler_tasks(),
         "workers": {
-            "count": get_worker_pool().worker_count,
-            "active": get_worker_pool().current_jobs(),
+            "count": (pool := remote.pool_status())["worker_count"],
+            "active": pool["active"],
         },
+        "worker_process": remote.worker_process(),
     }
 
 
@@ -1001,7 +1010,13 @@ async def system_metrics(response: Response):
     In memory only; see ``app.core.metrics``. ``tools/api_bench.py`` reads it after a run.
     """
     response.headers["Cache-Control"] = "private, no-store"
-    return get_metrics().describe()
+    process = remote.worker_process()
+    return {
+        "role": roles.role(),
+        **get_metrics().describe(),
+        # The worker's own loop and lock counters, from its heartbeat, when it runs apart.
+        "worker": process.get("metrics") if process else None,
+    }
 
 
 @router.get("/system/map-revision")

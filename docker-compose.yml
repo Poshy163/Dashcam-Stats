@@ -46,6 +46,11 @@ services:
       # not silently reinterpret a library that has already been analysed.
       - TZ=Australia/Adelaide
       # - DASHCAM_LOG_LEVEL=INFO
+      # Run the analysis (worker pool, scheduler, models, iGPU) in a process of its own that
+      # the web process supervises -- still this one container. A busy or crashing worker can
+      # then no longer stall the UI or take it down, and Settings > Hardware's GPU retry can
+      # restart just the worker. `all`, the default, keeps everything in one process.
+      # - DASHCAM_ROLE=web
 
 volumes:
   dashcam-data:

@@ -22,6 +22,7 @@ import json
 import math
 import shutil
 import tempfile
+import time
 import weakref
 from collections import deque
 from collections.abc import AsyncIterator, Callable
@@ -386,6 +387,44 @@ def _media_launch_lock() -> asyncio.Lock:
     return lock
 
 
+#: Longest a launch waits for the other process's slot before going ahead anyway. A launch
+#: holds it for well under a second; a holder that dies releases it with its descriptor.
+_SHARED_LAUNCH_WAIT_S = 15.0
+_SHARED_LAUNCH_POLL_S = 0.02
+
+
+@contextlib.asynccontextmanager
+async def _shared_launch_slot():
+    """The launch slot across processes, when web and worker are separate processes.
+
+    The abort is between any two Intel media initialisations on the machine, not within a
+    process. With analysis in a worker process of its own (``app.core.roles``), the web
+    process's playback remux and debug frames launch beside the worker's probes and decodes,
+    so the in-process lock above is joined by a file lock both processes share.
+    """
+    from app.core import roles
+
+    if not roles.is_split():
+        yield
+        return
+    from app.core.process_lock import try_acquire
+    from app.core.shared_state import run_dir
+
+    path = run_dir() / "media-launch.lock"
+    deadline = time.monotonic() + _SHARED_LAUNCH_WAIT_S
+    held = await asyncio.to_thread(try_acquire, path)
+    while held is None and time.monotonic() < deadline:
+        await asyncio.sleep(_SHARED_LAUNCH_POLL_S)
+        held = await asyncio.to_thread(try_acquire, path)
+    if held is None:
+        log.warning("launching a media process without the shared launch slot")
+    try:
+        yield
+    finally:
+        if held is not None:
+            held.release()
+
+
 async def _spawn_media(
     cmd: list[str], *, settle: bool = True, **kwargs: Any
 ) -> asyncio.subprocess.Process:
@@ -400,7 +439,7 @@ async def _spawn_media(
     Software decode does not touch the driver that aborts, so it pays the spawn ordering
     and skips the wait.
     """
-    async with _media_launch_lock():
+    async with _media_launch_lock(), _shared_launch_slot():
         proc = await asyncio.create_subprocess_exec(*cmd, **kwargs)
         if settle:
             # Held past the spawn on purpose: `create_subprocess_exec` returns at exec, and
@@ -1121,6 +1160,14 @@ def software_decode_reason() -> str | None:
     unhealthy = media_gate_unhealthy()
     if unhealthy:
         return f"the Intel media slot is unhealthy ({unhealthy})"
+
+    from app.core import roles
+
+    if roles.role() == roles.WEB:
+        # The web process cannot see whether the worker's inference holds the iGPU right
+        # now, and guessing wrong is the abort this policy exists to prevent. What it
+        # decodes -- one debug frame, a playback remux -- is cheap in software.
+        return "the iGPU belongs to the analysis worker; the web process decodes in software"
 
     try:
         # Local import: the AI package imports this module for the media slot, so keeping

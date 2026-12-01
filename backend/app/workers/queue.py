@@ -10,6 +10,7 @@ workers racing for the same row cannot both win.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -19,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from app.config import get_config
+from app.core import roles
 from app.core.backup_priority import backup_priority_active
 from app.core.logging import get_logger
 from app.core.settings_service import get_settings_service, local_midnight_utc
@@ -66,6 +68,14 @@ _paused = False
 #: that was replaced, and a run that has just started has none of any of them.
 _reset_at: datetime | None = None
 
+#: With analysis in a worker process of its own (``app.core.roles``) the web process pauses
+#: and the worker claims, so in that mode the two markers below are the shared truth and
+#: each process reads them back rather than trusting its own memory. Cached briefly: the
+#: claim loop asks on every attempt.
+_SHARED_READ_INTERVAL_S = 0.5
+_pause_seen: tuple[float, bool] = (float("-inf"), False)
+_reset_marker_seen: int | None = None
+
 
 def _pause_marker() -> Path:
     """A local-volume marker makes an operator's pause survive container replacement."""
@@ -80,7 +90,7 @@ def _reset_marker() -> Path:
     return get_config().data_dir / ".queue-reset"
 
 
-def restore_reset_epoch() -> datetime | None:
+def restore_reset_epoch(*, quiet: bool = False) -> datetime | None:
     """Restore the durable reset epoch before anything reports a queue count."""
     global _reset_at
     _reset_at = None
@@ -97,12 +107,31 @@ def restore_reset_epoch() -> datetime | None:
         log.warning("the queue reset marker does not hold a timestamp", value=raw[:64])
         return None
     _reset_at = moment if moment.tzinfo is not None else moment.replace(tzinfo=UTC)
-    log.info("processing queue counts are scoped to the last reset", since=_reset_at.isoformat())
+    if not quiet:
+        log.info(
+            "processing queue counts are scoped to the last reset", since=_reset_at.isoformat()
+        )
     return _reset_at
+
+
+def _follow_shared_reset_epoch() -> None:
+    """Pick up a reset the other process recorded. Only re-reads when the marker moved."""
+    global _reset_marker_seen
+    try:
+        stamp: int | None = _reset_marker().stat().st_mtime_ns
+    except FileNotFoundError:
+        stamp = None
+    except OSError:
+        return
+    if stamp != _reset_marker_seen:
+        _reset_marker_seen = stamp
+        restore_reset_epoch(quiet=True)
 
 
 def reset_epoch() -> datetime | None:
     """When the current queue run began, or None if the queue has never been reset."""
+    if roles.is_split():
+        _follow_shared_reset_epoch()
     return _reset_at
 
 
@@ -125,7 +154,7 @@ def _current_run():
     reset itself cancelled finish *at* the epoch, so filtering on when they ended would
     count every one of them as a cancellation belonging to the new run.
     """
-    epoch = _reset_at
+    epoch = reset_epoch()
     return true() if epoch is None else ProcessingJob.queued_at >= epoch
 
 
@@ -198,11 +227,20 @@ def restore_pause_state() -> bool:
 
 
 def is_paused() -> bool:
-    return _paused
+    global _pause_seen
+    if not roles.is_split():
+        return _paused
+    now = time.monotonic()
+    if now - _pause_seen[0] >= _SHARED_READ_INTERVAL_S:
+        try:
+            _pause_seen = (now, _pause_marker().exists())
+        except OSError:
+            _pause_seen = (now, _paused)
+    return _pause_seen[1]
 
 
 def pause() -> None:
-    global _paused
+    global _paused, _pause_seen
     _paused = True
     try:
         marker = _pause_marker()
@@ -210,16 +248,24 @@ def pause() -> None:
         marker.touch(exist_ok=True)
     except OSError as exc:
         log.warning("could not persist processing queue pause", error=str(exc))
+        # The worker only learns of a pause through the marker. Reporting success here
+        # would leave the queue running behind a page that says it stopped.
+        if roles.is_split():
+            raise
+    _pause_seen = (time.monotonic(), True)
     log.info("processing queue paused")
 
 
 def resume() -> None:
-    global _paused
+    global _paused, _pause_seen
     _paused = False
     try:
         _pause_marker().unlink(missing_ok=True)
     except OSError as exc:
         log.warning("could not clear processing queue pause", error=str(exc))
+        if roles.is_split():
+            raise
+    _pause_seen = (time.monotonic(), False)
     log.info("processing queue resumed")
 
 
@@ -318,7 +364,7 @@ async def claim_next(
     session: AsyncSession, worker_id: str, *, active_recording_ids: Sequence[int] = ()
 ) -> ProcessingJob | None:
     """Atomically take the next runnable job, or None."""
-    if _paused or backup_priority_active():
+    if is_paused() or backup_priority_active():
         return None
 
     now = datetime.now(UTC)
@@ -420,7 +466,7 @@ async def claim_next(
     ).scalar_one_or_none()
     # Operator pause or a footage transfer may have started while the read was in
     # flight. Once the atomic claim is submitted, the worker owns that attempt.
-    if runnable is None or _paused or backup_priority_active():
+    if runnable is None or is_paused() or backup_priority_active():
         return None
 
     claimed = (
@@ -1345,7 +1391,7 @@ async def stats(session: AsyncSession) -> dict[str, object]:
         # Which pass the run is in, so the page can say so rather than leaving the user to
         # infer it from a queue full of jobs that are not what they look like.
         "phase": "thumbnails" if thumbnails else ("analysis" if queued or running else "idle"),
-        "paused": _paused,
+        "paused": is_paused(),
         "backup_priority_active": backup_priority_active(),
         "throughput_per_hour": throughput,
         "estimated_minutes_remaining": eta_minutes,

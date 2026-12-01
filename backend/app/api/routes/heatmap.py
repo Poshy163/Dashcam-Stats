@@ -40,6 +40,7 @@ from app.api import heat_cells, journey_snapshot, map_cache, route_geometry_cach
 from app.api.deps import SQLITE_MAX_INT, SessionDep
 from app.api.schemas import HeatmapOut, RoutesOut
 from app.api.visibility import journey_has_visible_recording, visible_revision
+from app.core import roles
 from app.core.backup_priority import backup_priority_active
 from app.core.logging import get_logger
 from app.db.models import Camera, CameraRole, Journey, Recording, TelemetryPoint
@@ -469,7 +470,10 @@ async def warm_default_layers(revision: bytes) -> bool:
     async with session_scope() as session:
         if await map_cache.source_revision(session) != revision:
             return False
-        if not await heat_cells.refresh_heat_cells(session):
+        # Publishing cells is the worker's job when it runs apart (its map-heat-cells task).
+        # Two processes publishing the same dirty cells would count them twice; the read
+        # below overlays unpublished cells live, so the warmed layer is right either way.
+        if roles.runs_analysis() and not await heat_cells.refresh_heat_cells(session):
             return False
     for key, model in ((_DEFAULT_HEAT, HeatmapOut), (_DEFAULT_ROUTES, RoutesOut)):
         if backup_priority_active():

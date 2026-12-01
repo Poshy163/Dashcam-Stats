@@ -31,6 +31,17 @@ class AppConfig(BaseSettings):
     version: str = Field(default="dev")
     source_revision: str = Field(default="unknown")
 
+    #: Which parts of the application this process runs. ``all`` is one process doing
+    #: everything. ``web`` serves the API, the SPA and the head-unit ingest and, unless
+    #: ``spawn_worker`` is off, supervises a ``worker`` child that runs analysis and the
+    #: scheduler -- so a busy or crashing analysis can no longer stall or take down the
+    #: UI. ``worker`` is that child (or a separate container sharing ``/data``). See
+    #: ``app.core.roles`` and docs/platform-migration-plan-2026-11-30.md, Phase 2.
+    role: str = Field(default="all", pattern="^(all|web|worker)$")
+    #: In the ``web`` role, start and supervise the worker as a child process. Off only
+    #: when the worker runs in a container of its own.
+    spawn_worker: bool = True
+
     #: Escape hatch for tests and unusual deployments; normally left alone.
     database_url: str | None = None
     #: Streaming restore ceiling; 16 GiB supports libraries larger than the old 512 MiB cap.

@@ -20,8 +20,6 @@ from fastapi.staticfiles import StaticFiles
 from starlette.requests import Request
 from starlette.responses import RedirectResponse, Response
 
-from app.ai.openvino_session import restore_gpu_failure_state
-from app.ai.runtime import describe_media_policy
 from app.api.errors import install_error_handlers
 from app.api.routes import (
     auth,
@@ -41,29 +39,27 @@ from app.auth import service
 from app.auth.gate import AuthGate, authenticate, request_is_https
 from app.auth.service import ensure_credential_loaded, require_login_setting, reset_auth_state
 from app.config import get_config
+from app.core import roles
+from app.core.log_level import follow_log_level
 from app.core.logging import (
     configure_logging,
-    get_db_sink,
     get_logger,
     install_db_sink,
-    set_log_level,
     shutdown_db_sink,
 )
 from app.core.metrics import RequestTimingMiddleware, install_sql_timing, watch_event_loop
 from app.core.settings_service import get_settings_service, init_settings_service
+from app.core.settings_sync import SettingsSync
+from app.core.supervisor import WorkerSupervisor, set_supervisor
 from app.db.session import dispose_engine, get_session_factory, init_db
-from app.hardware.detect import detect_hardware_async
-from app.hardware.ffmpeg import media_health
 from app.ingest import maintenance, origin
 from app.ingest.obd_reconciliation import reconcile_all_drives
 from app.ingest.obd_storage import reconcile_orphan_bundles, recover_interrupted_validations
 from app.ingest.poller import get_poller
 from app.ingest.puller import reconcile_startup_in_awake_window
 from app.ingest.status import hydrate_last_success
-from app.pipeline.stages import warm_models
-from app.workers import queue
+from app.workers import remote
 from app.workers.scheduler import get_scheduler
-from app.workers.worker import get_worker_pool
 
 log = get_logger(__name__)
 
@@ -133,124 +129,84 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     install_db_sink(get_session_factory(), min_level=await settings.log_level())
 
     # ...and `advanced.log_level` reaches the stdlib chain too, now and on every change.
-    #
-    # Two levels exist and only one of them was wired. `configure_logging` above sets the
-    # root logger from the DASHCAM_LOG_LEVEL *environment* variable, while the setting was
-    # applied to the database sink alone -- and structlog's `filter_by_level` consults the
-    # stdlib logger before the sink's capture processor ever sees a record. So choosing
-    # DEBUG in the UI could not produce a single DEBUG line, at the sink or on stdout, even
-    # across a restart, on a page whose header says changes take effect immediately.
-    # `set_log_level` and `DatabaseLogSink.set_min_level` both existed for this and had no
-    # callers anywhere.
-    def _apply_log_level(change: object = None) -> None:
-        level = str(settings.get_nowait("advanced.log_level"))
-        # The stdlib chain is taken over only once the operator has actually chosen a level.
-        # `DASHCAM_LOG_LEVEL` is one of the five documented deployment variables and
-        # `configure_logging` above has already applied it; overwriting that with the schema
-        # default would make `DASHCAM_LOG_LEVEL=DEBUG` a silent no-op on a fresh deployment.
-        # A real change (`change` is not None) always wins -- that is somebody choosing.
-        if change is not None or not settings.is_default("advanced.log_level"):
-            set_log_level(level)
-        sink = get_db_sink()
-        if sink is not None:
-            sink.set_min_level(level)
+    # See app.core.log_level for why both levels need wiring.
+    unsubscribe_log_level = follow_log_level(settings)
 
-    _apply_log_level()
-    unsubscribe_log_level = settings.subscribe(
-        _apply_log_level, keys=("advanced.log_level",), name="log-level"
-    )
-
-    # Warmed in the background, not awaited.
-    #
-    # `detect_hardware()` encodes and decodes a test clip through each render node with
-    # blocking `subprocess.run`, bounded only by a 20-second timeout per probe, and memoises
-    # the answer for the life of the process. Nothing warmed it, so the first caller paid --
-    # normally `worker._run_job_inner`, which asks for it synchronously on the loop, freezing
-    # /health, the SPA and every other job for the duration; and that moment is also when
-    # `warm_models()` is compiling an OpenVINO graph in a thread, putting a VAAPI child on
-    # the iGPU beside it.
-    #
-    # Awaiting it here would trade that for something worse. Uvicorn does not serve until
-    # lifespan startup returns, and the pathological case for those probes is *hanging* --
-    # up to four bounded subprocesses per render node, which on a two-node host is minutes
-    # before /health answers at all, against a HEALTHCHECK whose start period is 45 seconds.
-    # A container that cannot start because its GPU probe is slow is a worse failure than
-    # the one this fixes.
-    hardware = asyncio.create_task(detect_hardware_async(), name="detect-hardware")
-
-    pool = get_worker_pool()
-    scheduler = get_scheduler()
-    # An explicit pause is an operator decision, not process-local state. Restore it before
-    # either worker can claim one of the hundreds of queued bulk-reprocess jobs.
-    queue.restore_pause_state()
-    # The same argument for the epoch a queue reset opens: the counters on the Queue page
-    # are scoped to it, and a restart that forgot it would hand the current run the
-    # previous one's failures and completions back.
-    queue.restore_reset_epoch()
-    # Before anything can compile a model on it. The disable is otherwise process-local,
-    # and the process is being killed *by* the fault, so every restart re-armed the iGPU
-    # and walked into the same native abort -- which is the crash loop itself.
-    restore_gpu_failure_state()
+    # OBD bundle validations interrupted by the last shutdown. Independent of analysis, and
+    # quick; it used to sit between the queue's restore and the pool's start.
     recovered_validations = await recover_interrupted_validations()
     if recovered_validations:
         log.warning(
             "recovered interrupted OBD bundle validations",
             count=recovered_validations,
         )
-    await pool.start()
-    await scheduler.start()
-    # Radio recovery is a safety invariant, not an ingest feature toggle.  Reconcile a
-    # process that died between disable and restore before the poller can start another
-    # visit, even when ingest.enabled is currently false.  An offline unit leaves the
-    # durable row active; the poller retries it before the next pull when the unit returns.
-    if not await reconcile_startup_in_awake_window():
-        log.warning("an interrupted ingest radio transition remains pending")
-    # Its own ticker rather than a scheduler task: the shared scheduler floors every
-    # interval at thirty seconds, and the head unit is only on the network for a minute or
-    # two while the engine runs.
-    await get_poller().start()
 
-    # Derived OBD lifecycle and gap projections are rebuildable. Reconcile old bundles
-    # after the API becomes startable rather than making health wait on full-resolution
-    # history; every newly stored bundle is reconciled synchronously as well.
-    obd_reconcile = asyncio.create_task(reconcile_all_drives(), name="obd-reconciliation")
-    obd_storage_reconcile = asyncio.create_task(
-        _reconcile_obd_storage_after_startup(), name="obd-storage-reconciliation"
-    )
+    async with contextlib.AsyncExitStack() as stack:
+        if roles.runs_analysis():
+            # The worker pool, the scheduler, the models and the hardware probe. In the
+            # `all` role they run here, as they always did; see app.workers.runtime for the
+            # order inside and why it matters (the pause and the iGPU verdict are restored
+            # before anything can claim a job or compile a model).
+            from app.workers.runtime import analysis_runtime
 
-    # Deliberately not awaited: compiling the models takes about a minute on the iGPU, and
-    # blocking here would delay the health check and the UI for no benefit. The first job
-    # simply waits on the same shared cache this fills.
-    warm = asyncio.create_task(warm_models(), name="warm-models")
-    loop_watch = asyncio.create_task(watch_event_loop(), name="event-loop-watch")
+            await stack.enter_async_context(analysis_runtime())
+        else:
+            # The `web` role. Analysis runs in a worker process; this one keeps only the map
+            # warm-up, whose cache is this process's memory, and follows settings changes
+            # the worker makes. See app.core.roles.
+            await get_scheduler().start()
+            stack.push_async_callback(get_scheduler().stop)
+            sync = SettingsSync(settings)
+            sync_task = asyncio.create_task(sync.run(), name="settings-sync")
+            stack.callback(sync.close)
+            stack.callback(sync_task.cancel)
+            if config.spawn_worker:
+                supervisor = WorkerSupervisor()
+                set_supervisor(supervisor)
+                supervisor.start()
+                stack.callback(set_supervisor, None)
+                # Registered last so it runs first on the way out: the worker needs the
+                # most of Docker's ten-second grace to hand its jobs back.
+                stack.push_async_callback(supervisor.stop)
 
-    try:
-        yield
-    finally:
-        log.info("shutting down")
-        hardware.cancel()
-        with contextlib.suppress(asyncio.CancelledError, Exception):
-            await hardware
-        warm.cancel()
-        with contextlib.suppress(asyncio.CancelledError, Exception):
-            await warm
-        loop_watch.cancel()
-        with contextlib.suppress(asyncio.CancelledError, Exception):
-            await loop_watch
-        obd_reconcile.cancel()
-        with contextlib.suppress(asyncio.CancelledError, Exception):
-            await obd_reconcile
-        obd_storage_reconcile.cancel()
-        with contextlib.suppress(asyncio.CancelledError, Exception):
-            await obd_storage_reconcile
-        await get_poller().stop()
-        await maintenance.shutdown()
-        await scheduler.stop()
-        await pool.stop()
-        with contextlib.suppress(Exception):
-            unsubscribe_log_level()
-        await shutdown_db_sink()
-        await dispose_engine()
+        # Radio recovery is a safety invariant, not an ingest feature toggle.  Reconcile a
+        # process that died between disable and restore before the poller can start another
+        # visit, even when ingest.enabled is currently false.  An offline unit leaves the
+        # durable row active; the poller retries it before the next pull when the unit
+        # returns.
+        if not await reconcile_startup_in_awake_window():
+            log.warning("an interrupted ingest radio transition remains pending")
+        # Its own ticker rather than a scheduler task: the shared scheduler floors every
+        # interval at thirty seconds, and the head unit is only on the network for a minute
+        # or two while the engine runs.
+        await get_poller().start()
+
+        # Derived OBD lifecycle and gap projections are rebuildable. Reconcile old bundles
+        # after the API becomes startable rather than making health wait on full-resolution
+        # history; every newly stored bundle is reconciled synchronously as well.
+        obd_reconcile = asyncio.create_task(reconcile_all_drives(), name="obd-reconciliation")
+        obd_storage_reconcile = asyncio.create_task(
+            _reconcile_obd_storage_after_startup(), name="obd-storage-reconciliation"
+        )
+        loop_watch = asyncio.create_task(watch_event_loop(), name="event-loop-watch")
+
+        try:
+            yield
+        finally:
+            log.info("shutting down")
+            for task in (loop_watch, obd_reconcile, obd_storage_reconcile):
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+            await get_poller().stop()
+            await maintenance.shutdown()
+            # Leaving the stack stops analysis (`all`) or the worker and the map warm-up
+            # (`web`).
+
+    with contextlib.suppress(Exception):
+        unsubscribe_log_level()
+    await shutdown_db_sink()
+    await dispose_engine()
 
 
 def create_app() -> FastAPI:
@@ -320,12 +276,16 @@ def create_app() -> FastAPI:
             database = "unhealthy"
             detail["database_error"] = f"{type(exc).__name__}: {exc}"
 
-        pool = get_worker_pool()
-        scheduler = get_scheduler()
-        worker = "healthy" if pool.healthy else "unhealthy"
-        scanner = "healthy" if scheduler.healthy else "unhealthy"
-        detail["active_jobs"] = len(pool.current_jobs())
-        detail["workers"] = pool.worker_count
+        # From this process or, in the `web` role, from the worker's heartbeat: a worker
+        # that stops reporting reads as unhealthy here, and the supervisor restarts it.
+        pool = remote.pool_status()
+        worker = "healthy" if pool["healthy"] else "unhealthy"
+        scanner = "healthy" if remote.scheduler_healthy() else "unhealthy"
+        detail["active_jobs"] = len(pool["active"])
+        detail["workers"] = pool["worker_count"]
+        process = remote.worker_process()
+        if process is not None:
+            detail["worker_process"] = {k: v for k, v in process.items() if k != "metrics"}
 
         # Never stat the footage path here. It is a hard NFS mount in production, and one
         # delayed metadata call inside the health endpoint blocks Uvicorn's only event loop.
@@ -336,14 +296,14 @@ def create_app() -> FastAPI:
         # ffmpeg child stops hardware decode and GPU inference but not the queue, and
         # returning 503 here would have Docker restart a container that is still working --
         # which is the loop this whole area exists to get out of.
-        media = media_health()
+        media = remote.media_health()
         detail["media"] = media
-        detail["policy"] = describe_media_policy()
+        detail["policy"] = remote.media_policy()
 
         components = {"database": database, "scanner": scanner, "worker": worker}
         unhealthy = [k for k, v in components.items() if v != "healthy"]
         status_text = "healthy" if not unhealthy else "degraded"
-        if media.get("status") != "healthy" and status_text == "healthy":
+        if media.get("status") not in ("healthy", "unknown") and status_text == "healthy":
             status_text = "degraded"
         if database == "unhealthy":
             status_text = "unhealthy"

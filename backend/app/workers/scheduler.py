@@ -17,6 +17,7 @@ from dataclasses import dataclass
 
 from app.api import map_cache
 from app.api.heat_cells import refresh_heat_cells
+from app.core import roles, shared_state
 from app.core.backup_priority import backup_priority_active
 from app.core.logging import get_logger, prune_logs
 from app.core.settings_service import get_settings_service
@@ -172,6 +173,11 @@ class Scheduler:
                 run=self._run_map_warmup,
             ),
         ]
+
+        # Split by role (app.core.roles). The map warm-up fills the web process's in-memory
+        # cache, so it runs there; everything else reads or writes footage and analysis
+        # state and runs in the worker.
+        self._tasks = [task for task in self._tasks if _runs_here(task.name)]
 
         now = time.monotonic()
         for index, task in enumerate(self._tasks):
@@ -670,8 +676,27 @@ async def _fixed(value):
 _scheduler: Scheduler | None = None
 
 
+#: The one task that belongs to the web process when analysis runs in a worker of its own.
+WEB_TASKS = frozenset({"map-snapshots"})
+
+
+def _runs_here(name: str) -> bool:
+    if roles.role() == roles.WEB:
+        return name in WEB_TASKS
+    if roles.role() == roles.WORKER:
+        return name not in WEB_TASKS
+    return True
+
+
 def request_ingest_scan() -> bool:
-    """Notify an already-running scheduler; startup's normal scan covers offline arrivals."""
+    """Notify an already-running scheduler; startup's normal scan covers offline arrivals.
+
+    The ingest runs in the web process. When the scheduler that scans is in the worker,
+    the request is filed for it there.
+    """
+    if roles.role() == roles.WEB:
+        shared_state.notify("request_ingest_scan")
+        return True
     return _scheduler.request_ingest_scan() if _scheduler is not None else False
 
 

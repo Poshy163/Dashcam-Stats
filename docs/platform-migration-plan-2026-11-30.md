@@ -275,7 +275,16 @@ was already warm. The bullets below are the original plan; §10 says what was do
   is neither blamed nor credited for query fixes.
 * **Exit:** no GET in §2.2 over 300 ms warm or 1 s cold.
 
-### Phase 2: split the process (1–2 weeks)
+### Phase 2: split the process (1–2 weeks) — 2a done 1 Dec, results in §11
+
+Done in two steps. **2a** moves analysis (pool, scheduler, models, iGPU) into a worker
+process the web process supervises, inside the same container; ingest stays in the web
+process. **2b** moves ingest out as well, which is what then allows several uvicorn
+workers. Several web processes each running the head-unit poller would drive the unit
+from two places at once, so 2b has to come first.
+
+The original bullets follow. §11 records where 2a departed from them, chiefly files in
+`/data/run` instead of tables.
 
 * Add `DASHCAM_ROLE=all|web|worker|ingest`, defaulting to `all`.
 * Move the state that API routes currently read from memory into tables, written by the
@@ -511,6 +520,71 @@ follow-up commit splits them into `recent` and `since_start`.
 * **Exit criterion.** Phase 1 asked for no GET over 300 ms warm or 1 s cold.
   `/api/vehicles` meets the warm half (177 ms) and misses the cold half by a little
   (1.2 s, down from 10 s). Everything else in §2.2 already met it.
+
+---
+
+## 11. Phase 2a results (1 December 2026)
+
+Branch `perf/phase-2-process-split`. `DASHCAM_ROLE=web` turns it on; `all` (the default)
+is the previous single process, unchanged. All 4,318 existing tests pass in `all`.
+
+### What runs where
+
+| Process | Runs |
+| --- | --- |
+| web (uvicorn) | API, SPA, auth, head-unit ingest and radios, OBD import, the `map-snapshots` warm-up (its cache is this process's memory), the worker supervisor |
+| worker (`python -m app.workers.process`) | worker pool, every other scheduler task (scan, retention, reclaim, revalidations, heat cells…), model warm-up, hardware probe, iGPU state |
+
+### What crossed the boundary, and how
+
+Files in `/data/run`, not tables as §6 planned. The heartbeat is rewritten every two
+seconds, and as a SQLite row that would be one more writer queueing on the lock this phase
+is meant to relieve. The queue's pause and reset markers and the iGPU marker already lived
+beside the database for the same reason. Every write is a temporary file followed by
+`os.replace`.
+
+| Was shared in memory | Now |
+| --- | --- |
+| Pool and scheduler state, media policy, hardware, runtime (status, info, health, hardware pages) | the worker's heartbeat, every 2 s; treated as absent after 15 s, or when it predates the current worker |
+| `scan_now`, `process_new`, `reset_and_rebuild`, `request_ingest_scan`, restart | commands with replies (`app.core.shared_state`), with errors keeping their type, so a running scan still gives a 409 |
+| Queue pause and reset epoch | the existing marker files, read back by both processes |
+| Footage-backup priority (ingest → queue and scheduler) | a beacon the ingest refreshes every 5 s while copying; stale after 20 s |
+| Settings changes | each process announces its own changes and reloads on the other's (`app.core.settings_sync`), so subscribers still fire |
+| The ffmpeg launch slot (two Intel media initialisations at once abort) | the in-process lock plus a file lock both processes share |
+| Whether inference holds the iGPU | the web process always decodes in software. It only remuxes playback and grabs debug frames, and guessing wrong is the abort that policy exists to prevent |
+
+### How it was checked
+
+In the production image, on a copy of the live database (migration applied on start), with
+no network, ingest and scanning off, and the queue paused:
+
+* The web process answered `/health` 35 s after start, including the 0036 migration and its
+  3.2 GB pre-migration backup. The worker reported its first heartbeat about 4 s after the
+  web process started it.
+* **Worker killed with SIGKILL**, as the iGPU abort does: UI requests kept answering in
+  8–14 ms, `/health` showed the worker unhealthy during the gap, and the supervisor had a new
+  worker reporting about 5 s later (1 s back-off plus 3–4 s start-up). It was counted as a
+  crash, exit −9.
+* **GPU retry** now restarts only the worker (exit 0, not counted as a crash) and reports
+  `restart_required: false`; before, it asked for a container restart.
+* A settings change made through the web (`processing.max_workers` 4 → 2 → 4) resized the
+  pool in the worker. Pause, resume and `POST /api/process` (103 ms) crossed over too.
+* `docker stop` completed in 1 s in the right order: web stops ingest, the worker stops its
+  scheduler and pool and exits, then the web finishes.
+* Tests: 22 new in `tests/test_process_split.py`, including one that runs a real worker
+  process, sends it commands and restarts it. Full suite 4,340 passed.
+
+### What is left
+
+* **The live numbers.** The 76 web-loop stalls over 100 ms (§10) were measured under
+  analysis load, which this container run could not reproduce without footage.
+  `/api/system/metrics` now reports the web and worker loops separately, so a day of live
+  driving with `DASHCAM_ROLE=web` will show whether the web's stalls went to the worker.
+* **Phase 2b: move ingest out,** then run several uvicorn workers. Until then, parallel
+  requests in the web process queue the same as before (20 × `/api/plates` took 1.5 s in
+  the container).
+* **Memory.** Two Python processes instead of one; the web process no longer loads models.
+  Check the container's memory on the live host after a day.
 
 ---
 
