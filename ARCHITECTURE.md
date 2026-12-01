@@ -144,7 +144,8 @@ Authentication used to be the exception, as `DASHCAM_AUTH_USERNAME` and
 `DASHCAM_AUTH_PASSWORD`. It is not any more, and section 9 explains why that mattered.
 
 `DASHCAM_ROLE` is the one deliberate addition, and it changes processes rather than
-behaviour. `all` (the default) is one process doing everything. With `web`, that process
+behaviour. `all` (the application's default, used by tests and development) is one process
+doing everything. With `web` (the image's default), that process
 serves the API, the SPA and the head-unit ingest, and supervises a `worker` child running
 the analysis pool, the scheduler and everything that touches the models and the iGPU. The
 two share the database, and files in `/data/run` for the rest: the worker's heartbeat,

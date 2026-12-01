@@ -115,7 +115,14 @@ ENV PATH="/opt/venv/bin:${PATH}" \
     PYTHONDONTWRITEBYTECODE=1 \
     DASHCAM_DATA_DIR=/data \
     DASHCAM_FOOTAGE_DIR=/dashcam \
-    DASHCAM_PORT=8080
+    DASHCAM_PORT=8080 \
+    DASHCAM_ROLE=web
+
+# DASHCAM_ROLE=web: the web process serves the API, the UI and the head-unit ingest, and
+# runs the analysis as a worker process it supervises (app.core.roles). A busy or crashing
+# worker then cannot stall or take down the UI. Set DASHCAM_ROLE=all in the compose file
+# for the previous single process. The application's own default stays `all`, so tests and
+# a development run are one process.
 
 # LIBVA_DRIVER_NAME is deliberately NOT set here.
 #

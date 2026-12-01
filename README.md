@@ -52,9 +52,10 @@ interval, detection thresholds, retention limits, map tiles — is on the Settin
 | `/dev/dri` | The iGPU, used for hardware video decode and AI inference. Optional — without it everything still works on CPU, just slower. |
 
 Core deployment variables are `DASHCAM_DATA_DIR`, `DASHCAM_FOOTAGE_DIR`, `DASHCAM_PORT`,
-`DASHCAM_LOG_LEVEL` and `TZ`. `DASHCAM_ROLE=web` is optional: it runs the analysis in a
-supervised process of its own inside the same container, so heavy or crashing analysis
-cannot stall or take down the web UI. Sign-in remains a UI setting. The optional dashcam OBD
+`DASHCAM_LOG_LEVEL` and `TZ`. The image runs the analysis in a supervised process of its
+own inside the same container, so heavy or crashing analysis cannot stall or take down the
+web UI; `DASHCAM_ROLE=all` puts everything back in one process. Sign-in remains a UI
+setting. The optional dashcam OBD
 pipeline needs no external service: verified bundles and their full-resolution sample
 history are retained in `/data`. See [OBD server import](docs/obd-server-import.md).
 

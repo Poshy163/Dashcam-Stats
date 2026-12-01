@@ -525,8 +525,9 @@ follow-up commit splits them into `recent` and `since_start`.
 
 ## 11. Phase 2a results (1 December 2026)
 
-Branch `perf/phase-2-process-split`. `DASHCAM_ROLE=web` turns it on; `all` (the default)
-is the previous single process, unchanged. All 4,318 existing tests pass in `all`.
+Merged to `main` on 1 December with `DASHCAM_ROLE=web` as the image's default (Dockerfile).
+`DASHCAM_ROLE=all`, still the application's own default for tests and development, is the
+previous single process, unchanged; all 4,318 existing tests pass in it.
 
 ### What runs where
 
