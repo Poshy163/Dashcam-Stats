@@ -267,6 +267,21 @@ SETTINGS: tuple[SettingDef, ...] = (
         maximum=16,
     ),
     SettingDef(
+        "processing.cpu_assist_workers",
+        "CPU assist workers",
+        "int",
+        0,
+        "processing",
+        "Also analyse this many recordings at once on the CPU, in a worker process of its "
+        "own beside the iGPU's, using the same detection model. 0 turns it off. Detection "
+        "waits on the iGPU's single inference lane, so this can nearly double throughput "
+        "while the CPU is otherwise idle; it also draws more power and heat, and the CPU "
+        "shares its power budget with the iGPU. Compare the Queue page's speeds with it on "
+        "and off. Applies to the default process layout (DASHCAM_ROLE=web).",
+        minimum=0,
+        maximum=4,
+    ),
+    SettingDef(
         "processing.prioritize_footage_backup",
         "Prioritise footage backup",
         "bool",

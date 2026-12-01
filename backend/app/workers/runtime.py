@@ -14,6 +14,7 @@ import contextlib
 from collections.abc import AsyncIterator
 
 from app.ai.openvino_session import restore_gpu_failure_state
+from app.core import roles
 from app.core.logging import get_logger
 from app.hardware.detect import detect_hardware_async
 from app.pipeline.stages import warm_models
@@ -53,7 +54,12 @@ async def analysis_runtime() -> AsyncIterator[None]:
     # before /health answers at all, against a HEALTHCHECK whose start period is 45 seconds.
     # A container that cannot start because its GPU probe is slow is a worse failure than
     # the one this fixes.
-    _hardware = asyncio.create_task(detect_hardware_async(), name="detect-hardware")
+    # The CPU assist worker never probes: the probe encodes and decodes through the iGPU,
+    # which belongs to the main worker's inference.
+    cpu_assist = roles.is_cpu_assist()
+    _hardware = (
+        None if cpu_assist else asyncio.create_task(detect_hardware_async(), name="detect-hardware")
+    )
 
     pool = get_worker_pool()
     scheduler = get_scheduler()
@@ -65,7 +71,9 @@ async def analysis_runtime() -> AsyncIterator[None]:
     # process must not be walked into again.
     restore_gpu_failure_state()
     await pool.start()
-    await scheduler.start()
+    # One scheduler: the main worker's. The CPU assist worker only takes jobs.
+    if not cpu_assist:
+        await scheduler.start()
     # Not awaited: compiling the models takes about a minute on the iGPU. The first job
     # waits on the same shared cache this fills.
     warm = asyncio.create_task(warm_models(), name="warm-models")
@@ -73,8 +81,11 @@ async def analysis_runtime() -> AsyncIterator[None]:
         yield
     finally:
         for task in (_hardware, warm):
+            if task is None:
+                continue
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
-        await scheduler.stop()
+        if not cpu_assist:
+            await scheduler.stop()
         await pool.stop()

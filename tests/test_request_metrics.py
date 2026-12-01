@@ -50,7 +50,11 @@ async def test_requests_are_aggregated_by_route_template_not_raw_path(client):
     templated = _route(routes, "GET", "/api/journeys/{journey_id}")
     assert templated["count"] == 3
     assert not any("101" in row["route"] for row in routes)
-    assert _route(routes, "GET", UNMATCHED)["count"] == 1
+    # Unmatched, or the SPA's catch-all when a built frontend is present (as in the image):
+    # a template either way, never the raw path.
+    stray = [row for row in routes if row["route"] in (UNMATCHED, "/{full_path:path}")]
+    assert sum(row["count"] for row in stray) == 1
+    assert not any("definitely-not-a-route" in row["route"] for row in routes)
     for key in ("p50_ms", "p95_ms", "max_ms", "db_mean_ms", "queries_mean"):
         assert key in templated
     assert body["uptime_s"] >= 0

@@ -48,7 +48,9 @@ from app.workers.worker import get_worker_pool
 
 log = get_logger(__name__)
 
-HEARTBEAT = "worker"
+#: The main worker's heartbeat name; the CPU assist worker's is ``roles.heartbeat_name("cpu")``.
+HEARTBEAT = roles.heartbeat_name(roles.MAIN)
+CPU_HEARTBEAT = roles.heartbeat_name(roles.CPU_ASSIST)
 HEARTBEAT_INTERVAL_S = 2.0
 #: The runtime and model descriptions query OpenVINO and the model directory; they change
 #: rarely (a GPU disable, a model download), so they are refreshed less often.
@@ -92,6 +94,7 @@ class Heartbeat:
         metrics = get_metrics().describe()
         return {
             "role": roles.WORKER,
+            "profile": roles.worker_profile(),
             "started_at": self.started_at,
             "version": get_config().version,
             "source_revision": get_config().source_revision,
@@ -100,7 +103,10 @@ class Heartbeat:
                 "worker_count": pool.worker_count,
                 "active": pool.current_jobs(),
             },
-            "scheduler": {"healthy": scheduler.healthy, "tasks": scheduler.describe()},
+            "scheduler": {
+                "healthy": scheduler.healthy,
+                "tasks": [] if roles.is_cpu_assist() else scheduler.describe(),
+            },
             "media": {"health": media_health(), "policy": describe_media_policy()},
             "hardware": hardware_snapshot(),
             **self._slow,
@@ -114,7 +120,7 @@ class Heartbeat:
     async def run(self) -> None:
         while True:
             try:
-                shared_state.publish(HEARTBEAT, self.payload())
+                shared_state.publish(roles.heartbeat_name(), self.payload())
             except Exception as exc:
                 log.warning("could not publish the worker heartbeat", error=str(exc))
             await asyncio.sleep(HEARTBEAT_INTERVAL_S)
@@ -132,7 +138,14 @@ def command_handlers(stop: asyncio.Event) -> dict[str, Any]:
 
         async with session_scope() as session:
             summary = await rebuild(session, stages=args.get("stages") or None)
+        # The wipe is durable by now, so a CPU assist worker's runs would decline to write
+        # their outcomes anyway; stopping them saves the work they would throw away.
+        with contextlib.suppress(OSError):
+            shared_state.notify("abort_active", target=CPU_HEARTBEAT)
         return summary.as_dict()
+
+    async def abort_active(_: dict[str, Any]) -> int:
+        return await get_worker_pool().abort_active()
 
     async def request_ingest_scan(_: dict[str, Any]) -> bool:
         return get_scheduler().request_ingest_scan()
@@ -143,6 +156,10 @@ def command_handlers(stop: asyncio.Event) -> dict[str, Any]:
         asyncio.get_running_loop().call_later(0.5, stop.set)
         return True
 
+    if roles.is_cpu_assist():
+        # Only what concerns its own pool: the scanner, the queue and resets are the main
+        # worker's.
+        return {"restart": restart, "abort_active": abort_active}
     return {
         "scan_now": scan_now,
         "process_new": process_new,
@@ -188,7 +205,12 @@ async def run() -> None:
         raise SystemExit("the analysis worker runs with DASHCAM_ROLE=worker")
     config.ensure_dirs()
     configure_logging(config.log_level)
-    log.info("starting the analysis worker", pid=os.getpid(), version=config.version)
+    log.info(
+        "starting the analysis worker",
+        pid=os.getpid(),
+        profile=config.worker_profile,
+        version=config.version,
+    )
 
     stop = asyncio.Event()
     _stop_on_signals(stop)
@@ -201,7 +223,7 @@ async def run() -> None:
     unfollow_log_level = follow_log_level(settings)
     sync = SettingsSync(settings)
 
-    server = shared_state.CommandServer(command_handlers(stop))
+    server = shared_state.CommandServer(command_handlers(stop), target=roles.heartbeat_name())
     heartbeat = Heartbeat()
     try:
         async with analysis_runtime():
@@ -221,7 +243,7 @@ async def run() -> None:
                     with contextlib.suppress(asyncio.CancelledError, Exception):
                         await task
     finally:
-        shared_state.withdraw(HEARTBEAT)
+        shared_state.withdraw(roles.heartbeat_name())
         sync.close()
         unfollow_log_level()
         log.info("analysis worker stopped", pid=os.getpid())

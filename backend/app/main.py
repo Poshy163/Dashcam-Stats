@@ -50,7 +50,7 @@ from app.core.logging import (
 from app.core.metrics import RequestTimingMiddleware, install_sql_timing, watch_event_loop
 from app.core.settings_service import get_settings_service, init_settings_service
 from app.core.settings_sync import SettingsSync
-from app.core.supervisor import WorkerSupervisor, set_supervisor
+from app.core.supervisor import CpuAssistController, WorkerSupervisor, set_supervisor
 from app.db.session import dispose_engine, get_session_factory, init_db
 from app.ingest import maintenance, origin
 from app.ingest.obd_reconciliation import reconcile_all_drives
@@ -165,9 +165,26 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 set_supervisor(supervisor)
                 supervisor.start()
                 stack.callback(set_supervisor, None)
-                # Registered last so it runs first on the way out: the worker needs the
-                # most of Docker's ten-second grace to hand its jobs back.
-                stack.push_async_callback(supervisor.stop)
+                # The optional CPU assist worker follows its setting from here on.
+                cpu_assist = CpuAssistController()
+                await cpu_assist.apply(
+                    int(settings.get_nowait("processing.cpu_assist_workers") or 0)
+                )
+                stack.callback(
+                    settings.subscribe(
+                        cpu_assist.on_setting,
+                        keys=("processing.cpu_assist_workers",),
+                        name="cpu-assist",
+                    )
+                )
+
+                async def stop_workers() -> None:
+                    # Both at once: each needs most of Docker's ten-second grace to hand
+                    # its jobs back, and stopping them in turn could take twice that.
+                    await asyncio.gather(supervisor.stop(), cpu_assist.close())
+
+                # Registered last so it runs first on the way out.
+                stack.push_async_callback(stop_workers)
 
         # Radio recovery is a safety invariant, not an ingest feature toggle.  Reconcile a
         # process that died between disable and restore before the poller can start another

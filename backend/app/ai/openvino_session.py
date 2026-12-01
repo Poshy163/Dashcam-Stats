@@ -420,11 +420,16 @@ def selected_device() -> str | None:
 
     requested_setting = "auto"
     try:
+        from app.core import roles
         from app.core.settings_service import get_settings_service
 
         # An in-memory dictionary read, so this stays cheap enough to do every time and
         # keeps a settings change from being served a stale device.
         requested_setting = str(get_settings_service().get_nowait("processing.inference_device"))
+        # The CPU assist worker exists to run beside the iGPU worker, so it never opens
+        # the iGPU whatever the setting says (app.core.roles).
+        if roles.is_cpu_assist():
+            requested_setting = "CPU"
     except Exception:
         pass
 
@@ -515,9 +520,11 @@ def selected_performance_hint(device: str | None = None) -> str:
         return "LATENCY"
     workers = 2
     try:
+        from app.core import roles
         from app.core.settings_service import get_settings_service
 
-        workers = int(get_settings_service().get_nowait("processing.max_workers"))
+        key = "processing.cpu_assist_workers" if roles.is_cpu_assist() else "processing.max_workers"
+        workers = int(get_settings_service().get_nowait(key))
     except Exception as exc:
         log.debug("could not read processing worker count", error=str(exc))
     return "THROUGHPUT" if workers > 1 else "LATENCY"

@@ -34,8 +34,10 @@ class WorkerSupervisor:
         min_backoff_s: float = 1.0,
         max_backoff_s: float = 30.0,
         stable_after_s: float = 60.0,
+        profile: str = "main",
     ) -> None:
         self._command = tuple(command)
+        self.profile = profile
         self._min_backoff = min_backoff_s
         self._max_backoff = max_backoff_s
         self._stable_after = stable_after_s
@@ -65,7 +67,11 @@ class WorkerSupervisor:
     async def _run(self) -> None:
         backoff = self._min_backoff
         while not self._stopping:
-            environment = {**os.environ, "DASHCAM_ROLE": "worker"}
+            environment = {
+                **os.environ,
+                "DASHCAM_ROLE": "worker",
+                "DASHCAM_WORKER_PROFILE": self.profile,
+            }
             began = time.monotonic()
             try:
                 self._process = await asyncio.create_subprocess_exec(
@@ -78,7 +84,7 @@ class WorkerSupervisor:
                 continue
             self.starts += 1
             self.started_at = time.time()
-            log.info("started the analysis worker", pid=self._process.pid)
+            log.info("started the analysis worker", pid=self._process.pid, profile=self.profile)
 
             code = await self._process.wait()
             self.last_exit_code = code
@@ -144,6 +150,7 @@ class WorkerSupervisor:
 
     def describe(self) -> dict[str, object]:
         return {
+            "profile": self.profile,
             "pid": self.pid,
             "running": self.running,
             "started_at": self.started_at,
@@ -155,6 +162,7 @@ class WorkerSupervisor:
 
 
 _supervisor: WorkerSupervisor | None = None
+_cpu_supervisor: WorkerSupervisor | None = None
 
 
 def get_supervisor() -> WorkerSupervisor | None:
@@ -165,3 +173,46 @@ def get_supervisor() -> WorkerSupervisor | None:
 def set_supervisor(supervisor: WorkerSupervisor | None) -> None:
     global _supervisor
     _supervisor = supervisor
+
+
+def get_cpu_supervisor() -> WorkerSupervisor | None:
+    """The CPU assist worker's supervisor while ``processing.cpu_assist_workers`` > 0."""
+    return _cpu_supervisor
+
+
+class CpuAssistController:
+    """Run the CPU assist worker while ``processing.cpu_assist_workers`` is above zero.
+
+    Started and stopped as the setting crosses zero. A change between two positive values
+    needs nothing from here: the worker follows settings changes and resizes its own pool.
+    """
+
+    def __init__(self, command: Sequence[str] = DEFAULT_COMMAND, **supervisor_options) -> None:
+        self._command = command
+        self._options = supervisor_options
+        self._lock = asyncio.Lock()
+        self._pending: set[asyncio.Task[None]] = set()
+
+    async def apply(self, workers: int) -> None:
+        global _cpu_supervisor
+        async with self._lock:
+            if workers > 0 and _cpu_supervisor is None:
+                _cpu_supervisor = WorkerSupervisor(self._command, profile="cpu", **self._options)
+                _cpu_supervisor.start()
+                log.info("started CPU assist", workers=workers)
+            elif workers <= 0 and _cpu_supervisor is not None:
+                supervisor, _cpu_supervisor = _cpu_supervisor, None
+                await supervisor.stop()
+                log.info("stopped CPU assist")
+
+    def on_setting(self, change) -> None:
+        workers = int(change.values.get("processing.cpu_assist_workers", 0) or 0)
+        task = asyncio.get_running_loop().create_task(self.apply(workers))
+        self._pending.add(task)
+        task.add_done_callback(self._pending.discard)
+
+    async def close(self) -> None:
+        for task in list(self._pending):
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        await self.apply(0)

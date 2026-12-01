@@ -45,3 +45,22 @@ def runs_analysis() -> bool:
 def runs_web() -> bool:
     """The HTTP API, the head-unit ingest and the in-memory map cache."""
     return role() in (ALL, WEB)
+
+
+MAIN = "main"
+CPU_ASSIST = "cpu"
+
+
+def worker_profile() -> str:
+    """``main``, or ``cpu`` for the CPU assist worker. Always ``main`` outside a worker."""
+    return get_config().worker_profile if role() == WORKER else MAIN
+
+
+def is_cpu_assist() -> bool:
+    """This process is the CPU assist worker: CPU inference, software decode, no scheduler."""
+    return worker_profile() == CPU_ASSIST
+
+
+def heartbeat_name(profile: str | None = None) -> str:
+    """The shared-state name a worker of ``profile`` publishes and is commanded under."""
+    return "worker" if (profile or worker_profile()) == MAIN else "worker-cpu"

@@ -15,6 +15,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 
+from app.core import roles
 from app.core.logging import get_logger, log_context
 from app.core.settings_service import get_settings_service
 from app.damaged_policy import apply_damaged_policy
@@ -143,7 +144,7 @@ class WorkerPool:
         # cleanly; reclaim it before taking new work. Both halves: the job, and the
         # recording that the job was halfway through, which nothing else puts right.
         async with session_scope() as session:
-            await queue.reclaim_interrupted(session)
+            await queue.reclaim_interrupted(session, roles.worker_profile())
             await queue.release_stranded_recordings(session)
             await queue.reconcile_legacy_contention_failures(session)
             await queue.reconcile_misclassified_probe_crashes(session)
@@ -174,14 +175,14 @@ class WorkerPool:
         # Hand back anything still in flight so the next start picks it up immediately
         # rather than waiting for the heartbeat timeout.
         async with session_scope() as session:
-            await queue.reclaim_interrupted(session)
+            await queue.reclaim_interrupted(session, roles.worker_profile())
         log.info("worker pool stopped", pool=self._pool_id)
 
     async def _supervise(self) -> None:
         """Keep the number of workers matching the setting."""
         while self._running:
             try:
-                desired = await get_settings_service().max_workers()
+                desired = await _desired_workers()
                 desired = max(1, min(16, desired))
 
                 for index in list(self._workers):
@@ -230,7 +231,8 @@ class WorkerPool:
     # -- the work ----------------------------------------------------------------------
 
     async def _worker(self, index: int) -> None:
-        worker_id = f"{self._pool_id}-{os.getpid()}-{index}"
+        # Prefixed with the pool's profile so each pool reclaims only its own jobs.
+        worker_id = f"{roles.worker_profile()}:{self._pool_id}-{os.getpid()}-{index}"
         while self._running and index not in self._retiring:
             try:
                 job = None
@@ -721,6 +723,14 @@ class WorkerPool:
     @property
     def healthy(self) -> bool:
         return self._running and bool(self._workers)
+
+
+async def _desired_workers() -> int:
+    """Concurrency for this pool: the CPU assist worker has a setting of its own."""
+    settings = get_settings_service()
+    if roles.is_cpu_assist():
+        return int(settings.get_nowait("processing.cpu_assist_workers"))
+    return await settings.max_workers()
 
 
 _pool: WorkerPool | None = None

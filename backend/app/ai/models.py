@@ -30,7 +30,11 @@ obtained, and the caller reports the feature unavailable instead of failing a re
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
+import os
+import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -264,17 +268,26 @@ async def _download(url: str, target: Path, sha256: str | None) -> bool:
 
     target.parent.mkdir(parents=True, exist_ok=True)
     # Download beside the target and rename, so an interrupted fetch never leaves a
-    # half-written file that looks present on the next start-up.
-    partial = target.with_suffix(target.suffix + ".part")
+    # half-written file that looks present on the next start-up. The name is this
+    # process's own: two processes writing one shared ".part" interleaved their bytes into
+    # a model that failed to parse (seen with the CPU assist worker on a fresh install).
+    partial = target.with_name(f"{target.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.part")
     try:
         async with (
             httpx.AsyncClient(timeout=120.0, follow_redirects=True) as client,
             client.stream("GET", url) as response,
         ):
             response.raise_for_status()
+            expected = response.headers.get("content-length")
+            written = 0
             with partial.open("wb") as fh:
                 async for chunk in response.aiter_bytes(1 << 20):
                     fh.write(chunk)
+                    written += len(chunk)
+            # These weights publish no checksum, so a short read is the one corruption
+            # this can still catch before the file is trusted.
+            if expected is not None and expected.isdigit() and int(expected) != written:
+                raise OSError(f"received {written} of {expected} bytes")
     except Exception as exc:
         log.warning("model download failed", url=url, error=f"{type(exc).__name__}: {exc}")
         partial.unlink(missing_ok=True)
@@ -287,6 +300,26 @@ async def _download(url: str, target: Path, sha256: str | None) -> bool:
 
     partial.replace(target)
     return True
+
+
+@contextlib.asynccontextmanager
+async def _download_slot(directory: Path, *, timeout_s: float = 900.0):
+    """Hold ``directory``'s download lock across processes; whoever waits re-checks after."""
+    from app.core.process_lock import try_acquire
+
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / ".download.lock"
+    deadline = time.monotonic() + timeout_s
+    held = await asyncio.to_thread(try_acquire, path)
+    while held is None:
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"another process is still downloading into {directory}")
+        await asyncio.sleep(0.5)
+        held = await asyncio.to_thread(try_acquire, path)
+    try:
+        yield
+    finally:
+        held.release()
 
 
 async def ensure_model(name: str) -> Path | None:
@@ -303,7 +336,9 @@ async def ensure_model(name: str) -> Path | None:
         return entry
 
     lock = _locks.setdefault(name, asyncio.Lock())
-    async with lock:
+    # The asyncio lock serialises this process; the file lock serialises the web, main and
+    # CPU assist worker processes, which share /data/models.
+    async with lock, _download_slot(directory):
         if is_present(name):
             return entry
 

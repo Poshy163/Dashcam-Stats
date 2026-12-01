@@ -1190,7 +1190,21 @@ async def reclaim_stale(session: AsyncSession) -> int:
     return count
 
 
-async def reclaim_interrupted(session: AsyncSession) -> int:
+def owned_by_profile(profile: str):
+    """Jobs claimed by a worker pool of ``profile`` (``WorkerPool`` prefixes its ids).
+
+    Ids from before the prefix existed belong to the main pool, the only one there was.
+    """
+    if profile == roles.MAIN:
+        return or_(
+            ProcessingJob.worker_id.is_(None),
+            ProcessingJob.worker_id.like(f"{roles.MAIN}:%"),
+            ProcessingJob.worker_id.not_like("%:%"),
+        )
+    return ProcessingJob.worker_id.like(f"{profile}:%")
+
+
+async def reclaim_interrupted(session: AsyncSession, profile: str = roles.MAIN) -> int:
     """Immediately return every RUNNING job owned by the previous app process.
 
     This is called only while the worker pool is starting or after all of its tasks have
@@ -1198,10 +1212,14 @@ async def reclaim_interrupted(session: AsyncSession) -> int:
     left freshly claimed jobs looking active for five minutes after a native GPU crash;
     the replacement process then claimed more work and the Queue page showed four running
     jobs for two workers.
+
+    Only this pool's ``profile``: with a CPU assist worker beside the main one, each starts
+    and stops on its own, and reclaiming the other's live jobs would hand a recording to a
+    second worker while the first is still writing it.
     """
     result = await session.execute(
         update(ProcessingJob)
-        .where(ProcessingJob.state == JobState.RUNNING)
+        .where(ProcessingJob.state == JobState.RUNNING, owned_by_profile(profile))
         .values(
             state=JobState.QUEUED,
             worker_id=None,

@@ -16,13 +16,14 @@ from typing import Any
 
 from app.core import roles, shared_state
 from app.core.shared_state import RemoteCommandError, RemoteUnavailableError
-from app.workers.process import HEARTBEAT, scan_summary
+from app.workers.process import CPU_HEARTBEAT, HEARTBEAT, scan_summary
 from app.workers.scheduler import get_scheduler
 
 __all__ = [
     "STALE_S",
     "RemoteCommandError",
     "RemoteUnavailableError",
+    "cpu_heartbeat",
     "hardware",
     "heartbeat",
     "media_health",
@@ -54,15 +55,10 @@ def _local() -> bool:
     return roles.runs_analysis()
 
 
-def heartbeat() -> dict[str, Any] | None:
-    if _local():
-        return None
-    beat = shared_state.read(HEARTBEAT, max_age_s=STALE_S)
+def _fresh(name: str, supervisor: Any) -> dict[str, Any] | None:
+    beat = shared_state.read(name, max_age_s=STALE_S)
     if beat is None:
         return None
-    from app.core.supervisor import get_supervisor
-
-    supervisor = get_supervisor()
     if supervisor is not None:
         # A worker killed outright cannot withdraw its heartbeat, and for STALE_S its last
         # one still looks fresh. Anything written before the current worker started belongs
@@ -73,6 +69,25 @@ def heartbeat() -> dict[str, Any] | None:
         if started is not None and float(beat.get("written_at", 0)) < started:
             return None
     return beat
+
+
+def heartbeat() -> dict[str, Any] | None:
+    """The main analysis worker's heartbeat, if it is current."""
+    if _local():
+        return None
+    from app.core.supervisor import get_supervisor
+
+    return _fresh(HEARTBEAT, get_supervisor())
+
+
+def cpu_heartbeat() -> dict[str, Any] | None:
+    """The CPU assist worker's heartbeat, while it is running and current."""
+    if _local():
+        return None
+    from app.core.supervisor import get_cpu_supervisor
+
+    supervisor = get_cpu_supervisor()
+    return None if supervisor is None else _fresh(CPU_HEARTBEAT, supervisor)
 
 
 def pool_status() -> dict[str, Any]:
@@ -86,9 +101,21 @@ def pool_status() -> dict[str, Any]:
             "active": pool.current_jobs(),
         }
     beat = heartbeat()
-    if beat is None:
-        return {"healthy": False, "worker_count": 0, "active": []}
-    return dict(beat["pool"])
+    pool = (
+        dict(beat["pool"])
+        if beat is not None
+        else {"healthy": False, "worker_count": 0, "active": []}
+    )
+    # The CPU assist worker's jobs are the queue's too. Its health is its own business:
+    # it is optional, and the main worker is the one /health answers for.
+    assist = cpu_heartbeat()
+    if assist is not None:
+        pool["worker_count"] = pool["worker_count"] + assist["pool"]["worker_count"]
+        pool["active"] = [
+            *pool["active"],
+            *({**job, "worker": "cpu"} for job in assist["pool"]["active"]),
+        ]
+    return pool
 
 
 def scheduler_tasks() -> list[dict[str, Any]]:
@@ -154,10 +181,12 @@ def worker_process() -> dict[str, Any] | None:
     """The worker process as the web process sees it: supervisor state and heartbeat age."""
     if _local():
         return None
-    from app.core.supervisor import get_supervisor
+    from app.core.supervisor import get_cpu_supervisor, get_supervisor
 
     supervisor = get_supervisor()
     beat = shared_state.read(HEARTBEAT)
+    cpu_supervisor = get_cpu_supervisor()
+    assist = cpu_heartbeat()
     return {
         "supervised": supervisor is not None,
         **(supervisor.describe() if supervisor is not None else {}),
@@ -165,6 +194,14 @@ def worker_process() -> dict[str, Any] | None:
         "heartbeat_at": beat.get("written_at") if beat else None,
         "reporting": heartbeat() is not None,
         "metrics": (heartbeat() or {}).get("metrics"),
+        "cpu_assist": None
+        if cpu_supervisor is None
+        else {
+            **cpu_supervisor.describe(),
+            "reporting": assist is not None,
+            "workers": assist["pool"]["worker_count"] if assist else 0,
+            "metrics": assist.get("metrics") if assist else None,
+        },
     }
 
 

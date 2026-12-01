@@ -1168,6 +1168,9 @@ def software_decode_reason() -> str | None:
         # now, and guessing wrong is the abort this policy exists to prevent. What it
         # decodes -- one debug frame, a playback remux -- is cheap in software.
         return "the iGPU belongs to the analysis worker; the web process decodes in software"
+    if roles.is_cpu_assist():
+        # The same reasoning: the main worker's inference may hold the iGPU at any moment.
+        return "the CPU assist worker leaves the iGPU to the main worker"
 
     try:
         # Local import: the AI package imports this module for the media slot, so keeping

@@ -41,6 +41,11 @@ class AppConfig(BaseSettings):
     #: In the ``web`` role, start and supervise the worker as a child process. Off only
     #: when the worker runs in a container of its own.
     spawn_worker: bool = True
+    #: Which analysis worker this is, in the ``worker`` role. ``main`` uses the configured
+    #: inference device (normally the iGPU) and runs the scheduler. ``cpu`` is the optional
+    #: CPU assist worker (``processing.cpu_assist_workers``): detection on the CPU, software
+    #: decoding, no scheduler, and nothing that touches the iGPU. Set by the supervisor.
+    worker_profile: str = Field(default="main", pattern="^(main|cpu)$")
 
     #: Escape hatch for tests and unusual deployments; normally left alone.
     database_url: str | None = None

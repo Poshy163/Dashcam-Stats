@@ -687,6 +687,80 @@ and querying the data from other tools. So:
      all three.
    * Add the PostgreSQL service to the compose file.
 
+## 13. Processing speed: the CPU assist worker (1 December 2026)
+
+Branch `perf/cpu-assist-worker`. Off by default.
+
+### Where analysis time goes
+
+Detection dominates a clip's analysis, and it runs on the iGPU through **one serialized
+inference lane** (`app.ai.openvino_session`). An Iris Xe that runs two RF-DETR requests at
+once has aborted the process with `CL_OUT_OF_RESOURCES`. On the live server a clip needs
+about 37 s of iGPU time, about 6.4 inferred frames a second. The four workers queue on the
+lane, so each one's clip takes about 149 s. More workers on the iGPU add waiting, not
+throughput.
+
+Inside one process the CPU cannot pick up the slack either. `_exclusive_native_lane` makes
+iGPU inference wait for any CPU inference in the process to finish, and holds new CPU calls
+while iGPU work is queued. With the lane always busy, a CPU session in the same process
+barely runs. The i9-13900H's CPU cores sit mostly idle while the iGPU works.
+
+### What was built
+
+A second worker process, the **CPU assist worker**, takes jobs from the same queue and runs
+the same models on the CPU. It has its own OpenVINO runtime, so it never waits on the iGPU
+lane. Setting `processing.cpu_assist_workers` (0–4, default 0) starts it; the web process
+supervises it like the main worker and stops it when the setting returns to 0.
+
+* **It never touches the iGPU.** Inference is pinned to `CPU`, decoding is software, and it
+  never runs the hardware probe.
+* **Jobs know their pool.** Worker ids are prefixed `main:` or `cpu:`. A worker that
+  restarts reclaims only its own pool's interrupted jobs, so a CPU worker crash cannot
+  re-queue the main worker's live jobs. Ids without a prefix, from before the change,
+  belong to the main pool.
+* **It does only its own work.** No scanner, scheduler, retention or reset. It answers only
+  `restart` and `abort_active`, on a command channel of its own (`commands-worker-cpu`).
+  A reset and rebuild aborts both pools' runs.
+* **Status counts both pools.** `/api/system/info` adds its workers and active jobs, tagged
+  `"worker": "cpu"`, and shows its supervisor under `worker_process.cpu_assist`. `/health`
+  still answers for the main worker only, because the assist worker is optional.
+* **Model downloads are shared safely.** Two processes downloading a model at once wrote
+  one `.part` file and kept a corrupt model; detection then stayed pending. Downloads now
+  take turns across processes under a file lock, each writes its own partial file, and a
+  download shorter than its `Content-Length` is discarded.
+
+### How it was checked
+
+* `tests/test_cpu_assist.py`:
+  * reclaim scoped by pool;
+  * device and decoder pinning;
+  * command routing;
+  * status aggregation;
+  * the setting starting and stopping the child;
+  * a real CPU worker process reporting under its own name;
+  * downloads taking turns, and short downloads being discarded.
+* The production image, with this branch's backend, on fresh volumes:
+  * Both pools ran 2 workers each over 24 clips: 12 clips went to each pool.
+  * No clip was claimed by both pools. All 24 jobs completed exactly once, with detection
+    and plates done.
+  * The CPU worker was killed with SIGKILL mid-run. The main pool's running jobs were not
+    touched, and the supervisor started the CPU worker again.
+  * Each model was downloaded once.
+
+### What is not known yet
+
+The gain on the server itself. The CPU and iGPU share one package power budget, so CPU
+inference may slow the iGPU down. Measure on the live library before leaving it on:
+
+1. Note the clip throughput from the Processing page with the setting at 0.
+2. Set `processing.cpu_assist_workers` to 2.
+3. Compare clips per hour and the main worker's per-clip time over the same mix of clips.
+   If iGPU time per clip rises by more than the CPU worker adds, set it back to 0.
+
+The settings-only levers still apply, with or without this: a smaller detection model
+(`rfdetr-small` or `nano` instead of `medium`), a lower sample rate, or skipping the rear
+camera.
+
 ---
 
 ## Appendix A: how the numbers were taken

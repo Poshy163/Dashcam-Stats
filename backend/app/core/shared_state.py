@@ -114,8 +114,14 @@ def withdraw(name: str) -> None:
 # ------------------------------------------------------------------------------------
 
 
-def _commands() -> Path:
-    path = run_dir() / "commands"
+#: The process commands go to unless a caller names another: the main analysis worker.
+DEFAULT_TARGET = "worker"
+
+
+def _commands(target: str = DEFAULT_TARGET) -> Path:
+    # The main worker keeps the original directory; any other worker (the CPU assist
+    # worker) has its own, so a scan or reset can never be picked up by the wrong one.
+    path = run_dir() / ("commands" if target == DEFAULT_TARGET else f"commands-{target}")
     path.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -126,7 +132,9 @@ def _replies() -> Path:
     return path
 
 
-def _file_command(name: str, args: dict[str, Any] | None, *, reply: bool) -> str:
+def _file_command(
+    name: str, args: dict[str, Any] | None, *, reply: bool, target: str = DEFAULT_TARGET
+) -> str:
     command_id = uuid.uuid4().hex
     created = time.time()
     document = {
@@ -138,16 +146,22 @@ def _file_command(name: str, args: dict[str, Any] | None, *, reply: bool) -> str
         "sender": os.getpid(),
     }
     # The time prefix keeps a directory listing in filing order.
-    _atomic_write(_commands() / f"{created:017.6f}-{command_id}.json", json.dumps(document))
+    _atomic_write(_commands(target) / f"{created:017.6f}-{command_id}.json", json.dumps(document))
     return command_id
 
 
-def notify(name: str, args: dict[str, Any] | None = None) -> None:
+def notify(name: str, args: dict[str, Any] | None = None, *, target: str = DEFAULT_TARGET) -> None:
     """File a command that wants no reply."""
-    _file_command(name, args, reply=False)
+    _file_command(name, args, reply=False, target=target)
 
 
-async def call(name: str, args: dict[str, Any] | None = None, *, timeout_s: float = 30.0) -> Any:
+async def call(
+    name: str,
+    args: dict[str, Any] | None = None,
+    *,
+    timeout_s: float = 30.0,
+    target: str = DEFAULT_TARGET,
+) -> Any:
     """File a command and wait for the reply.
 
     Raises :class:`RemoteCommandError` when the command ran and raised, and
@@ -155,7 +169,7 @@ async def call(name: str, args: dict[str, Any] | None = None, *, timeout_s: floa
     that times out may still run later, if its handler was merely slow; the ones filed here
     are all safe to run late or twice.
     """
-    command_id = _file_command(name, args, reply=True)
+    command_id = _file_command(name, args, reply=True, target=target)
     reply_path = _replies() / f"{command_id}.json"
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
@@ -171,7 +185,7 @@ async def call(name: str, args: dict[str, Any] | None = None, *, timeout_s: floa
         await asyncio.sleep(REPLY_POLL_S)
     # Withdraw it if it was never picked up, so a worker coming back much later does not run
     # an operation its sender has already reported as failed.
-    for path in _commands().glob(f"*-{command_id}.json"):
+    for path in _commands(target).glob(f"*-{command_id}.json"):
         with contextlib.suppress(OSError):
             path.unlink()
     raise RemoteUnavailableError(f"no reply to {name!r} within {timeout_s:.0f} s")
@@ -183,15 +197,16 @@ Handler = Callable[[dict[str, Any]], Awaitable[Any]]
 class CommandServer:
     """Runs commands filed for this process, each in its own task, and files the replies."""
 
-    def __init__(self, handlers: dict[str, Handler]) -> None:
+    def __init__(self, handlers: dict[str, Handler], *, target: str = DEFAULT_TARGET) -> None:
         self._handlers = handlers
+        self._target = target
         self._running: set[asyncio.Task[None]] = set()
         self.handled = 0
 
     def sweep(self) -> None:
         """Drop stale commands and uncollected replies, e.g. at startup."""
         now = time.time()
-        for path in _commands().glob("*.json"):
+        for path in _commands(self._target).glob("*.json"):
             data = _read(path)
             if data is None or now - float(data.get("created_at", 0)) > COMMAND_MAX_AGE_S:
                 with contextlib.suppress(OSError):
@@ -205,7 +220,7 @@ class CommandServer:
         self.sweep()
         try:
             while True:
-                for path in sorted(_commands().glob("*.json")):
+                for path in sorted(_commands(self._target).glob("*.json")):
                     data = _read(path)
                     with contextlib.suppress(OSError):
                         path.unlink()
