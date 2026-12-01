@@ -28,7 +28,9 @@ _REVISION = text("SELECT revision FROM map_source_state WHERE id = 1")
 
 
 async def source_revision(session: AsyncSession) -> bytes | None:
-    if session.get_bind().dialect.name != "sqlite":
+    # Maintained by triggers on SQLite (migrations 0029-0033) and PostgreSQL
+    # (app.db.postgres.install_map_revision); absent on anything else.
+    if session.get_bind().dialect.name not in ("sqlite", "postgresql"):
         return None
     revision = await session.scalar(_REVISION)
     return revision if isinstance(revision, bytes) and len(revision) == 16 else None
@@ -43,7 +45,7 @@ async def cached(
     response_headers: MutableHeaders | None = None,
 ) -> MapLayer:
     """Read a layer for the current revision. Only the default layers also persist on disk."""
-    if session.get_bind().dialect.name != "sqlite":
+    if session.get_bind().dialect.name not in ("sqlite", "postgresql"):
         return await compute()
 
     async with _locks.setdefault(key, asyncio.Lock()):

@@ -127,6 +127,11 @@ class TestMigrations:
         missing: list[str] = []
         for name, table in Base.metadata.tables.items():
             for index in table.indexes:
+                # An index the model declares for PostgreSQL alone (``ddl_if``) is not
+                # SQLite's to create.
+                only = getattr(index, "_ddl_if", None)
+                if only is not None and only.dialect not in (None, "sqlite"):
+                    continue
                 if (name, index.name) not in actual:
                     missing.append(f"{name}.{index.name}")
         assert not missing, f"migrations do not create: {sorted(missing)}"

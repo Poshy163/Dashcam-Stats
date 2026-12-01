@@ -630,6 +630,15 @@ class TrackedObject(Base):
             sqlite_where=text("crop_path IS NOT NULL"),
             postgresql_where=text("crop_path IS NOT NULL"),
         ),
+        # PostgreSQL's plan for the same page: walk sightings newest first and stop after
+        # the fifty visible ones, instead of sorting every candidate (0.44 s on the live
+        # library). SQLite gets there from ix_tracks_vehicle_list and does not need it.
+        Index(
+            "ix_tracks_vehicle_recent",
+            text("first_seen_at DESC NULLS LAST"),
+            text("id DESC"),
+            postgresql_where=text("crop_path IS NOT NULL"),
+        ).ddl_if(dialect="postgresql"),
     )
 
 
