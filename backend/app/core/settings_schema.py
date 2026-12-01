@@ -1218,6 +1218,17 @@ SETTINGS: tuple[SettingDef, ...] = (
         requires="ingest.carplay_timing",
     ),
     SettingDef(
+        "telemetry.camera_gps_warned",
+        "Drives already reported for a frozen camera GPS stamp",
+        "string",
+        "",
+        "telemetry",
+        "Managed by the camera GPS check, so each frozen drive is logged once rather than "
+        "again after every restart. Holds only the last week's drives.",
+        read_only=True,
+        hidden=True,
+    ),
+    SettingDef(
         "ingest.carplay_codec_trace_until_unix_s",
         "CarPlay codec trace deadline",
         "int",

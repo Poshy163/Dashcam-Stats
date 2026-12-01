@@ -10,6 +10,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from sqlalchemy import select
 
 from app.db.models import (
     OBDBundle,
@@ -142,7 +143,7 @@ async def test_a_frozen_stamp_is_called_frozen(db_session):
     await _footage(db_session, "frozen", frozen=True)
     check = await camera_gps.camera_gps_check(db_session, drive)
     assert check["status"] == "frozen"
-    assert check["overlay_max_speed_kmh"] == 0.0
+    assert check["overlay_top_speed_kmh"] == 0.0
     assert check["overlay_positions"] <= MINUTES
 
 
@@ -177,6 +178,7 @@ async def test_recent_frozen_drives_are_listed_and_warned_about_once(db_session,
     await _footage(db_session, "good", start=later, frozen=False)
     await _drive(db_session, "bad")
     await _footage(db_session, "bad", frozen=True)
+    await db_session.commit()  # the warned list is written through its own connection
     now = BASE + timedelta(hours=5)
 
     first = await camera_gps.recent_frozen_drives(db_session, now=now)
@@ -184,6 +186,66 @@ async def test_recent_frozen_drives_are_listed_and_warned_about_once(db_session,
     second = await camera_gps.recent_frozen_drives(db_session, now=now)
     assert [row["drive_id"] for row in second] == ["bad"]
     assert [w["drive_id"] for w in warnings] == ["bad"], "one warning per drive, not per scan"
+
+
+async def test_one_misread_digit_does_not_set_the_top_speed(db_session):
+    """29 read as 294 on the first live drive; the page printed a 294 km/h top speed."""
+    drive = await _drive(db_session, "misread")
+    await _footage(db_session, "misread", frozen=False)
+    clip_id = await db_session.scalar(
+        select(Recording.id).where(Recording.filename == "misread_5_camera_0.ts")
+    )
+    point = TelemetryPoint(
+        recording_id=clip_id,
+        t_offset_s=30.5,
+        captured_at=BASE + timedelta(minutes=5, seconds=30, milliseconds=500),
+        lat=-34.9,
+        lon=138.6,
+        has_fix=True,
+        speed_kmh=294.0,
+    )
+    db_session.add(point)
+    await db_session.flush()
+    check = await camera_gps.camera_gps_check(db_session, drive)
+    assert check["status"] == "ok"
+    assert check["overlay_top_speed_kmh"] == 48.0
+
+
+async def test_a_restart_does_not_warn_about_the_same_drive_again(db_session, monkeypatch):
+    """Two deploys in one night logged the same eight warnings three times."""
+    from app.core.settings_service import get_settings_service
+
+    warnings = []
+    monkeypatch.setattr(
+        camera_gps.log, "warning", lambda message, **context: warnings.append(context)
+    )
+    await _drive(db_session, "restart")
+    await _footage(db_session, "restart", frozen=True)
+    await db_session.commit()
+    now = BASE + timedelta(hours=2)
+
+    assert [r["drive_id"] for r in await camera_gps.recent_frozen_drives(db_session, now=now)] == [
+        "restart"
+    ]
+    camera_gps.forget_verdicts()  # what a restart does to the in-process cache
+    assert [r["drive_id"] for r in await camera_gps.recent_frozen_drives(db_session, now=now)] == [
+        "restart"
+    ]
+    assert [w["drive_id"] for w in warnings] == ["restart"], "warned again after a restart"
+    stored = get_settings_service().get_nowait(camera_gps.WARNED_KEY)
+    assert stored.split() == ["restart"]
+
+
+async def test_the_warned_list_only_keeps_the_weeks_drives(db_session, monkeypatch):
+    from app.core.settings_service import get_settings_service
+
+    monkeypatch.setattr(camera_gps.log, "warning", lambda message, **context: None)
+    await get_settings_service().set(camera_gps.WARNED_KEY, "long-gone-drive", internal=True)
+    await _drive(db_session, "fresh")
+    await _footage(db_session, "fresh", frozen=True)
+    await db_session.commit()
+    await camera_gps.recent_frozen_drives(db_session, now=BASE + timedelta(hours=2))
+    assert get_settings_service().get_nowait(camera_gps.WARNED_KEY).split() == ["fresh"]
 
 
 async def test_old_drives_are_left_out(db_session):

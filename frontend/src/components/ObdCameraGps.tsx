@@ -34,7 +34,7 @@ export function ObdCameraGps({ driveId }: { driveId: string }) {
             <dl className="mt-2 flex flex-wrap gap-x-5 gap-y-1 text-xs tabular text-content-muted">
               <div><dt>Engine: moving</dt><dd>{percent(check.obdMovingShare)} of the drive</dd></div>
               <div><dt>Stamp: showing a speed</dt><dd>{percent(check.overlayMovingShare)} of {check.overlayReadings.toLocaleString()} readings</dd></div>
-              <div><dt>Stamp top speed</dt><dd>{check.overlayMaxSpeedKmh != null ? `${check.overlayMaxSpeedKmh.toFixed(0)} km/h` : '—'}</dd></div>
+              <div><dt>Stamp top speed (95th percentile)</dt><dd>{check.overlayTopSpeedKmh != null ? `${check.overlayTopSpeedKmh.toFixed(0)} km/h` : '—'}</dd></div>
               <div><dt>Distinct positions</dt><dd>{check.overlayPositions.toLocaleString()}</dd></div>
             </dl>
           )}

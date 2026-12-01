@@ -19,6 +19,7 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import select
 
 from app.core.logging import get_logger
+from app.core.settings_service import get_settings_service
 from app.db.models import OBDDrive, OBDSample, Recording, StageState, TelemetryPoint
 
 log = get_logger(__name__)
@@ -38,8 +39,23 @@ MAX_SAMPLE_GAP_S = 10.0
 #: sits at or near zero. Tunnels and lost fixes remove readings, not speed, so they do not
 #: pull a healthy drive anywhere near this.
 FROZEN_RATIO = 0.2
+#: Where among the moving readings the reported top speed is taken.
+TOP_PERCENTILE = 0.95
 #: Clips are one minute long; this catches one that began before the logger did.
 CLIP_LEAD = timedelta(minutes=2)
+
+
+def _top_speed(speeds: list[float]) -> float | None:
+    """The 95th percentile of the readings that show movement, not the single highest.
+
+    One misread digit is enough to turn 29 into 294: the first drive this check saw after
+    going live reported a 294 km/h top speed on a 2.7 km run that never passed 70. The verdict
+    never depended on it, but the drive page printed it.
+    """
+    moving = sorted(s for s in speeds if s >= OVERLAY_MOVING_KMH)
+    if not moving:
+        return max(speeds) if speeds else None
+    return moving[int(TOP_PERCENTILE * (len(moving) - 1))]
 
 
 def _status(
@@ -79,7 +95,7 @@ async def camera_gps_check(session, drive: OBDDrive) -> dict:
         "overlay_readings": 0,
         "overlay_moving_readings": 0,
         "overlay_moving_share": 0.0,
-        "overlay_max_speed_kmh": None,
+        "overlay_top_speed_kmh": None,
         "overlay_positions": 0,
         "recordings": 0,
         "pending_recordings": 0,
@@ -125,7 +141,7 @@ async def camera_gps_check(session, drive: OBDDrive) -> dict:
     )
 
     readings = moving = 0
-    top: float | None = None
+    speeds: list[float] = []
     positions: set[tuple[float, float]] = set()
     for chunk in range(0, len(clip_ids), 500):
         rows = await session.execute(
@@ -143,7 +159,7 @@ async def camera_gps_check(session, drive: OBDDrive) -> dict:
                 continue
             readings += 1
             moving += speed >= OVERLAY_MOVING_KMH
-            top = speed if top is None else max(top, speed)
+            speeds.append(speed)
 
     obd_share = min(1.0, obd_moving_s / window_s) if window_s else 0.0
     overlay_share = moving / readings if readings else 0.0
@@ -154,7 +170,7 @@ async def camera_gps_check(session, drive: OBDDrive) -> dict:
         overlay_readings=readings,
         overlay_moving_readings=moving,
         overlay_moving_share=round(overlay_share, 3),
-        overlay_max_speed_kmh=top,
+        overlay_top_speed_kmh=_top_speed(speeds),
         overlay_positions=len(positions),
         recordings=len(clip_ids),
         pending_recordings=pending,
@@ -166,6 +182,26 @@ async def camera_gps_check(session, drive: OBDDrive) -> dict:
 RECENT = timedelta(days=7)
 #: Drives already given a final verdict this process, so a scan does not recompute them.
 _settled: dict[str, str] = {}
+#: Drives already warned about, kept in settings so a restart does not warn again. Every
+#: restart used to re-log the whole week's frozen drives; two deploys in one night logged the
+#: same eight warnings three times.
+WARNED_KEY = "telemetry.camera_gps_warned"
+
+
+def _warned() -> set[str]:
+    try:
+        raw = get_settings_service().get_nowait(WARNED_KEY)
+    except Exception:
+        return set()
+    return set(str(raw or "").split())
+
+
+async def _remember_warned(drive_ids: set[str]) -> None:
+    try:
+        await get_settings_service().set(WARNED_KEY, " ".join(sorted(drive_ids)), internal=True)
+    except Exception as exc:
+        # Losing this only means one repeated warning after the next restart.
+        log.debug("could not record the warned drives", error=type(exc).__name__)
 
 
 async def recent_frozen_drives(session, *, now: datetime | None = None) -> list[dict]:
@@ -173,7 +209,8 @@ async def recent_frozen_drives(session, *, now: datetime | None = None) -> list[
 
     Verdicts other than ``pending`` are final for a finished drive and are kept for the life
     of the process; ``pending`` is asked again on the next call. A newly frozen drive is
-    logged as a warning the first time it is seen.
+    logged as a warning once, ever: the warned set survives restarts and only ever holds the
+    week's drives.
     """
     cutoff = (now or datetime.now(UTC)) - RECENT
     drives = (
@@ -188,6 +225,8 @@ async def recent_frozen_drives(session, *, now: datetime | None = None) -> list[
         .all()
     )
     frozen = []
+    warned = _warned()
+    newly_warned = False
     for drive in drives:
         verdict = _settled.get(drive.drive_id)
         check = None
@@ -196,7 +235,9 @@ async def recent_frozen_drives(session, *, now: datetime | None = None) -> list[
             verdict = str(check["status"])
             if verdict != "pending":
                 _settled[drive.drive_id] = verdict
-                if verdict == "frozen":
+                if verdict == "frozen" and drive.drive_id not in warned:
+                    warned.add(drive.drive_id)
+                    newly_warned = True
                     log.warning(
                         "the camera's GPS stamp looked frozen while the engine said the car "
                         "was moving",
@@ -213,6 +254,9 @@ async def recent_frozen_drives(session, *, now: datetime | None = None) -> list[
                     "distance_km": drive.distance_km,
                 }
             )
+    if newly_warned:
+        # Only the week's drives: older ones can never be listed, so never warned again.
+        await _remember_warned(warned & {drive.drive_id for drive in drives})
     return frozen
 
 

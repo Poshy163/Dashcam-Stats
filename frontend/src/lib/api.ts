@@ -796,7 +796,8 @@ export interface OBDCameraGps {
   overlayReadings: number
   overlayMovingReadings: number
   overlayMovingShare: number
-  overlayMaxSpeedKmh: number | null
+  /** 95th percentile of the readings showing movement, so one misread digit cannot set it. */
+  overlayTopSpeedKmh: number | null
   overlayPositions: number
   recordings: number
   pendingRecordings: number
