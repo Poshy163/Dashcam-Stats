@@ -36,9 +36,62 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  backend:
-    name: Backend (lint + tests)
+  # Which parts of the tree this push touched, so a job whose inputs did not change can be
+  # skipped. Only a branch push with a known previous commit is narrowed; pull requests,
+  # tags, manual runs and anything this cannot work out run everything.
+  changes:
+    name: Detect what changed
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      android: ${{ steps.diff.outputs.android }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 50
+      - id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -eu
+          android=true
+          known_before=false
+          if [ "$EVENT" = push ] && [ "$REF_TYPE" = branch ] && [ -n "$BEFORE" ]; then
+            if ! echo "$BEFORE" | grep -qE '^0+$' && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+              known_before=true
+            fi
+          fi
+          if [ "$known_before" = true ]; then
+            git diff --name-only "$BEFORE" "$GITHUB_SHA" > "$RUNNER_TEMP/changed.txt"
+            echo "changed since $BEFORE:"
+            cat "$RUNNER_TEMP/changed.txt"
+            if ! grep -qE '^(android/|[.]github/workflows/)' "$RUNNER_TEMP/changed.txt"; then
+              android=false
+            fi
+          fi
+          echo "android=$android" | tee -a "$GITHUB_OUTPUT"
+
+  # The suite is split four ways and the parts run side by side: three slices of the tests,
+  # and one job for lint, the dependency audit and the cases that need /proc to themselves.
+  # It was one job of 5.5 minutes, and every other job and the publish waited on it.
+  backend:
+    name: Backend (${{ matrix.label }})
+    runs-on: ubuntu-latest
+    strategy:
+      # Let the other parts finish, so "Re-run failed jobs" repeats only the part that failed.
+      fail-fast: false
+      matrix:
+        include:
+          - label: lint + /proc cases
+            shard: ""
+          - label: tests 1/3
+            shard: 1/3
+          - label: tests 2/3
+            shard: 2/3
+          - label: tests 3/3
+            shard: 3/3
     steps:
       - uses: actions/checkout@v4
 
@@ -110,6 +163,7 @@ jobs:
           pip check
 
       - name: Audit locked Python dependencies
+        if: matrix.shard == ''
         run: |
           python -m venv "$RUNNER_TEMP/lock-audit"
           "$RUNNER_TEMP/lock-audit/bin/pip" install pip-audit==2.10.1
@@ -127,11 +181,13 @@ jobs:
       # pinned exactly in requirements-dev.txt now, and tests/test_code_style.py fails if
       # the two ever drift apart again.
       - name: Ruff
+        if: matrix.shard == ''
         run: |
           ruff --version
           ruff check backend/app backend/scripts tests docker/install-intel-runtime.py
 
       - name: Ruff format check
+        if: matrix.shard == ''
         run: ruff format --check backend/app backend/scripts tests docker/install-intel-runtime.py
 
       - name: Generate test fixtures
@@ -142,15 +198,20 @@ jobs:
       # a 16-core machine, and this job was the critical path the whole rest of CI waited
       # on. `-v` is dropped with it: 1,700 test names interleaved from four workers is not
       # a readable log, and --durations still names anything slow.
+      #
+      # `--shard I/N` (tests/conftest.py) deals whole test files to N groups by test count,
+      # so the three slices together run exactly the suite the single job used to.
       - name: Pytest
+        if: matrix.shard != ''
         env:
           PYTHONPATH: backend
-        run: pytest tests -n auto -m "not alone_in_proc" --tb=short --durations=15
+        run: pytest tests -n auto -m "not alone_in_proc" --shard "${{ matrix.shard }}" --tb=short --durations=15
 
       # The codec lock cases prove process absence from the runner's real /proc, which the
       # other xdist workers fill with forks and execs. A correct recovery was refused as
       # unprovable on two of six consecutive pushes; alone, nothing else is spawning.
       - name: Pytest (cases that need /proc to themselves)
+        if: matrix.shard == ''
         env:
           PYTHONPATH: backend
         run: pytest tests/test_carplay_codec_lock.py -m alone_in_proc --tb=short --durations=5
@@ -202,6 +263,11 @@ jobs:
 
   android-obd-logger:
     name: Android OBD logger (tests + lint + APK)
+    # Four minutes of Gradle, and most pushes never touch the companion. A skipped job
+    # does not fail the workflow, so release.yml's `needs: ci` gate is unchanged: a push
+    # that does change android/ (or this workflow) still has to pass it to publish.
+    needs: changes
+    if: needs.changes.outputs.android == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:

@@ -42,10 +42,15 @@ jobs:
 
       - uses: docker/setup-buildx-action@v3
 
+      # Every attempt of this run, not only the current one. "Re-run failed jobs" does not
+      # repeat a Docker build that passed, so its image is still the attempt-1 artifact; the
+      # exact-name download failed on 1 Dec 2026 after a flaky test was re-run. The newest
+      # attempt is the one loaded, and the image-ID check below still refuses anything that
+      # is not the image this run's tests passed.
       - name: Download this run's tested image
         uses: actions/download-artifact@v4
         with:
-          name: tested-image-${{ github.run_id }}-${{ github.run_attempt }}
+          pattern: tested-image-${{ github.run_id }}-*
           path: ${{ runner.temp }}/tested-image
 
       - name: Verify and load the tested image
@@ -55,6 +60,9 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/tested-image"
+          newest="$(ls -d tested-image-* | sort -t- -k4,4n | tail -n 1)"
+          echo "using $newest"
+          cd "$newest"
           sha256sum --check dashcam-tested-image.sha256
           docker load --input dashcam-tested-image.tar.gz
           actual="$(docker image inspect --format '{{.Id}}' dashcam-analyser:ci)"

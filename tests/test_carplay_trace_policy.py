@@ -400,7 +400,15 @@ def run_shell(shell, tmp_path, source):
     script = tmp_path / "policy.sh"
     script.write_text(source, encoding="utf-8", newline="\n")
     return subprocess.run(
-        [shell, str(script)], cwd=tmp_path, text=True, capture_output=True, timeout=10, check=True
+        # 25 s, not 10: a loaded CI runner took longer than 10 s to reap children on 1 Dec
+        # 2026 while the same case takes 2 s locally. Still below the scripts' `sleep 30`,
+        # so a child that is never reaped still fails here rather than passing late.
+        [shell, str(script)],
+        cwd=tmp_path,
+        text=True,
+        capture_output=True,
+        timeout=25,
+        check=True,
     ).stdout.splitlines()
 
 

@@ -218,6 +218,54 @@ async def client(db_session):
         yield c
 
 
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption(
+        "--shard",
+        default=None,
+        metavar="I/N",
+        help="Run only the I-th of N groups of test files (CI runs the groups in parallel).",
+    )
+
+
+def _shard_of_each_file(items: list[pytest.Item], total: int) -> dict[str, int]:
+    """Deal test files to ``total`` groups, biggest first, each to the lightest group.
+
+    Whole files, so a module's fixtures are set up once. Weighted by test count, which is a
+    rough proxy for time but needs no stored timings, and deterministic: every xdist worker
+    collects the same items and must arrive at the same split.
+    """
+    counts: dict[str, int] = {}
+    for item in items:
+        path = item.nodeid.split("::", 1)[0]
+        counts[path] = counts.get(path, 0) + 1
+    loads = [0] * total
+    owner: dict[str, int] = {}
+    for path in sorted(counts, key=lambda name: (-counts[name], name)):
+        group = loads.index(min(loads))
+        owner[path] = group
+        loads[group] += counts[path]
+    return owner
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    spec = config.getoption("--shard")
+    if not spec:
+        return
+    try:
+        index, total = (int(part) for part in spec.split("/"))
+    except ValueError:
+        raise pytest.UsageError(f"--shard expects I/N, got {spec!r}") from None
+    if not 1 <= index <= total:
+        raise pytest.UsageError(f"--shard {spec}: I must be between 1 and N")
+    owner = _shard_of_each_file(items, total)
+    keep, drop = [], []
+    for item in items:
+        (keep if owner[item.nodeid.split("::", 1)[0]] == index - 1 else drop).append(item)
+    if drop:
+        config.hook.pytest_deselected(items=drop)
+        items[:] = keep
+
+
 def pytest_configure(config: pytest.Config) -> None:
     config.addinivalue_line("markers", "needs_ffmpeg: requires a real ffmpeg binary")
     config.addinivalue_line("markers", "slow: decodes video and takes a few seconds")

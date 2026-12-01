@@ -41,10 +41,12 @@ def test_release_downloads_this_runs_tested_image_without_rebuilding():
     download = next(
         step for step in publish["steps"] if "download-artifact" in step.get("uses", "")
     )
-    assert upload["with"]["name"] == download["with"]["name"]
-    assert "github.run_id" in upload["with"]["name"]
-    assert "github.run_attempt" in upload["with"]["name"]
-    assert "run-id" not in download["with"]
+    # Uploaded per attempt; downloaded across this run's attempts so "Re-run failed jobs"
+    # still finds the image a passing Docker build left in an earlier attempt.
+    assert upload["with"]["name"] == "tested-image-${{ github.run_id }}-${{ github.run_attempt }}"
+    assert download["with"]["pattern"] == "tested-image-${{ github.run_id }}-*"
+    assert "name" not in download["with"]
+    assert "run-id" not in download["with"], "never another run's artifacts"
     assert "github.event_name != 'pull_request'" in upload["if"]
     assert steps.index(upload) > next(
         index for index, step in enumerate(steps) if step.get("name") == "Smoke test the image"
@@ -54,6 +56,7 @@ def test_release_downloads_this_runs_tested_image_without_rebuilding():
     )
     assert verification["env"]["EXPECTED_IMAGE_ID"] == "${{ needs.ci.outputs.image-id }}"
     assert 'test "$actual" = "$EXPECTED_IMAGE_ID"' in verification["run"]
+    assert "sort -t- -k4,4n | tail -n 1" in verification["run"], "load the newest attempt"
     assert 'test "$revision" = "$EXPECTED_REVISION"' in verification["run"]
 
 
