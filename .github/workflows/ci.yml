@@ -262,7 +262,7 @@ jobs:
         run: npm run build
 
   android-obd-logger:
-    name: Android OBD logger (tests + lint + APK)
+    name: Android OBD logger (${{ matrix.part }})
     # Four minutes of Gradle, and most pushes never touch the companion. A skipped job
     # does not fail the workflow, so release.yml's `needs: ci` gate is unchanged: a push
     # that does change android/ (or this workflow) still has to pass it to publish.
@@ -270,6 +270,21 @@ jobs:
     if: needs.changes.outputs.android == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    # Two halves side by side instead of one 4.4-minute Gradle run. The debug half shares
+    # one debug compile between the unit tests, debug lint and the debug APK; the release
+    # half does the release lint and APK. Each pays Gradle's ~1 minute of start-up, and
+    # together they still build and check exactly what the single job did.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: tests + debug lint + APK
+            tasks: :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
+            # Only this half runs Robolectric, so only it saves the download cache.
+            save-cache: true
+          - part: release lint + APK
+            tasks: :app:lintRelease :app:assembleRelease
+            save-cache: false
     steps:
       - uses: actions/checkout@v4
 
@@ -317,16 +332,10 @@ jobs:
         timeout-minutes: 10
         # Release stays unsigned in untrusted PR CI. Production signing is an explicit,
         # protected local/release operation documented with the companion.
-        run: >-
-          bash ./gradlew --no-daemon
-          :app:testDebugUnitTest
-          :app:lintDebug
-          :app:lintRelease
-          :app:assembleDebug
-          :app:assembleRelease
+        run: bash ./gradlew --no-daemon ${{ matrix.tasks }}
 
       - name: Save Gradle downloads
-        if: success() && github.event_name != 'pull_request' && steps.gradle-downloads.outputs.cache-hit != 'true'
+        if: success() && matrix.save-cache && github.event_name != 'pull_request' && steps.gradle-downloads.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         timeout-minutes: 2
         continue-on-error: true

@@ -72,3 +72,27 @@ def test_obd_logger_production_signing_is_explicit_and_secrets_are_ignored() -> 
     assert "*.keystore" in ignored
     assert "development/build-verification artifacts only" in docs
     assert "Signer #1 certificate SHA-256 digest" in docs
+
+
+def test_the_split_android_job_still_runs_every_task_exactly_once() -> None:
+    """The Android job runs as two parallel halves; together they must still run each task
+    the single job did, once, and run Gradle with each half's own task list."""
+    import yaml
+
+    ci = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
+    job = ci["jobs"]["android-obd-logger"]
+    halves = job["strategy"]["matrix"]["include"]
+    tasks = [task for half in halves for task in half["tasks"].split()]
+    assert sorted(tasks) == sorted(
+        [
+            ":app:testDebugUnitTest",
+            ":app:lintDebug",
+            ":app:lintRelease",
+            ":app:assembleDebug",
+            ":app:assembleRelease",
+        ]
+    )
+    assert job["strategy"]["fail-fast"] is False
+    build = next(step for step in job["steps"] if step.get("name") == "Test, lint and assemble")
+    assert "${{ matrix.tasks }}" in build["run"]
+    assert sum(1 for half in halves if half["save-cache"]) == 1, "one half saves the cache"
