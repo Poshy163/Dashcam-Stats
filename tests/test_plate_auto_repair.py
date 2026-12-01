@@ -1,5 +1,6 @@
 from datetime import UTC, datetime
 
+import pytest
 from sqlalchemy import select
 
 from app.core.settings_service import get_settings_service
@@ -96,6 +97,7 @@ async def test_automatic_repair_can_be_disabled(db_session):
     assert await queue_plate_repairs(db_session) == 0
 
 
+@pytest.mark.sqlite_only
 async def test_v4_zero_plate_footage_is_backed_up_then_queued_for_v5(db_session, monkeypatch):
     from app.pipeline import plate_repair
 
@@ -114,6 +116,7 @@ async def test_v4_zero_plate_footage_is_backed_up_then_queued_for_v5(db_session,
     assert job.recording_id == rec.id
 
 
+@pytest.mark.sqlite_only
 async def test_unavailable_backup_does_not_invalidate_or_enqueue(db_session, monkeypatch):
     import pytest
 
@@ -158,6 +161,7 @@ async def test_missing_source_coordinates_rebuild_detection_only_where_needed(db
     assert job.stages == ["detection", "plates"]
 
 
+@pytest.mark.sqlite_only
 async def test_plate_upgrade_backup_is_reused_without_overwriting_original(db_session):
     import sqlite3
 

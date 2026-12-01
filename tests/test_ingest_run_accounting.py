@@ -161,6 +161,7 @@ async def test_in_run_peak_survives_late_imports_and_ignores_legacy_and_other_wi
     assert doc["footage_found_files"] is None
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("incompatible", [False, True])
 def test_interrupted_accounting_migration_protects_legacy_rows(app_config, incompatible):
     config = alembic_config()

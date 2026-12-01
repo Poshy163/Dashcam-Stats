@@ -41,6 +41,7 @@ def snapshot(count=512):
     )
 
 
+@pytest.mark.sqlite_only
 async def test_full_snapshot_respects_sqlite_variable_limit_and_stays_idempotent(db_session):
     engine = get_engine()
 
@@ -85,6 +86,7 @@ async def test_pruning_excess_rows_does_not_build_an_unbounded_bind_list(db_sess
         assert await connection.scalar(select(func.count(OBDLoggerEvent.id))) == 1
 
 
+@pytest.mark.sqlite_only
 async def test_event_write_lock_does_not_wait_past_its_observability_budget(
     db_session, app_config, monkeypatch
 ):
@@ -110,6 +112,7 @@ async def test_event_write_lock_does_not_wait_past_its_observability_budget(
     assert await obd_events.store_event_snapshot(snapshot(2)) == (1, 1, 0)
 
 
+@pytest.mark.sqlite_only
 async def test_cancelling_a_contended_event_write_settles_and_restores_pool_policy(
     db_session, app_config
 ):

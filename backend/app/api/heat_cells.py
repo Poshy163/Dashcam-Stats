@@ -23,6 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from app.api.visibility import visible_revision
+from app.db.dialect import observation_second
 from app.db.models import Camera, Journey, Recording, TelemetryPoint
 from app.osd.reasons import DRAWABLE
 
@@ -100,7 +101,7 @@ def _aggregate(
     # without a timestamp, and those rows would otherwise count as nothing at all.
     # strftime returns text. A time-less fix uses its integer row ID, which SQLite
     # counts separately even if an epoch second happens to have the same digits.
-    second = func.coalesce(func.strftime(literal_column("'%s'"), points.captured_at), points.id)
+    second = observation_second(points.captured_at, points.id)
     weight = func.count(distinct(second))
     recordings = select(Recording.id).where(visible_revision(Recording.telemetry_revision))
     if camera is not None:

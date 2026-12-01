@@ -7,9 +7,10 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from sqlalchemy import Float, bindparam, cast, func, select
+from sqlalchemy import bindparam, select
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
+from app.db.dialect import number_after
 from app.db.models import IngestRun, UnitLogEntry
 from app.ingest import band, temperature_capture, temperature_history, transport
 from app.ingest.models import RemoteFile
@@ -83,7 +84,7 @@ async def observed_temperature(session: AsyncSession, start: datetime, end: date
     message = UnitLogEntry.message
     # The verified journal serializes " soc=<degrees> | event=temperature_capture".
     # Rank on the server and validate the actual records before returning a temperature.
-    degrees = cast(func.substr(message, func.instr(message, " soc=") + 5), Float)
+    degrees = number_after(message, " soc=")
     rows = await session.execute(
         select(UnitLogEntry.occurred_at, message)
         .where(

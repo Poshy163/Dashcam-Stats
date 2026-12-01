@@ -7,6 +7,8 @@ from sqlalchemy import text
 
 from app.db.models import Camera, CameraRole, Journey, Recording, RecordingState, TelemetryPoint
 
+pytestmark = pytest.mark.sqlite_only  # SQLite's own behaviour; see conftest's PostgreSQL mode
+
 
 async def _token(session) -> bytes:
     value = await session.scalar(text("SELECT revision FROM map_source_state WHERE id = 1"))

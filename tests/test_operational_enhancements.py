@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from sqlalchemy import select
 
 from app.db.backup import create_backup, validate_database
@@ -442,6 +443,7 @@ def test_protected_and_tagged_recordings_are_retention_events():
     assert not _is_event(Recording(rel_path="n.ts", filename="n.ts"))
 
 
+@pytest.mark.sqlite_only
 async def test_online_backup_is_a_valid_database(db_session):
     await db_session.flush()
     backup = create_backup()

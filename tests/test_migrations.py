@@ -16,6 +16,8 @@ from app.db import models
 from app.db.models import Base, Camera, CameraRole, OBDBundle, OBDDrive, OsdProfile
 from app.db.session import current_revision, dispose_engine, get_engine, init_db, session_scope
 
+pytestmark = pytest.mark.sqlite_only  # SQLite's own behaviour; see conftest's PostgreSQL mode
+
 
 @pytest.fixture
 async def migrated(app_config):

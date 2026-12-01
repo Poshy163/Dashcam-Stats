@@ -66,6 +66,7 @@ async def concurrent_writer(name):
         await asyncio.wait_for(other.commit(), timeout=2)
 
 
+@pytest.mark.sqlite_only
 async def test_crop_io_allows_other_writer_and_keeps_old_rows_visible(db_session, monkeypatch):
     recording, track = await seed(db_session)
     before = await observations(recording.id)
@@ -204,6 +205,7 @@ async def test_retry_reuses_completed_crops_after_rollback(db_session, app_confi
     assert all((app_config.media_dir / path).is_file() for row in after for path in row[1:])
 
 
+@pytest.mark.sqlite_only
 async def test_repeated_cancel_joins_crop_worker_before_removing_its_files(
     db_session, app_config, monkeypatch
 ):

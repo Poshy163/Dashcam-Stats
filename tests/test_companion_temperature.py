@@ -397,6 +397,7 @@ async def test_transport_rejects_incomplete_or_unframed_payloads(monkeypatch, re
         await capture._read_file("unit", "/safe/manifest.json")
 
 
+@pytest.mark.sqlite_only
 async def test_real_database_lock_is_short_and_not_cached(monkeypatch, db_session):
     content, _ = fixture()
     monkeypatch.setattr(capture.adb, "shell", Remote(content).shell)

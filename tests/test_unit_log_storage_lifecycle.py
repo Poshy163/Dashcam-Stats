@@ -30,6 +30,7 @@ def line(index, **changes):
     return unit_logs.ParsedLine(**(values | changes))
 
 
+@pytest.mark.sqlite_only
 async def test_large_import_uses_bounded_executemany_and_retains_every_distinct_line(db_session):
     entries = [line(index) for index in range(1_001)]
     inserts = []

@@ -66,18 +66,15 @@ async def revalidate_motion(*, limit: int = 10) -> int:
 
 
 async def motion_coverage(session) -> dict:
+    # Grouped by the labelled columns: two spellings of the same JSON path carry separate
+    # bind parameters, which PostgreSQL will not treat as one expression.
+    revision = Journey.motion_json["revision"].as_string().label("motion_revision")
+    status = Journey.motion_json["status"].as_string().label("motion_status")
     groups = (
         await session.execute(
-            select(
-                Journey.motion_json["revision"].as_string(),
-                Journey.motion_json["status"].as_string(),
-                func.count(Journey.id),
-            )
+            select(revision, status, func.count(Journey.id))
             .where(assessable_journeys())
-            .group_by(
-                Journey.motion_json["revision"].as_string(),
-                Journey.motion_json["status"].as_string(),
-            )
+            .group_by(revision, status)
         )
     ).all()
     result = {

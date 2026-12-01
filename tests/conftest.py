@@ -113,6 +113,93 @@ def damaged_clips(fixture_dir: Path) -> dict[str, Path]:
 # --------------------------------------------------------------------------------------
 
 
+# --------------------------------------------------------------------------------------
+# PostgreSQL mode (Phase 3 of docs/platform-migration-plan-2026-11-30.md)
+#
+# With DASHCAM_TEST_POSTGRES_URL set to an administrative connection
+# (postgresql://user:password@host:port/postgres), every test that uses ``app_config`` gets
+# a database of its own, cloned from a template that each pytest-xdist worker builds once
+# with the application's own schema creation. Without it, the suite runs on SQLite exactly
+# as before. Tests of SQLite itself are marked ``sqlite_only`` and skipped in this mode.
+# --------------------------------------------------------------------------------------
+
+POSTGRES_ADMIN_URL = os.environ.get("DASHCAM_TEST_POSTGRES_URL")
+
+
+class _PostgresDatabase:
+    def __init__(self, admin_url: str, name: str) -> None:
+        from sqlalchemy.engine import make_url
+
+        self._admin_url = admin_url
+        self.name = name
+        url = make_url(admin_url).set(database=name)
+        self.async_url = url.set(drivername="postgresql+asyncpg").render_as_string(
+            hide_password=False
+        )
+
+    def drop(self) -> None:
+        _admin_execute(self._admin_url, f'DROP DATABASE IF EXISTS "{self.name}" WITH (FORCE)')
+
+
+def _admin_execute(admin_url: str, statement: str) -> None:
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.engine import make_url
+
+    url = make_url(admin_url).set(drivername="postgresql+psycopg")
+    engine = create_engine(url, isolation_level="AUTOCOMMIT")
+    try:
+        with engine.connect() as connection:
+            connection.execute(text(statement))
+    finally:
+        engine.dispose()
+
+
+_postgres_template: str | None = None
+
+
+def _postgres_template_name() -> str:
+    """Build this worker's template once: the schema exactly as the app creates it."""
+    global _postgres_template
+    if _postgres_template is not None:
+        return _postgres_template
+    from sqlalchemy import create_engine
+    from sqlalchemy.engine import make_url
+
+    worker = os.environ.get("PYTEST_XDIST_WORKER", "main")
+    name = f"dashcam_test_template_{worker}_{os.getpid()}"
+    _admin_execute(POSTGRES_ADMIN_URL, f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+    _admin_execute(POSTGRES_ADMIN_URL, f'CREATE DATABASE "{name}"')
+    from app.db.postgres import create_schema
+
+    url = make_url(POSTGRES_ADMIN_URL).set(drivername="postgresql+psycopg", database=name)
+    engine = create_engine(url)
+    try:
+        with engine.begin() as connection:
+            create_schema(connection)
+    finally:
+        engine.dispose()
+    _postgres_template = name
+    return name
+
+
+def _postgres_database() -> _PostgresDatabase:
+    import uuid
+
+    template = _postgres_template_name()
+    name = f"dashcam_test_{uuid.uuid4().hex[:16]}"
+    _admin_execute(POSTGRES_ADMIN_URL, f'CREATE DATABASE "{name}" TEMPLATE "{template}"')
+    return _PostgresDatabase(POSTGRES_ADMIN_URL, name)
+
+
+def _skip_sqlite_only(items: list[pytest.Item]) -> None:
+    if not POSTGRES_ADMIN_URL:
+        return
+    skip = pytest.mark.skip(reason="tests SQLite itself; running on PostgreSQL")
+    for item in items:
+        if item.get_closest_marker("sqlite_only"):
+            item.add_marker(skip)
+
+
 @pytest.fixture
 def temp_dirs(tmp_path: Path) -> tuple[Path, Path]:
     """An isolated (data_dir, footage_dir) pair.
@@ -139,7 +226,11 @@ def app_config(temp_dirs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch):
     data, footage = temp_dirs
     monkeypatch.setenv("DASHCAM_DATA_DIR", str(data))
     monkeypatch.setenv("DASHCAM_FOOTAGE_DIR", str(footage))
-    monkeypatch.delenv("DASHCAM_DATABASE_URL", raising=False)
+    database = _postgres_database() if POSTGRES_ADMIN_URL else None
+    if database is not None:
+        monkeypatch.setenv("DASHCAM_DATABASE_URL", database.async_url)
+    else:
+        monkeypatch.delenv("DASHCAM_DATABASE_URL", raising=False)
     get_config.cache_clear()
 
     cfg = get_config()
@@ -153,6 +244,8 @@ def app_config(temp_dirs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch):
 
     forget_tree_measurements()
     get_config.cache_clear()
+    if database is not None:
+        database.drop()
 
 
 @pytest.fixture
@@ -248,6 +341,7 @@ def _shard_of_each_file(items: list[pytest.Item], total: int) -> dict[str, int]:
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    _skip_sqlite_only(items)
     spec = config.getoption("--shard")
     if not spec:
         return

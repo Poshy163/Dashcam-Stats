@@ -296,6 +296,7 @@ async def test_late_request_with_original_lease_needs_subsequent_saved_phone_han
     assert result["status"] == "zlink_video" and result["helper"]["action"] == "waiting_connect"
 
 
+@pytest.mark.sqlite_only
 def test_carplay_schema_replays_without_data_loss_and_rejects_a_collision(app_config):
     import sqlite3
     from contextlib import closing

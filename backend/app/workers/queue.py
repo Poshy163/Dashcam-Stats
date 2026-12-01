@@ -24,6 +24,7 @@ from app.core import roles
 from app.core.backup_priority import backup_priority_active
 from app.core.logging import get_logger
 from app.core.settings_service import get_settings_service, local_midnight_utc
+from app.db.dialect import greatest
 from app.db.models import (
     BULK_PRIORITY,
     DURABLE_PROBE_KEYS,
@@ -1106,8 +1107,10 @@ async def reconcile_media_failure_hides(session: AsyncSession) -> int:
                 select(Recording).where(
                     Recording.ignored.is_(True),
                     Recording.file_missing.is_(False),
-                    func.json_extract(Recording.probe_json, "$.source_unusable") == 1,
-                    func.json_extract(Recording.probe_json, f"$.{_MEDIA_REVIEW_KEY}").is_(None),
+                    # JSON_EXTRACT on SQLite, ->> on PostgreSQL. A missing key and a JSON
+                    # null both read as NULL on either, as json_extract did.
+                    Recording.probe_json["source_unusable"].as_boolean().is_(True),
+                    Recording.probe_json[_MEDIA_REVIEW_KEY].as_string().is_(None),
                 )
             )
         ).scalars()
@@ -1202,7 +1205,7 @@ async def reclaim_interrupted(session: AsyncSession) -> int:
         .values(
             state=JobState.QUEUED,
             worker_id=None,
-            attempts=func.max(0, ProcessingJob.attempts - 1),
+            attempts=greatest(0, ProcessingJob.attempts - 1),
             progress=0.0,
             stage_current=None,
             resource_state=None,

@@ -12,6 +12,8 @@ from app.db.models import JobState, ProcessingJob, Recording, RecordingState
 from app.retention.planner import RetentionCandidate, RetentionPlan, execute
 from app.retention.safety import SafetyReport
 
+pytestmark = pytest.mark.sqlite_only  # SQLite's own behaviour; see conftest's PostgreSQL mode
+
 
 async def test_retention_releases_writer_before_unlink_and_between_passes(
     db_session, app_config, temp_dirs, monkeypatch

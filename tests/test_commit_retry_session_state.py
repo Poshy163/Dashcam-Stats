@@ -11,6 +11,7 @@ from app.db.models import Recording, StageState
 from app.db.session import get_session_factory
 
 
+@pytest.mark.sqlite_only
 async def test_commit_flush_lock_is_not_retried_on_an_inactive_session(db_session, monkeypatch):
     recording = Recording(filename="commit-lock.ts", rel_path="commit-lock.ts", vehicle_count=2)
     db_session.add(recording)

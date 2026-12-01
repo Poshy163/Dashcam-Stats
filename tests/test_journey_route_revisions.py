@@ -7,6 +7,8 @@ from sqlalchemy import create_engine, event, text
 from app.db.models import Camera, CameraRole, Journey, Recording, RecordingState, TelemetryPoint
 from app.db.session import alembic_config
 
+pytestmark = pytest.mark.sqlite_only  # SQLite's own behaviour; see conftest's PostgreSQL mode
+
 
 def test_interrupted_group_migration_can_be_retried(app_config):
     engine = create_engine(app_config.sync_sqlalchemy_url)

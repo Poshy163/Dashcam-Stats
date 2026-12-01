@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import pytest
 from sqlalchemy import update
 
 from app.api import map_cache, route_geometry_cache
@@ -13,6 +14,8 @@ from app.db.models import Recording, RecordingState, TelemetryPoint
 from app.db.session import session_scope
 from app.workers import scheduler as scheduler_module
 from app.workers.scheduler import Scheduler
+
+pytestmark = pytest.mark.sqlite_only  # SQLite's own behaviour; see conftest's PostgreSQL mode
 
 
 async def test_warm_and_foreground_share_builds_and_heat_does_not_wait_for_routes(

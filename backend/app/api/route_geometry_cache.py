@@ -19,9 +19,14 @@ def simplify_journey(rows: list[RouteFix], tolerance_m: float) -> Lines:
     for lat, lon, captured_at, recording_id, marked in rows:
         # UtcDateTime stores UTC in SQLite's timezone-less ISO format. Defer conversion
         # until a journey actually needs its gaps checked, and retain subsecond precision.
+        # PostgreSQL's driver hands back the timestamp itself.
         seconds = None
         if captured_at is not None:
-            instant = datetime.fromisoformat(captured_at)
+            instant = (
+                captured_at
+                if isinstance(captured_at, datetime)
+                else datetime.fromisoformat(captured_at)
+            )
             seconds = (
                 (instant - _UTC_EPOCH_NAIVE).total_seconds()
                 if instant.tzinfo is None

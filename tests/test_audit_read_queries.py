@@ -231,6 +231,7 @@ async def test_obd_chart_bound_preserves_extrema_and_full_resolution(client, lar
     assert len(response.content) < len(full.content) / 10
 
 
+@pytest.mark.sqlite_only
 async def test_obd_time_window_diagnostic_pagination_and_query_plan(client, large_drive):
     response = await client.get(
         f"/api/obd/drives/{large_drive}/series",

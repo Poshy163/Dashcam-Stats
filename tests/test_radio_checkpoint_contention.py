@@ -16,6 +16,8 @@ from app.db.models import IngestRadioTransition
 from app.db.session import get_engine, session_scope
 from app.ingest import radio_coordinator
 
+pytestmark = pytest.mark.sqlite_only  # SQLite's own behaviour; see conftest's PostgreSQL mode
+
 
 @pytest.fixture
 async def transition(db_session, monkeypatch):

@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.logging import get_logger
@@ -219,7 +219,8 @@ async def apply_known_damaged_policy(session: AsyncSession) -> DamagedPolicySumm
             Recording.file_missing.is_(False),
             or_(
                 Recording.state.in_([RecordingState.INVALID, RecordingState.IGNORED]),
-                func.json_extract(Recording.probe_json, "$.source_damaged") == 1,
+                # JSON_EXTRACT on SQLite, ->> on PostgreSQL.
+                Recording.probe_json["source_damaged"].as_boolean().is_(True),
             ),
         )
 

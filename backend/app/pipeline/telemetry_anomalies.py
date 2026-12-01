@@ -140,9 +140,14 @@ async def suspect_telemetry_recording_ids(
 
     # One damaged JSON payload cannot abort the remaining backlog. Preserve historical
     # SQL/JSON nulls, but return a non-object sentinel for invalid JSON.
-    provenance_json = case(
-        (func.json_valid(func.coalesce(point.quality_json, "null")), point.quality_json),
-        else_="[]",
+    provenance_json = (
+        # PostgreSQL's json type refuses invalid JSON on the way in.
+        point.quality_json
+        if session.get_bind().dialect.name == "postgresql"
+        else case(
+            (func.json_valid(func.coalesce(point.quality_json, "null")), point.quality_json),
+            else_="[]",
+        )
     )
     rows = await session.execute(
         select(

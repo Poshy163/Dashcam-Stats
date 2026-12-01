@@ -1,5 +1,6 @@
 """Database failures must keep their original cause and leave durable stage outcomes."""
 
+import pytest
 from sqlalchemy import delete, select, text, update
 
 from app.db.models import Recording, RecordingState, StageState, TelemetryPoint
@@ -46,6 +47,7 @@ async def test_failed_flush_recovers_before_reading_expired_recording(db_session
         )
 
 
+@pytest.mark.sqlite_only
 async def test_real_flush_lock_keeps_its_contention_classification(db_session, monkeypatch):
     recording = Recording(filename="locked.ts", rel_path="locked.ts", vehicle_count=2)
     db_session.add(recording)

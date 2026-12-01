@@ -12,6 +12,8 @@ from starlette.requests import Request
 
 from app.db import backup
 
+pytestmark = pytest.mark.sqlite_only  # SQLite's own behaviour; see conftest's PostgreSQL mode
+
 
 def head_revision() -> str:
     from alembic.script import ScriptDirectory

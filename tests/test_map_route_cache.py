@@ -1,5 +1,6 @@
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from sqlalchemy import update
 
 from app.api import route_geometry_cache
@@ -7,6 +8,8 @@ from app.api.geometry import simplify_indices, split_indices
 from app.api.routes import heatmap
 from app.db.models import Journey, Recording, RecordingState, TelemetryPoint
 from app.db.session import session_scope
+
+pytestmark = pytest.mark.sqlite_only  # SQLite's own behaviour; see conftest's PostgreSQL mode
 
 
 async def test_routes_reuse_only_identical_journeys_across_library_changes(client, monkeypatch):

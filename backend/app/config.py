@@ -103,7 +103,8 @@ class AppConfig(BaseSettings):
     def sync_sqlalchemy_url(self) -> str:
         """Sync URL, used by Alembic migrations."""
         if self.database_url:
-            return self.database_url.replace("+aiosqlite", "")
+            # asyncpg is async-only; Alembic and the maintenance tools use psycopg.
+            return self.database_url.replace("+aiosqlite", "").replace("+asyncpg", "+psycopg")
         return f"sqlite:///{self.db_path}"
 
     @property

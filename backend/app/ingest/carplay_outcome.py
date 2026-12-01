@@ -8,10 +8,10 @@ from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import delete
-from sqlalchemy.dialects.sqlite import insert
 
 from app.core.logging import get_logger
 from app.core.settings_service import get_settings_service
+from app.db.dialect import dialect_insert
 from app.db.models import OBDCarPlayObservation, utcnow
 from app.db.session import session_scope
 from app.ingest import adb
@@ -121,7 +121,7 @@ async def _recover(address: str, key: tuple[str, int]) -> None:
         async with session_scope() as session:
             if rows:
                 await session.execute(
-                    insert(OBDCarPlayObservation).on_conflict_do_nothing(),
+                    dialect_insert(OBDCarPlayObservation).on_conflict_do_nothing(),
                     [{**row, "source_id_hash": key[0]} for row in rows],
                 )
             await session.execute(

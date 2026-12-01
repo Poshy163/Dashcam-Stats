@@ -15,6 +15,8 @@ from app.db.models import Camera, JobState, ProcessingJob, Recording, StageState
 from app.db.session import get_session_factory
 from app.pipeline.revisions import CURRENT_REVISIONS
 
+pytestmark = pytest.mark.sqlite_only  # SQLite's own behaviour; see conftest's PostgreSQL mode
+
 
 @pytest.fixture
 def repair_module():

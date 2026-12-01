@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from sqlalchemy import func, select, text
 
 from app.db.maintenance import (
@@ -21,6 +22,8 @@ from app.db.models import (
     RecordingState,
     ScanRun,
 )
+
+pytestmark = pytest.mark.sqlite_only  # SQLite's own behaviour; see conftest's PostgreSQL mode
 
 NOW = datetime.now(UTC)
 OLD = NOW - timedelta(days=120)

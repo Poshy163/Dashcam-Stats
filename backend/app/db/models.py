@@ -79,8 +79,16 @@ class UtcDateTime(TypeDecorator):
         return value.astimezone(UTC)
 
 
+#: Every integer is 64-bit. SQLite's INTEGER always was, and the API accepts ids up to
+#: 2**63 - 1 accordingly (``app.api.deps.SQLITE_MAX_INT``); byte counters such as
+#: retention's ``bytes_before`` hold terabytes. On SQLite the column stays ``INTEGER`` so
+#: an integer primary key remains the rowid alias; on PostgreSQL it is ``BIGINT`` (and a
+#: primary key ``BIGSERIAL``) rather than a 32-bit ``integer`` that would overflow.
+Int64 = BigInteger().with_variant(Integer(), "sqlite")
+
+
 class Base(DeclarativeBase):
-    pass
+    type_annotation_map = {int: Int64}  # noqa: RUF012 - SQLAlchemy reads it from the class
 
 
 # --------------------------------------------------------------------------------------
@@ -229,7 +237,9 @@ class Camera(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     key: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     name: Mapped[str] = mapped_column(String(128))
-    role: Mapped[CameraRole] = mapped_column(Enum(CameraRole), default=CameraRole.OTHER)
+    role: Mapped[CameraRole] = mapped_column(
+        Enum(CameraRole, native_enum=False), default=CameraRole.OTHER
+    )
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(UtcDateTime, default=utcnow)
 
@@ -261,9 +271,9 @@ class Journey(Base):
     max_lon: Mapped[float | None] = mapped_column(Float, nullable=True)
 
     has_gps: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
-    recording_count: Mapped[int] = mapped_column(Integer, default=0)
-    vehicle_count: Mapped[int] = mapped_column(Integer, default=0)
-    unique_plate_count: Mapped[int] = mapped_column(Integer, default=0)
+    recording_count: Mapped[int] = mapped_column(Int64, default=0)
+    vehicle_count: Mapped[int] = mapped_column(Int64, default=0)
+    unique_plate_count: Mapped[int] = mapped_column(Int64, default=0)
 
     # Set when a user has manually split/merged, so the automatic builder leaves it alone.
     manual: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -302,8 +312,8 @@ class Recording(Base):
     )
 
     # --- change detection -------------------------------------------------------------
-    size_bytes: Mapped[int] = mapped_column(Integer, default=0)
-    mtime_ns: Mapped[int] = mapped_column(Integer, default=0)
+    size_bytes: Mapped[int] = mapped_column(Int64, default=0)
+    mtime_ns: Mapped[int] = mapped_column(Int64, default=0)
     # Cheap partial fingerprint (size + head/mid/tail digest). Full hashing the whole
     # library every scan is exactly what the design must avoid.
     fingerprint: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
@@ -318,8 +328,8 @@ class Recording(Base):
     # the stat matches again and the cheap path skips the file, so a recording whose file
     # was replaced kept the analysis of the bytes that are no longer there, and one that
     # had never been analysed stayed in SETTLING for good.
-    fingerprint_size_bytes: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    fingerprint_mtime_ns: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    fingerprint_size_bytes: Mapped[int | None] = mapped_column(Int64, nullable=True)
+    fingerprint_mtime_ns: Mapped[int | None] = mapped_column(Int64, nullable=True)
 
     # --- timing -----------------------------------------------------------------------
     # Parsed from the filename; the OSD clock supersedes it once telemetry is read.
@@ -333,31 +343,35 @@ class Recording(Base):
     container: Mapped[str | None] = mapped_column(String(32), nullable=True)
     video_codec: Mapped[str | None] = mapped_column(String(32), nullable=True)
     video_profile: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    width: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    height: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    width: Mapped[int | None] = mapped_column(Int64, nullable=True)
+    height: Mapped[int | None] = mapped_column(Int64, nullable=True)
     fps: Mapped[float | None] = mapped_column(Float, nullable=True)
     # Kept separately because the container value is unreliable in this corpus.
     fps_container: Mapped[float | None] = mapped_column(Float, nullable=True)
-    bitrate: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    bitrate: Mapped[int | None] = mapped_column(Int64, nullable=True)
     pix_fmt: Mapped[str | None] = mapped_column(String(32), nullable=True)
     has_audio: Mapped[bool] = mapped_column(Boolean, default=False)
     audio_codec: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    audio_sample_rate: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    audio_channels: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    audio_sample_rate: Mapped[int | None] = mapped_column(Int64, nullable=True)
+    audio_channels: Mapped[int | None] = mapped_column(Int64, nullable=True)
     probe_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
     # --- state ------------------------------------------------------------------------
     state: Mapped[RecordingState] = mapped_column(
-        Enum(RecordingState), default=RecordingState.DISCOVERED, index=True
+        Enum(RecordingState, native_enum=False), default=RecordingState.DISCOVERED, index=True
     )
-    metadata_state: Mapped[StageState] = mapped_column(Enum(StageState), default=StageState.PENDING)
+    metadata_state: Mapped[StageState] = mapped_column(
+        Enum(StageState, native_enum=False), default=StageState.PENDING
+    )
     telemetry_state: Mapped[StageState] = mapped_column(
-        Enum(StageState), default=StageState.PENDING
+        Enum(StageState, native_enum=False), default=StageState.PENDING
     )
     detection_state: Mapped[StageState] = mapped_column(
-        Enum(StageState), default=StageState.PENDING
+        Enum(StageState, native_enum=False), default=StageState.PENDING
     )
-    plate_state: Mapped[StageState] = mapped_column(Enum(StageState), default=StageState.PENDING)
+    plate_state: Mapped[StageState] = mapped_column(
+        Enum(StageState, native_enum=False), default=StageState.PENDING
+    )
 
     # Version stamps make analysis changes explicit. A completed stage whose stored
     # revision differs from the current pipeline can be requeued without decoding the
@@ -369,13 +383,13 @@ class Recording(Base):
     plate_revision: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
-    error_count: Mapped[int] = mapped_column(Integer, default=0)
+    error_count: Mapped[int] = mapped_column(Int64, default=0)
     last_error_at: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True)
 
     # --- rollups (denormalised so list views never aggregate) --------------------------
     has_gps: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
-    gps_point_count: Mapped[int] = mapped_column(Integer, default=0)
-    telemetry_point_count: Mapped[int] = mapped_column(Integer, default=0)
+    gps_point_count: Mapped[int] = mapped_column(Int64, default=0)
+    telemetry_point_count: Mapped[int] = mapped_column(Int64, default=0)
     distance_m: Mapped[float | None] = mapped_column(Float, nullable=True)
     avg_speed_kmh: Mapped[float | None] = mapped_column(Float, nullable=True)
     max_speed_kmh: Mapped[float | None] = mapped_column(Float, nullable=True)
@@ -384,16 +398,16 @@ class Recording(Base):
 
     # Telemetry health rollups keep the quality dashboard cheap even for libraries with
     # millions of one-second samples.
-    gps_gap_count: Mapped[int] = mapped_column(Integer, default=0)
+    gps_gap_count: Mapped[int] = mapped_column(Int64, default=0)
     gps_longest_gap_s: Mapped[float] = mapped_column(Float, default=0.0)
-    gps_recovered_count: Mapped[int] = mapped_column(Integer, default=0)
-    gps_no_fix_count: Mapped[int] = mapped_column(Integer, default=0)
-    gps_ocr_gap_count: Mapped[int] = mapped_column(Integer, default=0)
-    gps_rejected_count: Mapped[int] = mapped_column(Integer, default=0)
-    telemetry_problem_count: Mapped[int] = mapped_column(Integer, default=0)
+    gps_recovered_count: Mapped[int] = mapped_column(Int64, default=0)
+    gps_no_fix_count: Mapped[int] = mapped_column(Int64, default=0)
+    gps_ocr_gap_count: Mapped[int] = mapped_column(Int64, default=0)
+    gps_rejected_count: Mapped[int] = mapped_column(Int64, default=0)
+    telemetry_problem_count: Mapped[int] = mapped_column(Int64, default=0)
 
-    vehicle_count: Mapped[int] = mapped_column(Integer, default=0, index=True)
-    plate_count: Mapped[int] = mapped_column(Integer, default=0, index=True)
+    vehicle_count: Mapped[int] = mapped_column(Int64, default=0, index=True)
+    plate_count: Mapped[int] = mapped_column(Int64, default=0, index=True)
 
     thumbnail_path: Mapped[str | None] = mapped_column(String(1024), nullable=True)
 
@@ -501,6 +515,7 @@ class TelemetryPoint(Base):
             "speed_kmh",
             "breaks_segment",
             sqlite_where=text("has_fix IS 1 AND lat IS NOT NULL AND lon IS NOT NULL"),
+            postgresql_where=text("has_fix AND lat IS NOT NULL AND lon IS NOT NULL"),
         ),
         # The overview scans moving fixes in grid-cell order. Include every quality so
         # the live visibility and quality rules can still decide which fixes to count.
@@ -518,7 +533,9 @@ class TelemetryPoint(Base):
                 "has_fix IS 1 AND lat IS NOT NULL AND lon IS NOT NULL "
                 "AND (speed_kmh IS NULL OR speed_kmh >= 5)"
             ),
-        ),
+            # Serves only the SQLite heat-cell path; strftime is SQLite's, and on other
+            # dialects the heat map aggregates live (app.api.heat_cells).
+        ).ddl_if(dialect="sqlite"),
         CheckConstraint("lat IS NULL OR (lat >= -90 AND lat <= 90)", name="ck_telemetry_lat"),
         CheckConstraint("lon IS NULL OR (lon >= -180 AND lon <= 180)", name="ck_telemetry_lon"),
     )
@@ -547,7 +564,7 @@ class Vehicle(Base):
 
     first_seen_at: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True)
     last_seen_at: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True)
-    observation_count: Mapped[int] = mapped_column(Integer, default=0)
+    observation_count: Mapped[int] = mapped_column(Int64, default=0)
     representative_crop_path: Mapped[str | None] = mapped_column(String(1024), nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(UtcDateTime, default=utcnow)
@@ -574,7 +591,7 @@ class TrackedObject(Base):
     )
 
     # Tracker-assigned id, unique only within its recording.
-    track_key: Mapped[int] = mapped_column(Integer)
+    track_key: Mapped[int] = mapped_column(Int64)
     class_label: Mapped[str] = mapped_column(String(32), index=True)
     confidence_max: Mapped[float] = mapped_column(Float, default=0.0)
     confidence_avg: Mapped[float] = mapped_column(Float, default=0.0)
@@ -582,7 +599,7 @@ class TrackedObject(Base):
     first_seen_offset_s: Mapped[float] = mapped_column(Float)
     last_seen_offset_s: Mapped[float] = mapped_column(Float)
     duration_s: Mapped[float] = mapped_column(Float, default=0.0)
-    frame_count: Mapped[int] = mapped_column(Integer, default=0)
+    frame_count: Mapped[int] = mapped_column(Int64, default=0)
 
     first_seen_at: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True, index=True)
     last_seen_at: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True)
@@ -629,7 +646,7 @@ class Detection(Base):
         ForeignKey("recordings.id", ondelete="CASCADE"), index=True
     )
     t_offset_s: Mapped[float] = mapped_column(Float)
-    frame_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    frame_index: Mapped[int | None] = mapped_column(Int64, nullable=True)
     class_label: Mapped[str] = mapped_column(String(32))
     confidence: Mapped[float] = mapped_column(Float)
 
@@ -657,11 +674,11 @@ class Plate(Base):
 
     first_seen_at: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True, index=True)
     last_seen_at: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True, index=True)
-    observation_count: Mapped[int] = mapped_column(Integer, default=0, index=True)
-    journey_count: Mapped[int] = mapped_column(Integer, default=0)
+    observation_count: Mapped[int] = mapped_column(Int64, default=0, index=True)
+    journey_count: Mapped[int] = mapped_column(Int64, default=0)
 
     best_confidence: Mapped[float] = mapped_column(Float, default=0.0)
-    best_observation_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    best_observation_id: Mapped[int | None] = mapped_column(Int64, nullable=True)
 
     # Future expansion: known/flagged plates and notifications.
     flagged: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
@@ -709,7 +726,7 @@ class PlateObservation(Base):
     ocr_confidence: Mapped[float] = mapped_column(Float)
     detection_confidence: Mapped[float] = mapped_column(Float)
     # How many frames voted for this reading.
-    vote_count: Mapped[int] = mapped_column(Integer, default=1)
+    vote_count: Mapped[int] = mapped_column(Int64, default=1)
 
     lat: Mapped[float | None] = mapped_column(Float, nullable=True)
     lon: Mapped[float | None] = mapped_column(Float, nullable=True)
@@ -745,14 +762,18 @@ class ProcessingJob(Base):
     recording_id: Mapped[int | None] = mapped_column(
         ForeignKey("recordings.id", ondelete="CASCADE"), nullable=True, index=True
     )
-    kind: Mapped[JobKind] = mapped_column(Enum(JobKind), default=JobKind.PROCESS, index=True)
+    kind: Mapped[JobKind] = mapped_column(
+        Enum(JobKind, native_enum=False), default=JobKind.PROCESS, index=True
+    )
     # Which stages this job should run, e.g. ["metadata", "telemetry"].
     stages: Mapped[list | None] = mapped_column(JSON, nullable=True)
-    state: Mapped[JobState] = mapped_column(Enum(JobState), default=JobState.QUEUED, index=True)
+    state: Mapped[JobState] = mapped_column(
+        Enum(JobState, native_enum=False), default=JobState.QUEUED, index=True
+    )
 
-    priority: Mapped[int] = mapped_column(Integer, default=100, index=True)
-    attempts: Mapped[int] = mapped_column(Integer, default=0)
-    max_attempts: Mapped[int] = mapped_column(Integer, default=3)
+    priority: Mapped[int] = mapped_column(Int64, default=100, index=True)
+    attempts: Mapped[int] = mapped_column(Int64, default=0)
+    max_attempts: Mapped[int] = mapped_column(Int64, default=3)
 
     progress: Mapped[float] = mapped_column(Float, default=0.0)
     stage_current: Mapped[str | None] = mapped_column(String(32), nullable=True)
@@ -791,13 +812,13 @@ class ScanRun(Base):
     finished_at: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True)
     trigger: Mapped[str] = mapped_column(String(32), default="scheduled")
 
-    files_seen: Mapped[int] = mapped_column(Integer, default=0)
-    files_new: Mapped[int] = mapped_column(Integer, default=0)
-    files_changed: Mapped[int] = mapped_column(Integer, default=0)
-    files_missing: Mapped[int] = mapped_column(Integer, default=0)
+    files_seen: Mapped[int] = mapped_column(Int64, default=0)
+    files_new: Mapped[int] = mapped_column(Int64, default=0)
+    files_changed: Mapped[int] = mapped_column(Int64, default=0)
+    files_missing: Mapped[int] = mapped_column(Int64, default=0)
     # Files skipped because they were still being written.
-    files_unsettled: Mapped[int] = mapped_column(Integer, default=0)
-    errors: Mapped[int] = mapped_column(Integer, default=0)
+    files_unsettled: Mapped[int] = mapped_column(Int64, default=0)
+    errors: Mapped[int] = mapped_column(Int64, default=0)
     duration_s: Mapped[float | None] = mapped_column(Float, nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
 
@@ -820,8 +841,8 @@ class IngestRun(Base):
 
     #: One of RunState: ok, partial, error, offline, unauthorized, cancelled, idle.
     state: Mapped[str] = mapped_column(String(32), default="ok", index=True)
-    files_transferred: Mapped[int] = mapped_column(Integer, default=0)
-    bytes_transferred: Mapped[int] = mapped_column(Integer, default=0)
+    files_transferred: Mapped[int] = mapped_column(Int64, default=0)
+    bytes_transferred: Mapped[int] = mapped_column(Int64, default=0)
     throughput_mbs_avg: Mapped[float] = mapped_column(Float, default=0.0)
     #: Raw footage archive bytes per receiver second, including retries.
     footage_receive_mbs: Mapped[float | None] = mapped_column(Float, nullable=True)
@@ -910,6 +931,7 @@ class IngestRadioTransition(Base):
             "active",
             unique=True,
             sqlite_where=text("active = 1"),
+            postgresql_where=text("active"),
         ),
     )
 
@@ -922,9 +944,9 @@ class OBDBundle(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     drive_id: Mapped[str] = mapped_column(String(64), index=True)
     bundle_hash: Mapped[str] = mapped_column(String(64), index=True)
-    schema_version: Mapped[int] = mapped_column(Integer)
+    schema_version: Mapped[int] = mapped_column(Int64)
     filename: Mapped[str] = mapped_column(String(255), unique=True)
-    size_bytes: Mapped[int] = mapped_column(Integer, default=0)
+    size_bytes: Mapped[int] = mapped_column(Int64, default=0)
 
     vehicle_id: Mapped[str] = mapped_column(String(128), index=True)
     adapter_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
@@ -932,8 +954,8 @@ class OBDBundle(Base):
     logger_version: Mapped[str] = mapped_column(String(64))
     drive_started_at: Mapped[datetime] = mapped_column(UtcDateTime, index=True)
     drive_finished_at: Mapped[datetime] = mapped_column(UtcDateTime)
-    sample_count: Mapped[int] = mapped_column(Integer, default=0)
-    diagnostic_count: Mapped[int] = mapped_column(Integer, default=0)
+    sample_count: Mapped[int] = mapped_column(Int64, default=0)
+    diagnostic_count: Mapped[int] = mapped_column(Int64, default=0)
     # False means the row is a durable rejection record created before an untrusted
     # manifest could be parsed. Filename/hash/error remain authoritative; the remaining
     # metadata fields are safe placeholders until manual validation promotes the row.
@@ -1001,8 +1023,8 @@ class OBDDrive(Base):
     # interrupted drive, ``finished_at`` can therefore be projected to the last valid
     # sample without losing the later failure-detection time.
     finalization_observed_at: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True)
-    connection_loss_count: Mapped[int] = mapped_column(Integer, default=0)
-    gap_count: Mapped[int] = mapped_column(Integer, default=0)
+    connection_loss_count: Mapped[int] = mapped_column(Int64, default=0)
+    gap_count: Mapped[int] = mapped_column(Int64, default=0)
     longest_gap_s: Mapped[float | None] = mapped_column(Float, nullable=True)
     data_completeness_percentage: Mapped[float | None] = mapped_column(Float, nullable=True)
     gap_analysis_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
@@ -1023,10 +1045,10 @@ class OBDDrive(Base):
     maximum_coolant_temperature_c: Mapped[float | None] = mapped_column(Float, nullable=True)
     maximum_engine_load_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
     missing_data_duration_s: Mapped[float | None] = mapped_column(Float, nullable=True)
-    expected_sample_count: Mapped[int] = mapped_column(Integer, default=0)
+    expected_sample_count: Mapped[int] = mapped_column(Int64, default=0)
     received_sample_percentage: Mapped[float | None] = mapped_column(Float, nullable=True)
-    sample_count: Mapped[int] = mapped_column(Integer, default=0)
-    error_count: Mapped[int] = mapped_column(Integer, default=0)
+    sample_count: Mapped[int] = mapped_column(Int64, default=0)
+    error_count: Mapped[int] = mapped_column(Int64, default=0)
     dtcs_observed: Mapped[list | None] = mapped_column(JSON, nullable=True)
     units: Mapped[dict] = mapped_column(JSON)
     manifest_json: Mapped[dict] = mapped_column(JSON)
@@ -1052,7 +1074,7 @@ class OBDSample(Base):
         ForeignKey("obd_drives.id", ondelete="CASCADE"), index=True
     )
     sample_id: Mapped[str] = mapped_column(String(96), unique=True)
-    sequence: Mapped[int] = mapped_column(Integer)
+    sequence: Mapped[int] = mapped_column(Int64)
     captured_at: Mapped[datetime] = mapped_column(UtcDateTime, index=True)
     ecu_data_status: Mapped[str] = mapped_column(String(32))
 
@@ -1073,7 +1095,7 @@ class OBDSample(Base):
     # Poll-plan v4: mode-01 PID 0x01. Nullable because every drive before logger 0.2.8
     # never asked for it.
     mil_on: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
-    dtc_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    dtc_count: Mapped[int | None] = mapped_column(Int64, nullable=True)
     oxygen_sensor_1_voltage_v: Mapped[float | None] = mapped_column(Float, nullable=True)
     oxygen_sensor_1_short_term_fuel_trim_pct: Mapped[float | None] = mapped_column(
         Float, nullable=True
@@ -1141,7 +1163,7 @@ class OBDLoggerEvent(Base):
     drive_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     metrics_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     app_version_name: Mapped[str] = mapped_column(String(64))
-    app_version_code: Mapped[int] = mapped_column(Integer)
+    app_version_code: Mapped[int] = mapped_column(Int64)
     build_git_sha: Mapped[str] = mapped_column(String(12))
 
     __table_args__ = (
@@ -1162,7 +1184,7 @@ class OBDCarPlayObservation(Base):
     source_id_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
     occurred_at: Mapped[datetime] = mapped_column(UtcDateTime, primary_key=True)
     kind: Mapped[str] = mapped_column(String(32), primary_key=True)
-    duration_ms: Mapped[int | None] = mapped_column(Integer)
+    duration_ms: Mapped[int | None] = mapped_column(Int64)
 
 
 class UnitLogEntry(Base):
@@ -1183,8 +1205,8 @@ class UnitLogEntry(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     occurred_at: Mapped[datetime] = mapped_column(UtcDateTime, index=True)
     received_at: Mapped[datetime] = mapped_column(UtcDateTime, default=utcnow, index=True)
-    pid: Mapped[int] = mapped_column(Integer)
-    tid: Mapped[int] = mapped_column(Integer)
+    pid: Mapped[int] = mapped_column(Int64)
+    tid: Mapped[int] = mapped_column(Int64)
     level: Mapped[str] = mapped_column(String(1), index=True)
     tag: Mapped[str] = mapped_column(String(64), index=True)
     message: Mapped[str] = mapped_column(Text)
@@ -1208,9 +1230,9 @@ class ClipTransferEvaluation(Base):
     card_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     manifest_generated_at: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True)
     manifest_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    considered_count: Mapped[int] = mapped_column(Integer)
+    considered_count: Mapped[int] = mapped_column(Int64)
     considered_bytes: Mapped[int] = mapped_column(BigInteger)
-    excluded_count: Mapped[int] = mapped_column(Integer)
+    excluded_count: Mapped[int] = mapped_column(Int64)
     excluded_bytes: Mapped[int] = mapped_column(BigInteger)
 
 
@@ -1241,7 +1263,7 @@ class ClipTransferExclusion(Base):
     proof_json: Mapped[dict] = mapped_column(JSON)
     first_observed_at: Mapped[datetime] = mapped_column(UtcDateTime, default=utcnow)
     last_observed_at: Mapped[datetime] = mapped_column(UtcDateTime, default=utcnow)
-    observation_count: Mapped[int] = mapped_column(Integer, default=1)
+    observation_count: Mapped[int] = mapped_column(Int64, default=1)
     latest_generation: Mapped[str] = mapped_column(String(36), index=True)
 
     __table_args__ = (
@@ -1400,10 +1422,10 @@ class RetentionRun(Base):
     blocked: Mapped[bool] = mapped_column(Boolean, default=False)
     blocked_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
 
-    bytes_before: Mapped[int] = mapped_column(Integer, default=0)
-    bytes_limit: Mapped[int] = mapped_column(Integer, default=0)
-    candidate_count: Mapped[int] = mapped_column(Integer, default=0)
-    candidate_bytes: Mapped[int] = mapped_column(Integer, default=0)
-    deleted_count: Mapped[int] = mapped_column(Integer, default=0)
-    deleted_bytes: Mapped[int] = mapped_column(Integer, default=0)
+    bytes_before: Mapped[int] = mapped_column(Int64, default=0)
+    bytes_limit: Mapped[int] = mapped_column(Int64, default=0)
+    candidate_count: Mapped[int] = mapped_column(Int64, default=0)
+    candidate_bytes: Mapped[int] = mapped_column(Int64, default=0)
+    deleted_count: Mapped[int] = mapped_column(Int64, default=0)
+    deleted_bytes: Mapped[int] = mapped_column(Int64, default=0)
     plan: Mapped[list | None] = mapped_column(JSON, nullable=True)

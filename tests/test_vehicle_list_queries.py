@@ -120,6 +120,7 @@ async def test_an_explicit_class_still_reaches_people_and_plate_filters_combine(
     ]
 
 
+@pytest.mark.sqlite_only
 async def test_the_page_and_its_count_are_served_from_the_vehicle_index(client, library):
     """Without this shape the page reads every sighting in the library twice.
 

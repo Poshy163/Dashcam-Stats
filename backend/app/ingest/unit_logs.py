@@ -82,11 +82,11 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import delete, func, select, text
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.logging import get_logger
 from app.core.settings_service import get_settings_service
+from app.db.dialect import dialect_insert, execute_rows_counted
 from app.db.models import UnitLogEntry, utcnow
 from app.db.retry import is_locked_error
 from app.db.session import get_engine, session_scope
@@ -727,7 +727,7 @@ async def store(
         }
         for entry in entries
     ]
-    statement = sqlite_insert(UnitLogEntry.__table__)
+    statement = dialect_insert(UnitLogEntry.__table__)
     incoming = statement.excluded.message
     statement = statement.on_conflict_do_update(
         index_elements=["line_hash"],
@@ -746,8 +746,9 @@ async def store(
         for offset in range(0, len(rows), STORE_BATCH_SIZE):
             # Core executemany binds one row at a time inside the driver, so a full
             # capture needs hundreds of awaited calls rather than tens of thousands.
-            result = await session.execute(statement, rows[offset : offset + STORE_BATCH_SIZE])
-            accepted += int(result.rowcount or 0)
+            accepted += await execute_rows_counted(
+                session, statement, rows[offset : offset + STORE_BATCH_SIZE]
+            )
         # Commit retention and new rows together. A failed prune must not leave a
         # partially reported import or remove the previously committed generation.
         if entries and entries[0].tag == "DashcamTemperature":

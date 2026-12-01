@@ -20,10 +20,10 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import delete, func, select, text
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from app.core.logging import get_logger
+from app.db.dialect import dialect_insert, execute_rows_counted
 from app.db.models import OBDLoggerEvent, utcnow
 from app.db.retry import is_locked_error
 from app.db.session import get_engine
@@ -654,11 +654,10 @@ async def _store_event_snapshot_once(snapshot: ValidatedEventSnapshot) -> tuple[
                 ]
                 # Executemany keeps each statement's bind count to one event, even for
                 # the full public ring, and preserves source/sequence deduplication.
-                statement = sqlite_insert(OBDLoggerEvent).on_conflict_do_nothing(
+                statement = dialect_insert(OBDLoggerEvent).on_conflict_do_nothing(
                     index_elements=[OBDLoggerEvent.source_id_hash, OBDLoggerEvent.sequence]
                 )
-                result = await connection.execute(statement, rows)
-                accepted = max(0, int(result.rowcount or 0))
+                accepted = await execute_rows_counted(connection, statement, rows)
             await _prune_server_events(connection)
             await connection.commit()
         except BaseException:

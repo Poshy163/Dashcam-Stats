@@ -116,6 +116,18 @@ def _build_engine() -> AsyncEngine:
             kwargs.update(pool_size=8, max_overflow=16, pool_timeout=30, pool_recycle=-1)
             if url.database:
                 Path(url.database).expanduser().parent.mkdir(parents=True, exist_ok=True)
+    elif url.get_backend_name() == "postgresql":
+        # Every process has its own pool (web, worker, and in time several web workers),
+        # so this stays small; PostgreSQL's default ceiling is a hundred connections.
+        # Pre-ping because a database restart otherwise surfaces as one failed request per
+        # pooled connection. UTC so `now()` and timestamp text agree with the app's own.
+        kwargs.update(
+            pool_size=6,
+            max_overflow=6,
+            pool_timeout=30,
+            pool_pre_ping=True,
+            connect_args={"server_settings": {"timezone": "UTC"}},
+        )
 
     engine = create_async_engine(url, **kwargs)
     if url.get_backend_name() == "sqlite":
@@ -229,6 +241,9 @@ def upgrade_to_head() -> None:
     """
     config = get_config()
     alembic = alembic_config()
+    if make_url(config.sync_sqlalchemy_url).get_backend_name() == "postgresql":
+        _upgrade_postgres(alembic)
+        return
     with _migration_lock(config.data_dir):
         if not config.database_url and config.db_path.is_file() and config.db_path.stat().st_size:
             from alembic.script import ScriptDirectory
@@ -245,6 +260,27 @@ def upgrade_to_head() -> None:
                 # Deliberately outside a suppress/finally: if backup or integrity
                 # validation fails, Alembic must not touch the current database.
                 create_pre_migration_backup(revision, head)
+        command.upgrade(alembic, "head")
+
+
+def _upgrade_postgres(alembic: AlembicConfig) -> None:
+    """Create a new PostgreSQL schema from the models, or migrate an existing one.
+
+    See app.db.postgres for why a new database is created rather than migrated. The lock
+    is PostgreSQL's own advisory lock, taken inside ``create_schema``, so it covers
+    processes on other hosts as well as other containers on this one.
+    """
+    from sqlalchemy import create_engine
+
+    from app.db.postgres import create_schema
+
+    engine = create_engine(get_config().sync_sqlalchemy_url)
+    try:
+        with engine.begin() as connection:
+            created = create_schema(connection)
+    finally:
+        engine.dispose()
+    if not created:
         command.upgrade(alembic, "head")
 
 

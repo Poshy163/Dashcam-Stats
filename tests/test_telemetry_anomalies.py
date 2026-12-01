@@ -106,6 +106,7 @@ async def test_never_uses_a_paired_copy_or_another_recording_as_an_anchor(db_ses
     assert await suspect_telemetry_recording_ids(db_session, []) == set()
 
 
+@pytest.mark.sqlite_only
 async def test_a_partly_damaged_historical_record_does_not_block_the_batch(db_session):
     ids = []
     for name in ("invalid-json", "non-object", "legacy-null", "bad-problems"):

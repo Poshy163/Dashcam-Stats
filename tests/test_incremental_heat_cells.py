@@ -1,12 +1,15 @@
 import asyncio
 from datetime import UTC, datetime
 
+import pytest
 from sqlalchemy import delete, desc, select, text, update
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from app.api import heat_cells
 from app.db.models import Journey, Recording, RecordingState, TelemetryPoint
 from app.db.session import session_scope
+
+pytestmark = pytest.mark.sqlite_only  # SQLite's own behaviour; see conftest's PostgreSQL mode
 
 START = datetime(2026, 11, 1, tzinfo=UTC)
 

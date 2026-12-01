@@ -1256,6 +1256,7 @@ class TestRecordingNeighbours:
         assert (await client.get("/api/recordings/999999/neighbours")).status_code == 404
 
 
+@pytest.mark.sqlite_only
 class TestMapCache:
     """The map aggregates are memoised until the data under them changes."""
 
