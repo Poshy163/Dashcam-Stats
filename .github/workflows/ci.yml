@@ -270,18 +270,22 @@ jobs:
     if: needs.changes.outputs.android == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    # Two halves side by side instead of one 4.4-minute Gradle run. The debug half shares
-    # one debug compile between the unit tests, debug lint and the debug APK; the release
-    # half does the release lint and APK. Each pays Gradle's ~1 minute of start-up, and
-    # together they still build and check exactly what the single job did.
+    # Three parts side by side instead of one 4.4-minute Gradle run. Each pays Gradle's
+    # ~50 s of start-up, so the work is split by weight, not by variant: two halves left
+    # the unit tests (55 s) and the debug lint (~55 s) in the same job and saved almost
+    # nothing (257 s against 264 s). Together the parts still run exactly the five tasks
+    # the single job did.
     strategy:
       fail-fast: false
       matrix:
         include:
-          - part: tests + debug lint + APK
-            tasks: :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
-            # Only this half runs Robolectric, so only it saves the download cache.
+          - part: unit tests
+            tasks: :app:testDebugUnitTest
+            # Only this part runs Robolectric, so only it saves the download cache.
             save-cache: true
+          - part: debug lint + APK
+            tasks: :app:lintDebug :app:assembleDebug
+            save-cache: false
           - part: release lint + APK
             tasks: :app:lintRelease :app:assembleRelease
             save-cache: false

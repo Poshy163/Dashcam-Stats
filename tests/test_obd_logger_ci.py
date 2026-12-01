@@ -75,14 +75,14 @@ def test_obd_logger_production_signing_is_explicit_and_secrets_are_ignored() -> 
 
 
 def test_the_split_android_job_still_runs_every_task_exactly_once() -> None:
-    """The Android job runs as two parallel halves; together they must still run each task
-    the single job did, once, and run Gradle with each half's own task list."""
+    """The Android job runs as parallel parts; together they must still run each task the
+    single job did, once, and run Gradle with each part's own task list."""
     import yaml
 
     ci = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
     job = ci["jobs"]["android-obd-logger"]
-    halves = job["strategy"]["matrix"]["include"]
-    tasks = [task for half in halves for task in half["tasks"].split()]
+    parts = job["strategy"]["matrix"]["include"]
+    tasks = [task for part in parts for task in part["tasks"].split()]
     assert sorted(tasks) == sorted(
         [
             ":app:testDebugUnitTest",
@@ -95,4 +95,4 @@ def test_the_split_android_job_still_runs_every_task_exactly_once() -> None:
     assert job["strategy"]["fail-fast"] is False
     build = next(step for step in job["steps"] if step.get("name") == "Test, lint and assemble")
     assert "${{ matrix.tasks }}" in build["run"]
-    assert sum(1 for half in halves if half["save-cache"]) == 1, "one half saves the cache"
+    assert sum(1 for part in parts if part["save-cache"]) == 1, "one part saves the cache"
