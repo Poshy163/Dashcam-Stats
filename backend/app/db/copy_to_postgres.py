@@ -168,6 +168,10 @@ def run(source_path: Path, target_url: str, *, verify: bool = True) -> int:
                 print(f"FAILED {table.name}: {report.problems}")
                 return 1
         reset_sequences(raw, tables)
+        # Ten million rows arrived with no planner statistics; without these the first
+        # queries plan blind (measured: the Vehicles page 1.9 s before, 0.7 s after).
+        with raw.cursor() as cursor:
+            cursor.execute("ANALYZE")
         raw.commit()
     finally:
         raw.close()

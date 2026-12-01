@@ -305,7 +305,7 @@ The original bullets follow. §11 records where 2a departed from them, chiefly f
   of web workers. Killing `worker` mid-job leaves the UI responsive, and the job is
   reclaimed.
 
-### Phase 3: PostgreSQL + PostGIS (2–4 weeks)
+### Phase 3: PostgreSQL + PostGIS (2–4 weeks) — support built 1 Dec, not cut over; see §12
 
 1. **Compose:** add a `postgres` service (`postgis/postgis:17-3.5`, with the major version
    pinned) on a named volume, with a health check and `DASHCAM_DATABASE_URL`. The driver is
@@ -586,6 +586,106 @@ no network, ingest and scanning off, and the queue paused:
   the container).
 * **Memory.** Two Python processes instead of one; the web process no longer loads models.
   Check the container's memory on the live host after a day.
+
+### Live result (1 December)
+
+After a drive and its backup, with the worker analysing the new footage: over 7.5 h of
+uptime, the **web process had 1 event-loop stall over 100 ms** (worst 668 ms) and the worker
+25 (worst 5.8 s). The single process had 76 in 10.7 h under the same kind of load. The
+stalls moved to the worker, where they no longer hold up the UI. There were no database
+lock retries in either process.
+
+---
+
+## 12. Phase 3 progress (1 December 2026)
+
+Branch `perf/phase-3-postgres`. **SQLite remains the default and the deployed database.**
+`DASHCAM_DATABASE_URL=postgresql+asyncpg://…` runs the same code on PostgreSQL. Nothing is
+cut over.
+
+### What exists
+
+* **Schema.** A new PostgreSQL database is created from the models and stamped at head
+  (`app.db.postgres`), under an advisory lock, instead of replaying 36 SQLite-flavoured
+  migrations. New migrations must work on both dialects.
+* **Portability fixes** (`app.db.dialect`, each a real difference, not a test detail):
+  * every integer is 64-bit (retention's byte counters hold terabytes; ids go up to
+    2⁶³−1);
+  * SQLite's two-argument `max`;
+  * the heat map's per-second key, where SQLite text and integers never collide;
+  * the lenient `CAST` that read `" soc=72 | …"` as 72 in the run temperature accounting;
+  * dialect-specific upserts;
+  * JSON reads through SQLAlchemy's accessors instead of `json_extract`;
+  * per-row executemany counts, since asyncpg reports −1 and a same-key upsert in one
+    statement is an error;
+  * `GROUP BY` on labelled JSON expressions;
+  * the radio "one active owner" index keeping its partial predicate;
+  * `round(double, int)`, `likely()` and `unlikely()` on PostgreSQL.
+* **Map revision on PostgreSQL.** Statement-level triggers on the tables and columns
+  SQLite's triggers watch, so `app.api.map_cache` works unchanged. They are coarser than
+  SQLite's: there are no row conditions, and no per-journey route revisions or incremental
+  heat cells.
+* **Tests on both databases.** `DASHCAM_TEST_POSTGRES_URL` gives every test a database
+  cloned from a template the app's own schema creation builds. Tests of SQLite itself are
+  marked `sqlite_only`: file backups, the migration chain, map triggers, write-lock
+  contention and query plans. **SQLite: 4,345 passed. PostgreSQL: 4,216 passed, 0 failed.**
+  CI gains an advisory PostgreSQL lane.
+* **Copy tool.** `python -m app.db.copy_to_postgres --source <snapshot> --target <url>`
+  streams every table through `COPY`, resets the sequences and verifies each table (count,
+  sum and maximum of ids, and 400 whole rows through the models' types).
+* **Drivers** (`asyncpg`, `psycopg`) are in the locks; the image can run either database.
+
+### Rehearsal on the live library
+
+The copy of 30 Nov (migration 0035) moved **10,761,712 rows in 29 tables in 8 m 54 s and
+verified**. The `detections` table (7.4 M rows) took 6 of those minutes.
+
+**Same answers.** 23 of the 27 dashboard GETs returned identical JSON from SQLite and
+PostgreSQL. Two are clock-dependent; two differ only in the 16th significant digit of float
+sums; the precision-4 heat map moves a few boundary points to a neighbouring cell. SQLite
+rounds the binary double, PostgreSQL its 15-digit decimal, and neither is wrong. The plate
+list's representative photo differed, because ties among equally confident reads were left
+to the engine; ties now go to the earliest sighting on both.
+
+**Not faster.** Warm, in-process, PostgreSQL in Docker on Windows:
+
+| Endpoint | SQLite | PostgreSQL |
+| --- | ---: | ---: |
+| `/api/journeys` | 9 ms | 31 ms |
+| `/api/recordings` | 8 ms | 56 ms |
+| `/api/plates` | 100 ms | 201 ms |
+| `/api/vehicles` (page 40) | 238 ms | 787 ms → 2 ms with a PostgreSQL-only index |
+| `/api/map/routes` | 11 ms | 6.8 s → 16 ms with the map revision |
+| `/api/map/heatmap` (default) | 4 ms | 1.6 s → 10 ms with the map revision |
+| `/api/status` | 65 ms | 120–190 ms |
+
+Two caveats, and neither changes the conclusion. The PostgreSQL here ran in Docker on
+Windows, which adds a network hop the Linux host would not. And the planner had no
+statistics until an explicit `ANALYZE`; the copy tool now runs it. The code has
+months of SQLite-specific tuning and none for PostgreSQL. Each slow page found so far fell
+to one index or one cache, but that work is per page.
+
+### What this changes in the plan
+
+The evidence no longer supports cutting over for speed or for write contention: SQLite is
+faster here today, and there were no lock retries in 18 hours of live operation, the last 7.5
+of them with the web and worker as separate processes.
+What PostgreSQL still offers is in §1 and §4: PostGIS for Phase 4's tiles, real concurrent
+writers if a second writer process arrives (Phase 2b, several web workers), online backups,
+and querying the data from other tools. So:
+
+1. **Keep SQLite in production.** Keep PostgreSQL supported and tested (the CI lane) so the
+   move stays cheap.
+2. **Cut over when Phase 4 needs PostGIS,** or when growth or a second writer makes SQLite
+   the bottleneck. The data, not a plan, should be the trigger.
+3. **Before any cutover:**
+   * Tune the remaining slower pages on the real host. `/api/recordings` and
+     `/api/plates` are next; they were not profiled.
+   * Port the maintenance that snapshots the SQLite file first: UI backup and restore,
+     plate auto-repair and the telemetry gap repair. They refuse to run on PostgreSQL
+     today, so plate auto-repair would never run there. A `pg_dump`-based backup unblocks
+     all three.
+   * Add the PostgreSQL service to the compose file.
 
 ---
 
