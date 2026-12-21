@@ -1362,16 +1362,12 @@ SETTINGS: tuple[SettingDef, ...] = (
         "int",
         2,
         "ingest",
-        "How many times one visit may copy footage before it stops looking. Two by "
-        "default: the arrival backup, and one pass to collect what the camera wrote while "
-        "that backup was running -- which includes the tail of the drive you just "
-        "finished, closed after the first pass had already drawn up its list. "
-        "Beyond those two, everything the camera adds is the car sitting still on the "
-        "driveway, and that footage is what the parked-session rule under Storage deletes "
-        "again later. Copying it costs a radio cycle, a transfer and disk, to store "
-        "something scheduled for removal. Set to 1 to back up strictly once per visit and "
-        "leave the drive's last segment until next time; 0 for no limit, which is how this "
-        "behaved before.",
+        "The poller normally makes up to two passes per visit so it can collect clips "
+        "that finished recording during the first pass. With a limit of two or more, "
+        "an interrupted copy can get one extra recovery attempt if files remain and "
+        "at least three minutes of confirmed parked time are left before sleep. "
+        "Set to 1 for one normal pass or 0 for no limit. Manual and ignition-off "
+        "requests can start independently.",
         minimum=0,
         maximum=50,
         requires="ingest.enabled",

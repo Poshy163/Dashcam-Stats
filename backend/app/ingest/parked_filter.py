@@ -845,9 +845,12 @@ async def filter_inventory(
                     )
     except asyncio.CancelledError:
         raise
-    except Exception:
+    except Exception as exc:
         selected, deferred, state = [], [], "invalid"
-        log.warning("camera quiet-footage proof unavailable; copying normally")
+        # Log a fixed refusal category only. The exception may contain private
+        # paths or device output when it originated outside the manifest parser.
+        reason = str(exc) if isinstance(exc, movement.ManifestError) else type(exc).__name__
+        log.warning("camera quiet-footage proof unavailable; copying normally", reason=reason)
     # Report refusal categories separately from exclusion authority. This also works
     # when zero clips qualify and avoids writing diagnostic rows into the media index.
     try:

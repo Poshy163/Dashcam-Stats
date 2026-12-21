@@ -191,6 +191,11 @@ def blocked_reason(
         return "visit_in_progress"
     if not snapshot.get("backlog_known") or snapshot.get("backlog_files"):
         return "footage_remaining"
+    # Newly closed files may still be inside the age guard and aren't in backlog.
+    if snapshot.get("active_skipped"):
+        return "footage_settling"
+    if snapshot.get("obd_inventory_clear") is False:
+        return "obd_pending"
     if snapshot.get("policy_deferred_files"):
         return "footage_deferred"
     if snapshot.get("ignition_state") != "off" or not snapshot.get("unit_observation_fresh"):
@@ -304,6 +309,9 @@ async def _consider_sleep(address: str, visit_complete: bool) -> str | None:
 
 
 async def _decide_and_sleep(address: str, visit_complete: bool) -> str | None:
+    # The durable radio lookup can yield to a manual run or the ignition webhook.
+    # Take the live snapshot after it, just before the final synchronous checks.
+    radios_pending = await _radios_pending()
     status = get_status()
     snapshot = status.snapshot()
     reason = blocked_reason(
@@ -312,7 +320,7 @@ async def _decide_and_sleep(address: str, visit_complete: bool) -> str | None:
         visit_complete=visit_complete,
         since_finished_s=status.since_finished(),
         maintenance_active=_maintenance_active(),
-        radios_pending=await _radios_pending(),
+        radios_pending=radios_pending,
     )
     if reason is not None:
         return reason

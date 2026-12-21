@@ -272,6 +272,9 @@ test('idle becomes Up to date only after known empty inventory; a hold still win
     [{}, 'Waiting for backup'],
     [{ state: 'ok' }, 'Backup completed'],
     [{ backlogKnown: true }, 'Up to date'],
+    [{ backlogKnown: true, activeSkipped: 2 }, 'Waiting for clips to close'],
+    [{ backlogKnown: true, obdInventoryClear: false }, 'OBD backup pending'],
+    [{ backlogKnown: true, state: 'ok', backlogFiles: 3 }, 'Footage remaining'],
     [{ backlogKnown: true, ignitionHold: true, ignitionState: 'unknown' }, 'Waiting for ignition status'],
     [{ backlogKnown: true, wifiBandHold: true }, 'Waiting for 5 GHz WiFi'],
     [{ backlogKnown: true, spaceHold: true, spaceHoldReason: 'Only 2.0 GB free' }, 'Server disk is nearly full'],
@@ -279,6 +282,17 @@ test('idle becomes Up to date only after known empty inventory; a hold still win
     const root = await mountBackup(t, status(overrides))
     assert.equal(root.root.findByProps({ label: 'Status' }).props.value, label)
   }
+})
+
+test('usable copy time is separate from the native sleep countdown', async t => {
+  const root = await mountBackup(t, status({
+    state: 'running', phase: 'transferring', sleepCountdownRemainingS: 120,
+    sleepWindowPrediction: { copyRemainingS: 45, reserveS: 75, willPass: false, headroomS: -35, estimatedDurationS: 80, summary: 'Short by 35s' },
+  }))
+  assert.equal(root.root.findByProps({ label: 'Estimated sleep' }).props.value, '2m')
+  const text = JSON.stringify(root.toJSON())
+  assert.match(text, /Copy time left .*45s.*1m 15s.*reserved for shutdown/)
+  assert.doesNotMatch(text, /Likely fits/)
 })
 
 test('a disk-space hold names the free space on the backlog tile and does not double-report as an error', async t => {

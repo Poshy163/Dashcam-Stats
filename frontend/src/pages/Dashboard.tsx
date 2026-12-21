@@ -6,7 +6,7 @@ import { EmptyState, ErrorState, JobStateBadge, PageHeader, ProgressBar, StatTil
 import { api } from '@/lib/api'
 import type { IngestStatus } from '@/lib/api'
 import { hardwareSummary } from '@/lib/hardware'
-import { backupAttention, capacityExceeded } from '@/lib/operationalStatus'
+import { backupAttention, capacityExceeded, recoveryVerified } from '@/lib/operationalStatus'
 import { backupHold } from '@/lib/backupPresentation'
 import { sleepStatusRefetchInterval, useSleepCountdown } from '@/lib/useSleepCountdown'
 import {
@@ -28,6 +28,13 @@ export default function Dashboard() {
     queryKey: ['ingest-status'],
     queryFn: api.ingest.status,
     refetchInterval: (query) => sleepStatusRefetchInterval(query.state.data, 2_000, 10_000),
+  })
+  const recovery = useQuery({
+    queryKey: ['ingest-radio-status'],
+    queryFn: api.ingest.radioStatus,
+    enabled: ingest.data?.lastRadioRecoveryPending === true,
+    refetchInterval: 15_000,
+    staleTime: 0,
   })
   const runtimeHardware = useQuery({
     queryKey: ['system-hardware'],
@@ -67,7 +74,7 @@ export default function Dashboard() {
   const activePct = processTotal ? processing.processing / processTotal : 0
   const blockedFeatures = features?.filter((feature) => feature.blockedReason) ?? []
   const effectiveHardware = hardwareSummary(runtimeHardware.data ?? hardware)
-  const backupWarnings = backupAttention(ingest.data)
+  const backupWarnings = backupAttention(ingest.data, Date.now(), recovery.isSuccess && recoveryVerified(recovery.data.transition))
   const attentionReasons: (SystemAttention | undefined)[] = [
     processing.failed > 0 ? {
       summary: `${processing.failed} recording${processing.failed === 1 ? '' : 's'} failed analysis.`,

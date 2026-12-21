@@ -82,6 +82,57 @@ async def test_actual_run_separates_footage_and_obd_and_keeps_sleep_carryover(
     assert (doc["obd_copied"], doc["obd_copied_bytes"], doc["obd_duplicates"]) == (1, 42, 1)
     assert row["files_transferred"] == 2 + doc["footage_saved_files"]
     assert doc["stop_reason"] == ("sleep_deadline" if stop else None)
+    snapshot = puller.get_status().snapshot()
+    assert snapshot["last_stop_reason"] == doc["stop_reason"]
+    assert snapshot["last_radio_recovery_pending"] == doc["radio_recovery_pending"]
+
+
+@pytest.mark.parametrize("operator_stop", [False, True])
+async def test_changed_boot_during_preparation_requires_a_fresh_run(
+    prepared_unit, monkeypatch, operator_stop
+):
+    from app.ingest.adb import RuntimeObservation
+
+    status = puller.get_status()
+    status.observe_unit_runtime(RuntimeObservation("old-boot", 401, "on", 1200))
+
+    async def observe_new_boot(*_args):
+        assert status.observe_unit_runtime(RuntimeObservation("new-boot", 200, "off", 1200))
+        if operator_stop:
+            status.cancel()
+
+    monkeypatch.setattr(puller, "_drop_still_growing", observe_new_boot)
+    result = await puller.run_pull(info=prepared_unit.info)
+    assert result.state is (RunState.CANCELLED if operator_stop else RunState.ERROR)
+    assert status.last_stop_reason == ("cancelled" if operator_stop else "unit_reboot")
+    assert not prepared_unit.transferred.is_set()
+
+
+async def test_idle_with_failed_obd_inventory_does_not_shorten_sleep(prepared_unit, monkeypatch):
+    prepared_unit.inventory.return_value = []
+    monkeypatch.setattr(puller, "inventory_remote_bundles", AsyncMock(side_effect=TimeoutError))
+    monkeypatch.setattr(puller, "_sleep_window_may_close", AsyncMock(return_value=True))
+    result = await puller.run_pull(info=prepared_unit.info)
+    assert result.state is RunState.IDLE
+    assert puller.get_status().obd_inventory_clear is False
+    assert puller.close_sleep_window.await_args.kwargs["drained"] is False
+
+
+async def test_empty_sweep_with_only_a_new_active_clip_cannot_authorize_sleep(
+    client, prepared_unit, monkeypatch
+):
+    monkeypatch.setattr(puller, "_record_run_completion", record_completion)
+    prepared_unit.options.update(sweep_passes=1, skip_active_seconds=15)
+    tail = RemoteFile("20260812120100_camera_0.ts", 40, int(datetime.now(UTC).timestamp()))
+    prepared_unit.inventory.side_effect = [prepared_unit.inventory.return_value, [tail]]
+    result = await puller.run_pull(info=prepared_unit.info)
+    assert result.state is RunState.OK
+    assert puller.get_status().active_skipped == 1
+    response = await client.get("/api/ingest/history")
+    doc = response.json()["items"][0]["accounting"]
+    assert doc["active_skipped"] == 1
+    assert doc["footage_remaining_files"] == 0
+    assert doc["footage_saved_files"] == 1
 
 
 async def test_zero_copy_deadline_saves_inventory_without_notifying(db_session, monkeypatch):

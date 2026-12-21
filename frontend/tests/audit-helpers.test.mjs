@@ -69,6 +69,13 @@ test('operational warnings distinguish an offline car from failed or stale backu
   const normal = { state: 'offline', lastError: null, backlogKnown: true, backlogFiles: 0, lastSuccessTs: null }
   assert.deepEqual(backupAttention(normal, now), [])
   assert.equal(backupAttention({ ...normal, lastError: 'failed' }, now).length, 1)
+  const stopped = { ...normal, lastError: 'window ended', lastStopReason: 'sleep_deadline' }
+  assert.deepEqual(backupAttention(stopped, now), [])
+  assert.deepEqual(backupAttention({ ...stopped, state: 'partial', lastStopReason: 'ignition_on' }, now), [])
+  const pending = { ...stopped, lastRadioRecoveryPending: true }
+  assert.match(backupAttention(pending, now)[0], /Radio recovery/)
+  assert.deepEqual(backupAttention(pending, now, true), [])
+  assert.equal(backupAttention({ ...pending, lastStopReason: 'failure' }, now, true).length, 1)
   assert.equal(backupAttention({ ...normal, backlogFiles: 3, lastSuccessTs: '2026-09-28T12:00:00Z' }, now).length, 1)
   assert.equal(backupAttention({ ...normal, backlogFiles: 3, lastSuccessTs: '2026-09-30T11:00:00Z' }, now).length, 0)
   assert.equal(backupAttention({ ...normal, state: 'running', lastError: 'previous failure' }, now).length, 0)

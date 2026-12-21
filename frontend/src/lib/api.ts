@@ -320,6 +320,8 @@ export interface IngestStatus {
   sleepWindowPrediction: {
     willPass: boolean
     headroomS: number
+    copyRemainingS?: number
+    reserveS?: number
     estimatedDurationS: number
     summary: string
   } | null
@@ -332,6 +334,9 @@ export interface IngestStatus {
   startedAt: string | null
   lastSuccessTs: string | null
   lastError: string | null
+  lastStopReason?: IngestRunAccounting['stopReason']
+  lastRadioRecoveryPending?: boolean
+  obdInventoryClear?: boolean | null
 }
 
 export interface IngestRadioDeviceState {
@@ -386,11 +391,13 @@ export interface IngestRunAccounting {
   footageSavedBytes: number
   footageRemainingFiles: number | null
   footageRemainingBytes: number | null
+  activeSkipped?: number | null
+  obdInventoryClear?: boolean | null
   obdCopied: number | null
   obdCopiedBytes: number | null
   obdDuplicates: number | null
   obdFailed: number | null
-  stopReason: 'sleep_deadline' | 'ignition_on' | 'radio_safety' | 'radio_recovery' | 'cancelled' | 'failure' | null
+  stopReason: 'sleep_deadline' | 'ignition_on' | 'unit_reboot' | 'radio_safety' | 'radio_recovery' | 'cancelled' | 'failure' | null
   radioRecoveryPending: boolean
   receiveSeconds: number | null
   wifiObservedAt: string | null

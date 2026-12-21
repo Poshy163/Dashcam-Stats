@@ -240,6 +240,8 @@ def test_a_finished_visit_with_everything_copied_may_sleep():
         (None, {"visit_complete": False}, "visit_in_progress"),
         (ready_snapshot(backlog_files=3), {}, "footage_remaining"),
         (ready_snapshot(backlog_known=False), {}, "footage_remaining"),
+        (ready_snapshot(active_skipped=2), {}, "footage_settling"),
+        (ready_snapshot(obd_inventory_clear=False), {}, "obd_pending"),
         (ready_snapshot(policy_deferred_files=2), {}, "footage_deferred"),
         (ready_snapshot(ignition_state="on"), {}, "ignition_not_off"),
         (ready_snapshot(ignition_state="unknown"), {}, "ignition_not_off"),
@@ -343,6 +345,22 @@ async def test_an_unexpected_failure_never_escapes_the_task(monkeypatch):
 
     monkeypatch.setattr(sleep_policy, "get_status", broken)
     assert await sleep_policy._consider_sleep("unit", True) == "error"
+
+
+async def test_backup_starting_during_radio_check_prevents_sleep(monkeypatch):
+    status = SimpleNamespace(running=False, snapshot=ready_snapshot, since_finished=lambda: 120.0)
+
+    async def checking_radios():
+        status.running = True
+        return False
+
+    monkeypatch.setattr(sleep_policy, "get_status", lambda: status)
+    monkeypatch.setattr(sleep_policy, "_maintenance_active", lambda: False)
+    monkeypatch.setattr(sleep_policy, "_radios_pending", checking_radios)
+    send = AsyncMock()
+    monkeypatch.setattr(sleep_policy, "sleep_after_backup", send)
+    assert await sleep_policy._consider_sleep("unit", True) == "copying"
+    send.assert_not_awaited()
 
 
 # --- the poller hook ---------------------------------------------------------------

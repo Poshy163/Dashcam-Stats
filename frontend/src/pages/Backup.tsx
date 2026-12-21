@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'react'
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useSearchParams } from 'react-router-dom'
 
@@ -22,6 +23,7 @@ import type {
 import { formatBytes, formatDateTime, formatDuration, formatRelative } from '@/lib/format'
 import { backupHold, backupIdleLabel, backupRecoveryNotice, loggerRecoveryEvidence, radioQuietingNotice, unverifiedRadioRestores } from '@/lib/backupPresentation'
 import { loggerEvidenceFreshness } from '@/lib/obdLoggerPresentation'
+import { lastAttemptProblem, recoveryVerified } from '@/lib/operationalStatus'
 import { sleepStatusRefetchInterval, useSleepCountdown } from '@/lib/useSleepCountdown'
 
 /** How the state reads to a person, and how alarming it should look. */
@@ -41,11 +43,13 @@ function backupRunLabel(run: IngestRun) {
   switch (run.accounting?.stopReason) {
     case 'sleep_deadline': return 'Stopped for scheduled sleep'
     case 'ignition_on': return 'Stopped for ignition'
+    case 'unit_reboot': return 'Head unit restart detected'
     case 'radio_safety': return 'Radio safety stop'
-    case 'radio_recovery': return 'Radio recovery needed'
+    case 'radio_recovery': return 'Recovery pending at finish'
     case 'failure': return run.state === 'partial' ? 'Partly saved before failure' : 'Failed'
   }
-  if (run.state === 'ok' && run.accounting?.footageRemainingFiles) return 'Batch saved'
+  if (run.state === 'ok' && (run.accounting?.footageRemainingFiles || run.accounting?.activeSkipped || run.accounting?.obdInventoryClear === false)) return 'Batch saved'
+  if (run.state === 'ok') return 'Run completed'
   return STATES[run.state as IngestStatus['state']]?.label ?? run.state
 }
 
@@ -291,6 +295,7 @@ function radioEvidence(
 export default function Backup() {
   const client = useQueryClient()
   const [params, setParams] = useSearchParams()
+  const transferPage = listPage(params.get('transfer_page'))
   const bundlePage = listPage(params.get('bundle_page'))
   const setBundlePage = (page: number) => {
     const next = new URLSearchParams(params)
@@ -305,11 +310,27 @@ export default function Backup() {
     refetchInterval: (query) => sleepStatusRefetchInterval(query.state.data, 1_500, 15_000),
   })
 
-  const history = useQuery({
+  // Keep the summary on the latest transfers even while browsing older pages.
+  const recent = useQuery({
     queryKey: ['ingest-history'],
     queryFn: () => api.ingest.history({ pageSize: 20 }),
     refetchInterval: status.data?.state === 'running' ? 10_000 : 60_000,
   })
+  const older = useQuery({
+    queryKey: ['ingest-history', transferPage],
+    queryFn: () => api.ingest.history({ page: transferPage, pageSize: 20 }),
+    enabled: transferPage > 1,
+  })
+  const history = transferPage > 1 ? older : recent
+  const wasRunning = useRef(false)
+  useEffect(() => {
+    if (!status.data) return
+    if (wasRunning.current && status.data.state !== 'running') {
+      void client.invalidateQueries({ queryKey: ['ingest-history'] })
+      void client.invalidateQueries({ queryKey: ['ingest-radio-status'] })
+    }
+    wasRunning.current = status.data.state === 'running'
+  }, [client, status.data])
 
   const radioStatus = useQuery({
     queryKey: ['ingest-radio-status'],
@@ -386,6 +407,15 @@ export default function Backup() {
   const stopping = running && (data?.cancellationRequested === true || cancel.isPending)
   const loggerFreshness = loggerEvidenceFreshness(obdStatus.data?.logger?.updatedAtUtc, status.isError ? undefined : data?.unitOnline)
   const transition = radioStatus.data?.transition
+  const restored = radioStatus.isSuccess && recoveryVerified(transition)
+  const lastInventory = recent.data?.items.find(run => run.accounting?.lastInventoryAt && run.accounting.footageRemainingFiles != null)?.accounting
+  const offlineInventory = data && !data.unitOnline && !data.backlogKnown && lastInventory?.lastInventoryAt ? lastInventory : null
+  const lastSaved = recent.data?.items.find(run => run.finishedAt && (run.accounting?.footageSavedFiles ?? 0) > 0)
+  const lastComplete = recent.data?.items.find(run => run.finishedAt && run.state === 'ok' &&
+    run.accounting?.footageRemainingFiles === 0 && run.accounting.footageSavedFiles > 0 &&
+    !run.accounting.activeSkipped && run.accounting.obdInventoryClear !== false &&
+    !run.accounting.stopReason && !run.accounting.radioRecoveryPending && !run.accounting.obdFailed)
+  const latest = recent.data?.items[0]
   const recovery = backupRecoveryNotice(transition)
   const restoreOriginalState = transition && unverifiedRadioRestores(transition).some((name) =>
     !transition[name].disableAttempted || transition[name].baseline !== 'on')
@@ -397,6 +427,9 @@ export default function Backup() {
   const transitionBusy = transition?.active === true && (!running || transition.phase !== 'ingesting' || radioWindowEnded || radioShutdownPending)
   const copying = !status.isError && running && !stopping && data?.phase === 'transferring' && !hold && !recoveryBlocked && !transitionBusy
   const prediction = countdown.state === 'estimated' && !stopping && !hold && !recoveryBlocked && !transitionBusy ? data?.sleepWindowPrediction : null
+  const copyRemaining = prediction?.copyRemainingS != null && liveCountdown != null && data?.sleepCountdownRemainingS != null
+    ? Math.max(0, prediction.copyRemainingS - (data.sleepCountdownRemainingS - liveCountdown)) : null
+  const idleLabel = data && backupIdleLabel(data)
   const descriptor = status.isError
     ? { label: 'Status unavailable', tone: 'warn' as const }
     : stopping
@@ -419,7 +452,7 @@ export default function Backup() {
         ? { label: hold.label, tone: 'warn' as const }
         : data
           ? ['idle', 'ok'].includes(data.state)
-            ? { label: backupIdleLabel(data), tone: data.backlogKnown && data.backlogFiles === 0 ? 'ok' as const : 'default' as const }
+            ? { label: idleLabel, tone: idleLabel === 'Up to date' ? 'ok' as const : 'default' as const }
             : running
               ? { label: data.phase === 'idle' ? 'Preparing backup' : PHASES[data.phase], tone: 'busy' as const }
               : STATES[data.state] ?? STATES.idle
@@ -792,9 +825,11 @@ export default function Backup() {
           }
         />
         <StatTile
-          label="Still on the camera"
-          value={backlogKnown && data ? formatBytes(data.backlogBytes) : '—'}
-          hint={backlogHint}
+          label={offlineInventory ? 'Last known remaining' : 'Still on the camera'}
+          value={backlogKnown && data ? formatBytes(data.backlogBytes) : formatBytes(offlineInventory?.footageRemainingBytes)}
+          hint={offlineInventory
+            ? `${offlineInventory.footageRemainingFiles} ${offlineInventory.footageRemainingFiles === 1 ? 'file' : 'files'} · inventory ${formatDateTime(offlineInventory.lastInventoryAt)}`
+            : backlogHint}
           tone={
             backlogKnown
               ? (data?.backlogFiles ?? 0) > 0
@@ -807,11 +842,35 @@ export default function Backup() {
         />
         <StatTile
           label="Last copied"
-          value={data ? data.lastSuccessTs ? formatRelative(data.lastSuccessTs) : 'Never' : '—'}
-          hint={data ? data.unitOnline ? 'car is on the network' : 'car is not here' : 'Not checked yet'}
-          tone={data?.unitOnline ? 'ok' : 'default'}
+          value={lastSaved ? formatRelative(lastSaved.finishedAt) : '—'}
+          hint={lastSaved
+            ? `Footage · ${formatDateTime(lastSaved.finishedAt)} · ${backupRunLabel(lastSaved)}`
+            : recent.isError ? 'Transfer history unavailable'
+            : recent.isSuccess ? 'No confirmed footage saves in recent transfers' : 'Checking transfer history'}
+          compact
         />
       </div>
+
+      {!running && latest && (
+        <div className="card mb-6 space-y-1 px-5 py-4 text-sm">
+          <div className="font-medium">Last transfer · {backupRunLabel(latest)}</div>
+          {latest.accounting && (
+            <div>Footage saved {fileTotal(latest.accounting.footageSavedFiles, latest.accounting.footageSavedBytes)}
+              {' · '}Remaining {fileTotal(latest.accounting.footageRemainingFiles, latest.accounting.footageRemainingBytes)}
+              {!!latest.accounting.activeSkipped && <> · Still closing at last check {latest.accounting.activeSkipped}</>}
+              {latest.accounting.obdInventoryClear === false && <> · OBD clearance unconfirmed at finish</>}
+            </div>
+          )}
+          {latest.accounting?.radioRecoveryPending && (
+            <div>Radio recovery was pending when this transfer ended. {restored && 'The latest radio status confirms restoration.'}</div>
+          )}
+          <div className="text-xs text-content-muted">
+            Last successful footage transfer with no eligible files remaining · {lastComplete
+              ? formatDateTime(lastComplete.finishedAt)
+              : 'None confirmed in recent transfers'}
+          </div>
+        </div>
+      )}
 
       {running && data && !status.isError && (
         <div className="card mb-6 px-5 py-4">
@@ -865,7 +924,12 @@ export default function Backup() {
               }`}
             >
               <span>{prediction.willPass ? '✓' : '⚠'}</span>
-              <span>{prediction.summary}</span>
+              <span>
+                {prediction.summary}
+                {copyRemaining != null && !!prediction.reserveS && (
+                  <span className="block">Copy time left {formatDuration(Math.ceil(copyRemaining))} · {formatDuration(prediction.reserveS)} reserved for shutdown and radio recovery</span>
+                )}
+              </span>
             </div>
           )}
           <div className="mt-2 flex flex-wrap items-baseline justify-between gap-2 text-xs text-content-faint">
@@ -879,7 +943,7 @@ export default function Backup() {
         </div>
       )}
 
-      {data?.lastError && !running && !data.wifiBandHold && !(data.spaceHold && hold) && !(data.state === 'idle' && data.radioQuietingHold) && (
+      {data?.lastError && !running && !data.wifiBandHold && !(data.spaceHold && hold) && lastAttemptProblem(data, restored) && (
         <div className="card mb-6 px-5 py-4 text-sm">
           <div className="font-medium text-state-warn">Last attempt reported a problem</div>
           <div className="mt-1 break-words text-content-muted">{data.lastError}</div>
@@ -1227,10 +1291,12 @@ export default function Backup() {
       <h2 className="mb-3 text-lg font-semibold">Recent transfers</h2>
       {history.isError ? (
         <ErrorState error={history.error} retry={() => history.refetch()} />
+      ) : history.isLoading ? (
+        <Spinner label="Loading transfers…" />
       ) : !history.data?.items.length ? (
         <EmptyState
-          title="Nothing copied yet"
-          description="A transfer starts on its own the next time the car is on the driveway with the engine running."
+          title={transferPage > 1 ? 'No transfers on this page' : 'No transfers recorded yet'}
+          description="Automatic backup waits for the car to connect and the ignition to switch off."
         />
       ) : (
         <div className="card overflow-x-auto">
@@ -1248,16 +1314,22 @@ export default function Backup() {
             <tbody>
               {history.data.items.map((run) => (
                 <tr key={run.id} className="border-t border-border">
-                  <td className="whitespace-nowrap px-4 py-3">{formatDateTime(run.startedAt)}</td>
+                  <td className="whitespace-nowrap px-4 py-3">
+                    <div>Started {formatDateTime(run.startedAt)}</div>
+                    <div className="text-xs text-content-muted">Finished {formatDateTime(run.finishedAt)}</div>
+                  </td>
                   <td className="px-4 py-3">
                     <span className={run.state === 'ok' ? 'text-state-ok' : 'text-state-warn'}>
                       {backupRunLabel(run)}
                     </span>
                     {run.accounting?.radioRecoveryPending && (
-                      <div className="text-xs text-state-warn">Radio restoration pending at finish</div>
+                      <div className="text-xs text-content-muted">
+                        Radio restoration was pending at finish.
+                        {restored && run.id === latest?.id && ' Latest status confirms restoration.'}
+                      </div>
                     )}
                     {run.error && (
-                      <div className="mt-0.5 max-w-md text-xs text-content-faint">{run.error}</div>
+                      <div className="mt-0.5 max-w-md text-xs text-content-faint">At finish · {run.error}</div>
                     )}
                   </td>
                   <td className="tabular whitespace-nowrap px-4 py-3">
@@ -1266,6 +1338,7 @@ export default function Backup() {
                         <div>Found {fileTotal(run.accounting.footageFoundFiles, run.accounting.footageFoundBytes)}</div>
                         <div>Saved {fileTotal(run.accounting.footageSavedFiles, run.accounting.footageSavedBytes)}</div>
                         <div>Remaining {fileTotal(run.accounting.footageRemainingFiles, run.accounting.footageRemainingBytes)}</div>
+                        {!!run.accounting.activeSkipped && <div>Still closing at last check {run.accounting.activeSkipped}</div>}
                         <div className="text-xs text-content-faint">
                           {run.accounting.lastInventoryAt
                             ? <>Last inventory {formatDateTime(run.accounting.lastInventoryAt)}</>
@@ -1312,6 +1385,14 @@ export default function Backup() {
             </tbody>
           </table>
         </div>
+      )}
+      {history.data && (history.data.pages > 1 || transferPage > 1) && (
+        <Pagination page={transferPage} pages={history.data.pages} total={history.data.total} onChange={page => {
+          const next = new URLSearchParams(params)
+          if (page > 1) next.set('transfer_page', String(page))
+          else next.delete('transfer_page')
+          setParams(next)
+        }} />
       )}
     </div>
   )

@@ -54,7 +54,7 @@ async function mount(t, {
       case '/api/ingest/status': body = await getStatus(); break
       case '/api/ingest/radio-status': body = await getRadioStatus(); break
       case '/api/ingest/cancel': body = await onCancel(); break
-      case '/api/ingest/history': body = paginated(history); break
+      case '/api/ingest/history': body = typeof history === 'function' ? history(Number(request.searchParams.get('page') || 1)) : paginated(history); break
       case '/api/obd/status': body = await getObdStatus(); break
       case '/api/system/info': body = { version: 'main', source_revision: 'abcdef0123456789' }; break
       case '/api/unit-logs/temperature': body = { source: 'retained_carplay_timing', sensor: 'soc-thmzone', hours: 24, range_start: '2026-10-01T00:00:00Z', range_end: '2026-10-02T00:00:00Z', bucket_s: 300, gap_threshold_s: 90, latest: null, minimum_c: null, maximum_c: null, unique_observation_count: 0, source_row_count: 0, input_truncated: false, output_truncated: false, truncated: false, points: [] }; break
@@ -89,6 +89,50 @@ test('transfer history separates measured receive speed and whole-run speed for 
   const data = table.findAllByType('tbody')[0].findAllByType('tr')
   const rates = data.map(tr => tr.findAllByType('td')[4].findAllByType('div').map(div => div.children.join('')))
   assert.deepEqual(rates, [['Overall 3.7 MB/s', 'Receiving —'], ['Overall 8.2 MB/s', 'Receiving 15.1 MB/s'], ['Overall 0.0 MB/s', 'Receiving —']])
+})
+
+test('offline summary uses footage saved on partial runs, keeps historical recovery separate and stays current on older pages', async t => {
+  const accounting = {
+    last_inventory_at: '2026-10-01T06:00:00Z', footage_saved_files: 4, footage_saved_bytes: 1024,
+    footage_remaining_files: 3, footage_remaining_bytes: 2048, stop_reason: 'sleep_deadline', radio_recovery_pending: true,
+  }
+  const partial = { id: 3, started_at: '2026-10-01T06:00:00Z', finished_at: '2026-10-01T06:02:00Z', state: 'partial', accounting }
+  const complete = { ...partial, id: 2, state: 'ok', finished_at: '2026-10-01T05:00:00Z', accounting: {
+    ...accounting, stop_reason: null, radio_recovery_pending: false, footage_remaining_files: 0,
+  } }
+  const old = { ...complete, id: 1, state: 'partial', accounting: { ...accounting, stop_reason: 'unit_reboot' } }
+  const restored = { restore_verified: true, disable_attempted: true, baseline: 'on' }
+  const { root, client } = await mount(t, {
+    history: page => paginated(page === 1 ? [partial, complete] : [old], page, 2, 3),
+    getStatus: () => ({ ...idle, state: 'offline', last_error: 'window ended', last_stop_reason: 'sleep_deadline', last_radio_recovery_pending: true }),
+    getRadioStatus: () => ({ quieting_enabled: true, transition: {
+      active: false, recovery_required: false, phase: 'complete', bluetooth: restored, hotspot: restored,
+    } }),
+  })
+  assert.equal(root.root.findByProps({ label: 'Last known remaining' }).props.value, '2.0 KB')
+  assert.match(root.root.findByProps({ label: 'Last copied' }).props.hint, /Stopped for scheduled sleep/)
+  assert.match(text(root), /latest radio status confirms restoration/)
+  assert.doesNotMatch(text(root), /Last attempt reported a problem|None confirmed in recent transfers/)
+  await act(async () => button(root, 'Next').props.onClick())
+  await flush()
+  assert.match(text(root), /Head unit restart detected/)
+  assert.equal(root.root.findByProps({ label: 'Last known remaining' }).props.value, '2.0 KB')
+  await act(async () => client.setQueryData(['ingest-status'], current => ({ ...current, lastStopReason: 'failure' })))
+  await flush()
+  assert.match(text(root), /Last attempt reported a problem/)
+})
+
+test('an OBD-only success cannot replace the last confirmed footage save', async t => {
+  const run = { state: 'ok', finished_at: '2026-10-01T04:00:00Z', files_transferred: 1 }
+  const { root } = await mount(t, {
+    getStatus: () => ({ ...idle, last_success_ts: run.finished_at }),
+    history: [
+      { ...run, id: 2, accounting: { footage_saved_files: 0, footage_remaining_files: 0, obd_duplicates: 1 } },
+      { ...run, id: 1, state: 'partial', finished_at: '2026-10-01T03:00:00Z', accounting: { footage_saved_files: 1, stop_reason: 'ignition_on' } },
+    ],
+  })
+  assert.match(root.root.findByProps({ label: 'Last copied' }).props.hint, /Stopped for ignition/)
+  assert.match(text(root), /None confirmed in recent transfers/)
 })
 
 test('an acknowledged stop stays disabled through shutdown, then prevents a new pull until recovery settles', async t => {

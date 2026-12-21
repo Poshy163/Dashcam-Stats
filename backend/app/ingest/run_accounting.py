@@ -28,6 +28,8 @@ class RunAccounting:
     obd_failed: int = 0
     obd_bytes: int = 0
     obd_result_known: bool = True
+    obd_inventory_clear: bool | None = None
+    active_skipped: int | None = None
     stop_reason: str | None = None
     radio_recovery_pending: bool = False
     wifi: band.LinkReading | None = None
@@ -59,6 +61,8 @@ class RunAccounting:
             "footage_found_bytes": sum(self.found.values()) if known else None,
             "footage_saved_files": len(self.saved),
             "footage_saved_bytes": sum(self.saved.values()),
+            "active_skipped": self.active_skipped if known else None,
+            "obd_inventory_clear": self.obd_inventory_clear,
             "footage_remaining_files": len(remaining) if known else None,
             "footage_remaining_bytes": sum(self.outstanding[n] for n in remaining)
             if known

@@ -490,6 +490,34 @@ async def test_terminal_resource_probe_image_or_decoder_refusal_does_not_wait(
     refresh.assert_not_awaited()
 
 
+async def test_bulk_arrival_does_not_wait_for_a_future_parked_pair(prepared_unit, monkeypatch):
+    unit = prepared_unit
+    unit.options.update(skip_parked_footage=True, quiet_radios=True)
+    get_status().observe_unit_runtime(native_observation(age=35, remaining=1165))
+    queued = [
+        RemoteFile(f"2026081212{i:02d}00_camera_0.ts", 500, 0)
+        for i in range(puller.INGEST_STREAM_FILES_DEFAULT)
+    ]
+    filtered = parked_filter.FilterResult(queued, analysis_ready=True)
+    refresh = AsyncMock(side_effect=AssertionError("must start copying immediately"))
+    monkeypatch.setattr(puller.adb, "runtime_observation", refresh)
+    result = await asyncio.wait_for(
+        puller._quiet_analysis_handoff(
+            unit.info,
+            [unit.info.source],
+            queued,
+            ready_logger(),
+            filtered,
+            footage=unit.path.parent,
+            seen=set(),
+        ),
+        timeout=1,
+    )
+    assert result[-1] is False
+    assert result[2].files == queued
+    refresh.assert_not_awaited()
+
+
 async def test_first_park_opportunity_uses_original_off_anchor_and_short_window_falls_back(
     prepared_unit, monkeypatch
 ):

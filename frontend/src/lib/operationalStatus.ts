@@ -1,11 +1,32 @@
-import type { IngestStatus } from './api'
+import type { IngestRadioTransitionStatus, IngestStatus } from './api'
+
+type LastAttempt = Pick<IngestStatus, 'state' | 'lastError' | 'lastStopReason' | 'lastRadioRecoveryPending' | 'radioQuietingHold'>
+
+/** The run ledger records recovery at finish. Only a closed, verified transition clears that warning. */
+export function recoveryVerified(transition?: IngestRadioTransitionStatus | null): boolean {
+  if (!transition || transition.active || transition.recoveryRequired) return false
+  const logger = transition.obdLogger
+  return transition.bluetooth.restoreVerified && transition.hotspot.restoreVerified &&
+    (!(logger?.quiesceAttempted || logger?.quiesceVerified) || logger.resumeVerified)
+}
+
+export function lastAttemptProblem(status: LastAttempt, restored = false): boolean {
+  if (status.state === 'unauthorized') return true
+  if (status.lastRadioRecoveryPending && !restored) return true
+  // A safety failure or a failed write has its own reason even if the deadline also fired.
+  if (status.lastStopReason === 'sleep_deadline' || status.lastStopReason === 'ignition_on') return false
+  if (status.lastStopReason === 'radio_recovery' && restored) return false
+  if (status.state === 'idle' && status.radioQuietingHold) return false
+  return !!status.lastError || status.state === 'error'
+}
 
 /** An absent car is normal. Alert on recorded failures and an outstanding, stale backlog. */
-export function backupAttention(status: Pick<IngestStatus, 'state' | 'lastError' | 'backlogKnown' | 'backlogFiles' | 'lastSuccessTs' | 'radioQuietingHold' | 'spaceHold'> | undefined, now = Date.now()): string[] {
+export function backupAttention(status: LastAttempt & Pick<IngestStatus, 'backlogKnown' | 'backlogFiles' | 'lastSuccessTs' | 'spaceHold'> | undefined, now = Date.now(), restored = false): string[] {
   if (!status || status.state === 'disabled' || status.state === 'running') return []
   const warnings: string[] = []
-  const waitingForRadios = status.state === 'idle' && status.radioQuietingHold
-  if ((status.lastError && !waitingForRadios) || status.state === 'error' || status.state === 'unauthorized') warnings.push('The last backup attempt reported an error. View Backup for details.')
+  if (status.lastRadioRecoveryPending && !restored) warnings.push('Radio recovery needs confirmation. View Backup for details.')
+  else if (status.lastStopReason === 'unit_reboot') warnings.push('Backup stopped after a head unit restart was detected. Check the remaining footage.')
+  else if (lastAttemptProblem(status, restored)) warnings.push('The last backup attempt reported an error. View Backup for details.')
   if (status.spaceHold) warnings.push('The footage disk is below its free-space reserve; recordings are being held on the camera.')
   if (status.backlogKnown && status.backlogFiles > 0) {
     const last = status.lastSuccessTs ? Date.parse(status.lastSuccessTs) : NaN

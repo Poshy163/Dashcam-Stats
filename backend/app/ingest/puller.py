@@ -377,6 +377,14 @@ def _classify_cancellation(result: RunResult) -> RunResult:
         result.state = RunState.CANCELLED
         result.error = result.error or "the transfer was cancelled"
         return result
+    if status.cancel_event.is_set() and status.cancel_reason == "unit_reboot":
+        # The first boot observation can land during a webhook pull. Abandon the old
+        # plan, but allow the poller's normal bounded retry with fresh power evidence.
+        result.state = RunState.PARTIAL if result.files or result.bytes else RunState.ERROR
+        if result.error in {None, "backup cancelled", "the transfer was cancelled"}:
+            result.error = "Head-unit boot changed during backup. A fresh inventory is required."
+        log.info("head-unit boot changed during a pull", saved_files=result.files)
+        return result
     if (
         status.cancel_event.is_set()
         and status.cancel_reason == "native_sleep_window_ending"
@@ -647,6 +655,7 @@ async def _sleep_window_may_close(result: RunResult) -> bool:
         result.state not in (RunState.OK, RunState.IDLE)
         or not status_snapshot["backlog_known"]
         or bool(status_snapshot["backlog_files"])
+        or bool(status_snapshot.get("active_skipped"))
         or bool(status_snapshot.get("policy_deferred_files", 0))
         or bool(get_obd_transfer_status().snapshot()["waiting_on_unit"])
     ):
@@ -1613,6 +1622,15 @@ async def _quiet_analysis_handoff(
             )
             if not ordinary.files and not filtered.deferred:
                 break
+            # Don't spend up to eight minutes anticipating a future parked pair
+            # while a full stream of ordinary footage is already waiting. Real
+            # pending pairs keep their bounded opportunity and exclusion checks.
+            if not filtered.deferred and len(ordinary.files) >= INGEST_STREAM_FILES_DEFAULT:
+                log.info(
+                    "prioritising queued footage over speculative parked analysis",
+                    files=len(ordinary.files),
+                )
+                break
             status.set_phase(Phase.ANALYSING)
             status.set_analysis_wait(
                 until.isoformat(), "pending_analysis" if saw_pending else "awaiting_parked_clip"
@@ -2341,7 +2359,8 @@ async def _run_pull_started(
     radio_transition: radio_coordinator.RadioTransition | None = None
     obd_result = None
     obd_ack: obd_control.LoggerAck | None = None
-    obd_inventory_ok = True
+    obd_inventory_ok = False
+    remote_obd = []
     obd_transfer_error: Exception | None = None
     obd_events: asyncio.Task[EventSyncResult] | None = None
     lifecycle = _run_lifecycle.get()
@@ -2593,6 +2612,8 @@ async def _run_pull_started(
                 if analysis_waited
                 else await obd_inventory
             )
+            get_obd_transfer_status().set_inventory(len(remote_obd))
+            obd_inventory_ok = True
         except Exception as exc:
             remote_obd = []
             obd_inventory_ok = False
@@ -2679,6 +2700,7 @@ async def _run_pull_started(
             return result
 
         quiet_requested = bool(_get("quiet_radios", False)) and bool(plan.files)
+        status.quiet_requested = quiet_requested
         if quiet_requested:
             observed_logger = await _await_quieting_evidence(info.address, observed_logger)
             if status.cancel_event.is_set():
@@ -2750,6 +2772,7 @@ async def _run_pull_started(
                     remote_obd = await inventory_remote_bundles(
                         info.address, get_config().obd_remote_ready_dir
                     )
+                    get_obd_transfer_status().set_inventory(len(remote_obd))
                     obd_inventory_ok = True
                     if obd_ack.bundle_filename is not None and obd_ack.bundle_filename not in {
                         item.name for item in remote_obd
@@ -2857,12 +2880,22 @@ async def _run_pull_started(
                 result = RunResult(state=RunState.IDLE)
             return result
 
+        power = status.snapshot()
         log.info(
             "pulling from the head unit",
             trigger=trigger,
             files=len(plan.files),
             megabytes=round(plan.bytes / 1e6),
             backlog_files=plan.backlog_files,
+            active_skipped=plan.active_skipped,
+            ignition_off_at=power.get("ignition_off_at"),
+            sleep_remaining_s=power.get("sleep_countdown_remaining_s"),
+            sleep_evidence=power.get("sleep_countdown_evidence_source"),
+            radio_reserve_s=(
+                radios.WATCHDOG_SLEEP_GUARD_S + radios.WATCHDOG_SERVER_STOP_RESERVE_S
+                if quiet_requested
+                else 0
+            ),
         )
         # Awaited here, after the delta and before a single byte moves, because this is the
         # last moment at which refusing costs nothing. Past this point the card may be
@@ -2992,6 +3025,11 @@ async def _run_pull_started(
         async def _yield_for_new_analysis() -> bool:
             nonlocal analysis_batch_yielded, analysis_yield_plan, last_analysis_check
             if not bool(_get("skip_parked_footage", False)) or not quiet_requested:
+                return False
+            # The companion suspends its indexer for the entire acknowledged handoff.
+            # Avoid competing with the video socket and watchdog for a full card listing
+            # between batches when no new analysis can be published. Keep final sweeps.
+            if obd_ack is not None:
                 return False
             now = asyncio.get_running_loop().time()
             if now - last_analysis_check < QUIET_ANALYSIS_BATCH_CHECK_S:
@@ -3159,6 +3197,9 @@ async def _run_pull_started(
                 if fit is not None and fit.nothing_fits:
                     break
             if not more.files:
+                # This listing still supersedes the previous age/growth check.
+                # A tail clip may be the only thing on the card that isn't local.
+                status.extend_plan(more)
                 break
             log.info(
                 "re-checking the card found recordings closed during the transfer; "
@@ -3518,6 +3559,25 @@ async def _run_pull_started(
                 info.address, lifecycle.started_at, datetime.now(UTC)
             )
         _record_stop_reason(accounting, result, status)
+        # A sweep can find a file that did not fit in the remaining space or was
+        # still growing. It never entered the transfer list, but is still owed.
+        outstanding = accounting.outstanding.keys() - accounting.saved.keys()
+        if outstanding:
+            status.set_backlog(
+                max(status.backlog_files, len(outstanding)),
+                max(status.backlog_bytes, sum(accounting.outstanding[n] for n in outstanding)),
+            )
+        obd_clear = (
+            obd_inventory_ok
+            and obd_transfer_error is None
+            and accounting.obd_result_known
+            and (not remote_obd or obd_result is not None)
+            and (obd_result is None or (obd_result.complete and not obd_result.failed))
+            and not get_obd_transfer_status().snapshot()["waiting_on_unit"]
+        )
+        status.obd_inventory_clear = obd_clear
+        accounting.obd_inventory_clear = obd_clear
+        accounting.active_skipped = status.active_skipped
         result.error = redact(result.error) if result.error else None
         status.finish(result)
         if lifecycle is not None:
@@ -3533,12 +3593,7 @@ async def _run_pull_started(
         # Numeric zero is not a drained card until this run actually inventoried it, and a
         # durable active/recovery row means the radios or logger are still owed an exact
         # restore. Both conditions fail closed: an unknown state keeps the long window.
-        recovery_clear = (
-            obd_inventory_ok
-            and obd_transfer_error is None
-            and (obd_result is None or (obd_result.complete and not obd_result.failed))
-            and await _sleep_window_may_close(result)
-        )
+        recovery_clear = obd_clear and await _sleep_window_may_close(result)
         with contextlib.suppress(Exception):
             await close_sleep_window(
                 info.address if info else "",
@@ -3656,6 +3711,8 @@ def _record_stop_reason(accounting: RunAccounting, result: RunResult, status: In
         )
     elif status.cancel_reason == "radio_safety_lease_lost":
         accounting.stop_reason = "radio_safety"
+    elif status.cancel_reason == "unit_reboot":
+        accounting.stop_reason = "unit_reboot"
     elif result.state == RunState.CANCELLED:
         accounting.stop_reason = "cancelled"
     elif result.state in (RunState.PARTIAL, RunState.ERROR):
@@ -3664,6 +3721,8 @@ def _record_stop_reason(accounting: RunAccounting, result: RunResult, status: In
             if result.error == "radio restoration remains pending and will be retried"
             else "failure"
         )
+    status.last_stop_reason = accounting.stop_reason
+    status.last_radio_recovery_pending = accounting.radio_recovery_pending
 
 
 async def _persist(result: RunResult, trigger: str) -> None:

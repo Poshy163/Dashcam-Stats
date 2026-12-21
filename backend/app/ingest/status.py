@@ -22,7 +22,8 @@ from app.ingest.adb import (
     SLEEP_DEADLINE_EVIDENCE_TTL_S,
     RuntimeObservation,
 )
-from app.ingest.models import DeltaPlan, Phase, RunResult, RunState
+from app.ingest.models import DeltaPlan, Phase, RunResult, RunState, ingest_setting
+from app.ingest.radios import WATCHDOG_SERVER_STOP_RESERVE_S, WATCHDOG_SLEEP_GUARD_S
 
 log = get_logger(__name__)
 
@@ -94,6 +95,10 @@ class IngestStatus:
         #: checked" and must not be presented as an empty card.
         self.backlog_known = False
         self.active_skipped = 0
+        # A completed footage inventory alone cannot establish that OBD exports are safe.
+        self.obd_inventory_clear: bool | None = None
+        # Freeze the puller's decision once made, even if settings change mid-copy.
+        self.quiet_requested: bool | None = None
         #: Whether the ignition was already off when the current or last run began.
         self.started_with_ignition_off = False
         self.policy_deferred_files = 0
@@ -177,6 +182,8 @@ class IngestStatus:
         self.recorder_health_at: datetime | None = None
         self.last_success: datetime | None = None
         self.last_error: str | None = None
+        self.last_stop_reason: str | None = None
+        self.last_radio_recovery_pending = False
         self._started_at: float | None = None
         self._started_wall: datetime | None = None
         #: When the last run ended (monotonic), so the poller can hold a re-drain off for
@@ -217,6 +224,8 @@ class IngestStatus:
             self._retry_bytes = 0
             self.backlog_known = False
             self.active_skipped = 0
+            self.obd_inventory_clear = None
+            self.quiet_requested = None
             self.policy_deferred_files = 0
             self.policy_deferred_bytes = 0
             self.policy_deferred_until_utc = None
@@ -224,6 +233,8 @@ class IngestStatus:
             self.analysis_wait_reason = None
             self.current_file = None
             self.last_error = None
+            self.last_stop_reason = None
+            self.last_radio_recovery_pending = False
             # A run that has actually begun is not being held for anything. Both holds are
             # published by things that decide *whether* to start -- the band gate, the
             # poller's arrival gate -- and neither had anywhere to say "never mind". So a
@@ -283,6 +294,7 @@ class IngestStatus:
                 and not self.backlog_files
                 and not self.active_skipped
                 and not self.policy_deferred_files
+                and self.obd_inventory_clear is not False
             )
 
     def since_finished(self) -> float:
@@ -504,7 +516,7 @@ class IngestStatus:
                 self.ignition_hold_reason = None
                 # Cancellation is cooperative: the pull retains ownership until its
                 # socket/filesystem workers and radio restoration have completed.
-                self.cancel()
+                self.cancel(reason="unit_reboot")
             self.set_unit_online(True)
             self._unit_boot_id = observation.boot_id
             self._unit_boot_count = observation.boot_count
@@ -850,7 +862,7 @@ class IngestStatus:
             now = time.monotonic()
             if not self._samples or now - self._samples[-1][0] >= _SAMPLE_INTERVAL_S:
                 self._samples.append((now, self.bytes_done))
-                while len(self._samples) > 1 and now - self._samples[0][0] > _SPEED_WINDOW_S:
+                while len(self._samples) > 1 and now - self._samples[0][0] >= _SPEED_WINDOW_S:
                     self._samples.popleft()
 
     def file_started(self, name: str) -> None:
@@ -890,6 +902,9 @@ class IngestStatus:
             return 0.0
         first_at, first_bytes = self._samples[0]
         last_at, last_bytes = self._samples[-1]
+        # add_bytes() cannot evict stale samples while a socket read is stuck.
+        if time.monotonic() - last_at >= _SPEED_WINDOW_S:
+            return 0.0
         span = last_at - first_at
         if span <= 0:
             return 0.0
@@ -1005,8 +1020,15 @@ class IngestStatus:
             return max(0.0, float(self.sleep_window_s) - elapsed)
         return float(self.sleep_window_s)
 
+    def _copy_reserve_s(self) -> float:
+        """Mirror the watchdog's cutoff for a quiet footage transfer only."""
+        quiet = self.quiet_requested
+        if quiet is None:
+            quiet = bool(self._plans.get("footage")) and bool(ingest_setting("quiet_radios"))
+        return float(WATCHDOG_SLEEP_GUARD_S + WATCHDOG_SERVER_STOP_RESERVE_S) if quiet else 0.0
+
     def sleep_window_prediction(self, *, observed_only: bool = False) -> dict[str, object] | None:
-        """Predict whether the transfer will complete before sleep, and by how long."""
+        """Compare the plan with the time available to copy before radio restoration."""
         if not self.unit_online:
             return None
 
@@ -1016,15 +1038,28 @@ class IngestStatus:
         if remaining is None:
             return None
 
+        reserve = self._copy_reserve_s()
+        copy_remaining = round(max(0.0, remaining - reserve), 1)
         eta = self.eta_seconds()
         if eta is not None:
             est_duration = eta
+        elif self.phase is Phase.TRANSFERRING and self.bytes_done > 0:
+            # Once the stream starts, do not replace an expired speed with a band guess
+            # or the whole-run average. Wait for fresh samples after an interruption.
+            return None
+        elif self.bytes_total > 0 and self.phase is Phase.TRANSFERRING:
+            speed = 25.0 if (self.wifi_frequency_mhz and self.wifi_frequency_mhz >= 4900) else 5.0
+            est_duration = round(self.bytes_total / (speed * 1_000_000), 1)
         elif self.backlog_known and self.backlog_files == 0:
+            if self.active_skipped or self.obd_inventory_clear is False:
+                return None
             return {
                 "will_pass": True,
-                "headroom_s": round(remaining, 1),
+                "headroom_s": copy_remaining,
+                "copy_remaining_s": copy_remaining,
+                "reserve_s": reserve,
                 "estimated_duration_s": 0.0,
-                "summary": "Card is up to date (no files to transfer)",
+                "summary": "No footage waiting to copy",
             }
         elif self.backlog_known and self.backlog_bytes > 0:
             speed = 25.0 if (self.wifi_frequency_mhz and self.wifi_frequency_mhz >= 4900) else 5.0
@@ -1033,14 +1068,10 @@ class IngestStatus:
             elif self.throughput_mbs() > 0:
                 speed = self.throughput_mbs()
             est_duration = round(self.backlog_bytes / (speed * 1_000_000), 1)
-        elif self.bytes_total > 0 and self.phase is Phase.TRANSFERRING:
-            speed = 25.0 if (self.wifi_frequency_mhz and self.wifi_frequency_mhz >= 4900) else 5.0
-            remaining_bytes = max(0, self.bytes_total - self.bytes_done)
-            est_duration = round(remaining_bytes / (speed * 1_000_000), 1)
         else:
             return None
 
-        headroom = round(remaining - est_duration, 1)
+        headroom = round(copy_remaining - est_duration, 1)
         will_pass = headroom >= 0
 
         headroom_abs = abs(headroom)
@@ -1048,7 +1079,13 @@ class IngestStatus:
         s = int(headroom_abs % 60)
         time_str = f"{m}m {s}s" if m > 0 else f"{s}s"
 
-        if will_pass:
+        if reserve:
+            summary = (
+                f"Estimated to finish with ~{time_str} to spare before radio restoration"
+                if will_pass
+                else f"About {time_str} short before radio restoration"
+            )
+        elif will_pass:
             summary = f"Will complete with ~{time_str} headroom before sleep"
         else:
             summary = f"Exceeds sleep window by ~{time_str} (chunked transfer will save progress and resume next trip)"
@@ -1056,6 +1093,8 @@ class IngestStatus:
         return {
             "will_pass": will_pass,
             "headroom_s": headroom,
+            "copy_remaining_s": copy_remaining,
+            "reserve_s": reserve,
             "estimated_duration_s": est_duration,
             "summary": summary,
         }
@@ -1089,6 +1128,7 @@ class IngestStatus:
                 "backlog_bytes": self.backlog_bytes,
                 "backlog_known": self.backlog_known,
                 "active_skipped": self.active_skipped,
+                "obd_inventory_clear": self.obd_inventory_clear,
                 "policy_deferred_files": self.policy_deferred_files,
                 "policy_deferred_bytes": self.policy_deferred_bytes,
                 "policy_deferred_until_utc": self.policy_deferred_until_utc,
@@ -1144,6 +1184,8 @@ class IngestStatus:
                 "started_at": self._started_wall.isoformat() if self._started_wall else None,
                 "last_success_ts": self.last_success.isoformat() if self.last_success else None,
                 "last_error": self.last_error,
+                "last_stop_reason": self.last_stop_reason,
+                "last_radio_recovery_pending": self.last_radio_recovery_pending,
             }
 
 

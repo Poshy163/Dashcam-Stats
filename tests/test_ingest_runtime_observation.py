@@ -9,7 +9,7 @@ import pytest
 from app.ingest import adb
 from app.ingest import poller as poller_module
 from app.ingest import status as status_module
-from app.ingest.models import RunState
+from app.ingest.models import DeltaPlan, Phase, RemoteFile, RunResult, RunState
 from app.ingest.status import IngestStatus
 
 BOOT_A = "01234567-1234-1234-1234-012345678901"
@@ -144,6 +144,7 @@ def test_reboot_invalidates_old_run_countdown_without_releasing_single_flight(cl
     clock[0] += 15
     assert status.observe_unit_runtime(observation(boot=BOOT_B, uptime=127))
     assert status.running and status.cancel_event.is_set()
+    assert status.cancel_reason == "unit_reboot"
     assert not status.try_begin(), "cleanup still owns the staging directory and radios"
     assert not status.backlog_known
     assert status.sleep_window_started_monotonic is None
@@ -154,6 +155,129 @@ def test_reboot_invalidates_old_run_countdown_without_releasing_single_flight(cl
     assert snapshot["sleep_countdown_remaining_s"] is None
     assert snapshot["sleep_countdown_source"] == "unknown"
     assert snapshot["state"] == "running"
+
+
+def test_reboot_does_not_replace_operator_stop(clock):
+    status = IngestStatus()
+    status.observe_unit_runtime(observation())
+    assert status.try_begin()
+    assert status.cancel()
+    assert status.observe_unit_runtime(observation(boot=BOOT_B))
+    assert status.cancel_reason is None
+
+
+def test_run_outcome_survives_disconnect_until_next_pull():
+    status = IngestStatus()
+    assert status.try_begin()
+    status.obd_inventory_clear = False
+    status.quiet_requested = True
+    status.last_stop_reason = "sleep_deadline"
+    status.last_radio_recovery_pending = True
+    status.finish(RunResult(state=RunState.PARTIAL))
+    status.set_unit_online(False)
+    snapshot = status.snapshot()
+    assert snapshot["last_stop_reason"] == "sleep_deadline"
+    assert snapshot["last_radio_recovery_pending"] is True
+    assert snapshot["obd_inventory_clear"] is False
+    assert status.try_begin()
+    snapshot = status.snapshot()
+    assert snapshot["last_stop_reason"] is None
+    assert snapshot["last_radio_recovery_pending"] is False
+    assert snapshot["obd_inventory_clear"] is None
+    assert status.quiet_requested is None
+
+
+def copying(clock, remaining=130, scope="footage"):
+    status = IngestStatus()
+    # Server-observed ignition edge subtracts the observation margin before the
+    # watchdog reserve. Two samples below use one more second of that budget.
+    window = remaining + int(status_module.RADIO_QUIET_OBSERVATION_MARGIN_S) + 1
+    status.observe_unit_runtime(observation(acc="on", window=window))
+    clock[0] += 1
+    status.observe_unit_runtime(observation(uptime=101, window=window))
+    assert status.try_begin()
+    size = 102_000_000
+    plan = DeltaPlan(files=[RemoteFile("clip.ts", size, 0)], backlog_files=1, backlog_bytes=size)
+    if scope == "footage":
+        status.plan(plan)
+    else:
+        status.plan(DeltaPlan())
+        status.extend_plan(plan, scope=scope)
+    status.set_phase(Phase.TRANSFERRING)
+    status.add_bytes(1_000_000)
+    clock[0] += 1
+    status.add_bytes(1_000_000)
+    return status
+
+
+@pytest.mark.parametrize(
+    "setting,decision,scope,reserve",
+    [
+        (True, None, "footage", 75.0),
+        (False, True, "footage", 75.0),
+        (True, False, "footage", 0.0),
+        (True, None, "obd", 0.0),
+    ],
+)
+def test_fit_uses_actual_copy_budget(clock, monkeypatch, setting, decision, scope, reserve):
+    monkeypatch.setattr(status_module, "ingest_setting", lambda key: setting)
+    status = copying(clock, scope=scope)
+    status.quiet_requested = decision
+    snapshot = status.snapshot()
+    assert snapshot["sleep_countdown_remaining_s"] == 130
+    prediction = snapshot["sleep_window_prediction"]
+    assert prediction["estimated_duration_s"] == 100
+    assert prediction["reserve_s"] == reserve
+    assert prediction["copy_remaining_s"] == 130 - reserve
+    assert prediction["headroom_s"] == 30 - reserve
+    assert prediction["will_pass"] is (reserve == 0)
+
+
+def test_radio_reserve_cannot_produce_negative_copy_time(clock):
+    status = copying(clock, remaining=35)
+    status.quiet_requested = True
+    prediction = status.snapshot()["sleep_window_prediction"]
+    assert prediction["copy_remaining_s"] == 0
+    assert prediction["will_pass"] is False
+    assert prediction["headroom_s"] == -100
+
+
+def test_stalled_transfer_expires_speed_eta_and_fit_until_fresh_samples(clock):
+    status = copying(clock)
+    assert status.snapshot()["speed_mbs_recent"] == 1.0
+    clock[0] += 5
+    snapshot = status.snapshot()
+    assert snapshot["throughput_mbs"] > 0
+    assert snapshot["speed_mbs_recent"] == 0.0
+    assert snapshot["eta_seconds"] is None
+    assert snapshot["sleep_window_prediction"] is None
+    status.add_bytes(1_000_000)
+    assert status.snapshot()["eta_seconds"] is None
+    clock[0] += 1
+    status.add_bytes(1_000_000)
+    snapshot = status.snapshot()
+    assert snapshot["speed_mbs_recent"] == 1.0
+    assert snapshot["eta_seconds"] == 98
+    assert snapshot["sleep_window_prediction"]["estimated_duration_s"] == 98
+
+
+@pytest.mark.parametrize("active,obd_clear", [(2, True), (0, False), (0, True)])
+def test_no_up_to_date_claim_while_clips_settle_or_obd_is_pending(clock, active, obd_clear):
+    status = IngestStatus()
+    status.observe_unit_runtime(observation(acc="on"))
+    clock[0] += 5
+    status.observe_unit_runtime(observation(uptime=105))
+    assert status.try_begin()
+    status.plan(DeltaPlan(active_skipped=active))
+    status.obd_inventory_clear = obd_clear
+    status.finish(RunResult(state=RunState.IDLE))
+    expected = active == 0 and obd_clear
+    assert status.drained_after_ignition_off() is expected
+    prediction = status.snapshot()["sleep_window_prediction"]
+    assert (prediction is not None) is expected
+    if expected:
+        assert prediction["reserve_s"] == 0
+        assert prediction["copy_remaining_s"] == prediction["headroom_s"]
 
 
 def test_stale_cached_logger_cannot_overwrite_new_power_snapshot(clock):

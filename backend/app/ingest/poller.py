@@ -87,6 +87,10 @@ RADIO_RECOVERY_RETRY_S = 30.0
 #: radio capture and restore either side of it.
 REDRAIN_MIN_COUNTDOWN_S = 90.0
 
+# An extra recovery needs enough margin for a full radio cycle before the
+# watchdog starts restoring. Ordinary follow-up passes retain their own guard.
+PARTIAL_RECOVERY_MIN_COUNTDOWN_S = 180.0
+
 # The logger publishes every 10s and its evidence expires after 20s. A 15s delay
 # after a read already aged 5-7s caused routine gaps, even on a healthy connection.
 # Reserve room for the bounded 3s shell read without relaxing evidence freshness.
@@ -97,6 +101,13 @@ def _drained_after_ignition_off(status) -> bool:
     """``IngestStatus.drained_after_ignition_off``, for any status-like object."""
     check = getattr(status, "drained_after_ignition_off", None)
     return bool(check()) if callable(check) else False
+
+
+def _needs_final_inventory(status) -> bool:
+    """Neither unsettled clips nor a failed OBD check count as a clean inventory."""
+    return bool(getattr(status, "active_skipped", 0)) or (
+        getattr(status, "obd_inventory_clear", None) is False
+    )
 
 
 class IngestPoller:
@@ -112,6 +123,8 @@ class IngestPoller:
         #: beside the error budget, because both are allowances that a visit spends.
         self._backups_this_visit = 0
         self._backup_visit_token = object()
+        self._idle_recheck_visit: object | None = None
+        self._partial_recovery_visit: object | None = None
         #: The unit as this visit first described it, kept only while the arrival gate is
         #: holding. See the note in :meth:`_loop`; cleared the moment the port goes quiet.
         self._visit_info: UnitInfo | None = None
@@ -208,12 +221,52 @@ class IngestPoller:
         what the camera adds from here is the parked car. PARTIAL, ERROR and CANCELLED are
         never complete: footage is still owed, or somebody stopped it.
         """
-        if not self._was_online or status.running:
+        if (
+            not self._was_online
+            or status.running
+            or getattr(status, "backlog_known", True) is False
+            or getattr(status, "backlog_files", 0)
+            or getattr(status, "policy_deferred_files", 0)
+            or _needs_final_inventory(status)
+        ):
             return False
         if status.state is RunState.IDLE or _drained_after_ignition_off(status):
             return True
         limit = self._max_backups_per_visit()
         return status.state is RunState.OK and bool(limit) and self._backups_this_visit >= limit
+
+    def _retry_interrupted_pass(self, status, limit: int) -> bool:
+        """One recovery of a known partial, never an extra pass for parked footage."""
+        if (
+            limit <= 1
+            or self._backups_this_visit != limit
+            or self._partial_recovery_visit is self._backup_visit_token
+            or status.state is not RunState.PARTIAL
+            or not status.backlog_known
+            or not status.backlog_files
+            or status.space_hold
+            or status.cancel_reason not in (None, "unit_reboot")
+            or status.last_stop_reason not in (None, "failure", "unit_reboot")
+            or status.since_finished() < max(IDLE_RECHECK_S, self._redrain_cooldown_s())
+        ):
+            return False
+        # A configured next-window duration is not evidence for the current one.
+        snapshot = status.snapshot()
+        remaining = snapshot["sleep_countdown_remaining_s"]
+        if (
+            not snapshot["unit_observation_fresh"]
+            or snapshot["ignition_state"] != "off"
+            or remaining is None
+            or remaining < PARTIAL_RECOVERY_MIN_COUNTDOWN_S
+        ):
+            return False
+        self._partial_recovery_visit = self._backup_visit_token
+        log.info(
+            "retrying an interrupted backup once before native sleep",
+            backlog_files=status.backlog_files,
+            remaining_seconds=round(remaining),
+        )
+        return True
 
     def _should_drain_again(self, status) -> bool:
         """Whether to start another pull at a unit that is already here.
@@ -272,6 +325,32 @@ class IngestPoller:
             now = time.monotonic()
             if self._idle_since and now - self._idle_since < IDLE_RECHECK_S:
                 return False
+            # IDLE can also mean the watchdog has already started returning the
+            # radios. Do not keep probing in the last moments of that window.
+            if getattr(status, "ignition_state", None) == "off":
+                remaining = status.sleep_countdown_remaining_s()
+                if remaining is not None and remaining < REDRAIN_MIN_COUNTDOWN_S:
+                    return False
+            if (
+                _needs_final_inventory(status)
+                and status.backlog_known
+                and not status.backlog_files
+                and not status.radio_quieting_hold
+                and not status.wifi_band_hold
+            ):
+                # A persistent OBD problem or continuously growing parked clip must
+                # not cause repeated listings. A new visit gets a fresh allowance.
+                limit = self._max_backups_per_visit()
+                delay = IDLE_RECHECK_S
+                if status.active_skipped:
+                    delay = max(delay, float(ingest_setting("skip_active_seconds")))
+                if (
+                    self._idle_recheck_visit is self._backup_visit_token
+                    or (limit and self._backups_this_visit >= limit)
+                    or status.since_finished() < delay
+                ):
+                    return False
+                self._idle_recheck_visit = self._backup_visit_token
             self._idle_since = now
             return True
         if status.state in (RunState.OK, RunState.PARTIAL):
@@ -289,7 +368,7 @@ class IngestPoller:
             # cycle and a transfer, spent to store something already scheduled for removal.
             limit = self._max_backups_per_visit()
             if limit and self._backups_this_visit >= limit:
-                return False
+                return self._retry_interrupted_pass(status, limit)
             if status.since_finished() < self._redrain_cooldown_s():
                 return False
             # Let it sleep. Only while the ignition is off is a countdown actually
@@ -552,7 +631,13 @@ class IngestPoller:
                     self._was_online
                     and not drain_again
                     and status.state
-                    in (RunState.IDLE, RunState.OK, RunState.PARTIAL, RunState.ERROR)
+                    in (
+                        RunState.IDLE,
+                        RunState.OK,
+                        RunState.PARTIAL,
+                        RunState.ERROR,
+                        RunState.CANCELLED,
+                    )
                 ):
                     # Cheap and non-destructive, and throttled inside: this is what keeps
                     # the recorder-health card current on a unit that stays present.
@@ -581,6 +666,10 @@ class IngestPoller:
                 status.set_unit_online(info.online)
                 if info.state is UnitState.UNAUTHORIZED:
                     status.set_state(RunState.UNAUTHORIZED)
+                    # A restored ADB authorization must pass through the arrival
+                    # gate again, even if the TCP port never went away.
+                    self._was_online = False
+                    self._visit_info = None
                 elif not info.online:
                     status.set_state(RunState.OFFLINE)
                     self._was_online = False

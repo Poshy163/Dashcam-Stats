@@ -59,6 +59,9 @@ export function backupHold(status: IngestStatus | undefined): { label: string; r
 }
 
 export function backupIdleLabel(status: IngestStatus): string {
+  if (status.activeSkipped > 0) return 'Waiting for clips to close'
+  if (status.obdInventoryClear === false) return 'OBD backup pending'
+  if (status.backlogKnown && status.backlogFiles > 0) return 'Footage remaining'
   if (status.backlogKnown && status.backlogFiles === 0) return 'Up to date'
   return status.state === 'ok' ? 'Backup completed' : 'Waiting for backup'
 }

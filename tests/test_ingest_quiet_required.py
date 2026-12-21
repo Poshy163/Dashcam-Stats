@@ -75,6 +75,46 @@ def quiet_run(prepared_unit, monkeypatch):
     return SimpleNamespace(unit=prepared_unit, events=events, move=moved, resume=resume)
 
 
+async def test_parked_analysis_does_not_interrupt_an_acknowledged_logger_hold(
+    quiet_run, monkeypatch
+):
+    unit = quiet_run.unit
+    unit.options["skip_parked_footage"] = True
+    transition = Transition(quiet_run.events)
+    monkeypatch.setattr(puller.radio_coordinator, "begin", AsyncMock(return_value=transition))
+    monkeypatch.setattr(
+        puller,
+        "read_logger_status",
+        AsyncMock(
+            return_value={
+                "schema_version": 2,
+                "state": "ecu_online",
+                "ownership_enabled": True,
+                "capabilities": [puller.obd_control.CAPABILITY],
+            }
+        ),
+    )
+    monkeypatch.setattr(puller, "QUIET_ANALYSIS_BATCH_CHECK_S", 0)
+    monkeypatch.setattr(puller, "_analysis_native_budget", lambda _: (None, 900))
+    monkeypatch.setattr(
+        puller,
+        "_filter_parked_inventory",
+        AsyncMock(return_value=puller.parked_filter.FilterResult(unit.inventory.return_value)),
+    )
+    original_move = puller._move
+
+    async def copy(*args, **kwargs):
+        assert "prepare" in quiet_run.events
+        assert not await kwargs["yield_after_chunk"]()
+        return await original_move(*args, **kwargs)
+
+    monkeypatch.setattr(puller, "_move", copy)
+    result = await puller.run_pull(info=unit.info)
+    assert result.state is RunState.OK
+    unit.inventory.assert_awaited_once()
+    assert quiet_run.events[-1] == "restore"
+
+
 @pytest.mark.parametrize("stage", ["claim", "prepare", "durable", "quiet"])
 @pytest.mark.parametrize("restore_ok", [False, True])
 async def test_failed_required_preparation_never_copies_or_resumes(
