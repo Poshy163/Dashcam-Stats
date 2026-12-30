@@ -60,6 +60,18 @@ def _analysis_jobs():
     return ProcessingJob.state.in_((JobState.QUEUED, JobState.RUNNING))
 
 
+def _analysis_pending():
+    # Ignored recordings can retain queued retries that claim_next will never
+    # take. They must not stall unrelated clips. A running job still owns its
+    # resources even if the recording was hidden after the claim.
+    return select(
+        exists().where(
+            _analysis_jobs(),
+            (ProcessingJob.state == JobState.RUNNING) | queue.visible_job(),
+        )
+    )
+
+
 def _safe_row():
     return and_(
         spared_condition(),
@@ -114,7 +126,7 @@ async def status(session: AsyncSession) -> dict:
         "enabled": _enabled(),
         "paused": queue.is_paused(),
         "backup_active": _transfers_active(),
-        "analysis_active": bool(await session.scalar(select(exists().where(_analysis_jobs())))),
+        "analysis_active": bool(await session.scalar(_analysis_pending())),
         "eligible": await session.scalar(select(func.count(Recording.id)).where(_eligible())),
         "running": sum(counts.get(s, 0) for s in ACTIVE),
         "completed": counts.get("completed", 0),
@@ -132,7 +144,7 @@ async def status(session: AsyncSession) -> dict:
 
 async def _analysis_active() -> bool:
     async with session_scope() as session:
-        return bool(await session.scalar(select(exists().where(_analysis_jobs()))))
+        return bool(await session.scalar(_analysis_pending()))
 
 
 def _resolve(root: Path, row: Recording) -> Path:
@@ -354,7 +366,7 @@ async def process_one(cancel: threading.Event) -> bool:
         )
         if pending:
             rec = await session.get(Recording, pending.recording_id)
-        elif _busy() or await session.scalar(select(exists().where(_analysis_jobs()))):
+        elif _busy() or await session.scalar(_analysis_pending()):
             return False
         else:
             rec = await session.scalar(
