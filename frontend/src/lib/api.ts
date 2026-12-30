@@ -914,7 +914,13 @@ export interface HevcArchiveStatus extends HevcQueueStatus {
   paused: boolean
   backupActive: boolean
   analysisActive: boolean
-  cpuRetry?: HevcQueueStatus
+  cpuRetry?: HevcQueueStatus & {
+    workerLimit?: number
+    temperatureC?: number | null
+    thermalState?: 'ready' | 'cooling' | 'sensor_unavailable' | 'idle'
+    pauseC?: number
+    resumeC?: number
+  }
   encoder?: 'hevc_vaapi' | 'libx265' | 'mixed' | null
   parallelActive?: boolean
   fallbackActive?: number

@@ -761,7 +761,8 @@ SETTINGS: tuple[SettingDef, ...] = (
         False,
         "storage",
         "Give unchanged front-camera clips that missed the 10% savings target one more "
-        "try while analysis and backups are idle. The CPU can work alongside Intel. "
+        "try while analysis and backups are idle. One CPU worker runs alongside Intel. "
+        "It pauses at 87°C and resumes at 82°C or cooler. A CPU package sensor is required. "
         "Passing the same size and quality checks permanently replaces the original "
         "with a lossy H.265 copy. Protected and event clips remain excluded.",
         requires="storage.hevc_enabled",

@@ -202,6 +202,7 @@ test('Storage shows a separate CPU retry ETA with independent samples, saves and
   ] }
   const oldFetch = globalThis.fetch
   t.after(() => { globalThis.fetch = oldFetch })
+  let thermal = {}
   globalThis.fetch = async () => new Response(JSON.stringify({
     enabled: true, paused: false, backup_active: false, analysis_active: false,
     eligible: 31, running: 2, completed: 18, skipped: 3, errors: 0,
@@ -212,6 +213,7 @@ test('Storage shows a separate CPU retry ETA with independent samples, saves and
       enabled: true, eligible: 3, running: 1, completed: 2, skipped: 1, errors: 0,
       saved_bytes: 1048576, last_reason: 'quality', eta_samples: 3, eta_seconds: 7200,
       clips_per_hour: 2,
+      ...thermal,
     },
   }))
   const active = await api.retention.hevc()
@@ -261,6 +263,30 @@ test('Storage shows a separate CPU retry ETA with independent samples, saves and
   await show({}, { eligible: 0, running: 0, etaSeconds: 0 })
   assert.match(panel(), /No eligible clips left/)
   assert.doesNotMatch(panel(), /Estimated finish/)
+  assert.doesNotMatch(panel(), /CPU worker|°C|cooling/i, 'older servers do not supply thermal data')
+
+  thermal = { worker_limit: 1, temperature_c: 87, thermal_state: 'cooling', pause_c: 86, resume_c: 79 }
+  const cooling = (await api.retention.hevc()).cpuRetry
+  await show({}, cooling)
+  assert.match(panel(), /1 CPU worker · CPU package 87 °C · Pauses at 86 °C · Resumes at 79 °C/)
+  assert.match(panel(), /Paused for cooling/)
+  assert.match(panel(), /On hold1/)
+  assert.doesNotMatch(panel(), /Converting|Estimat|clips\/hour/)
+  assert.match(archive(), /Main queue · Converting with Intel VAAPI · Parallel batch · 2 active/)
+  assert.match(archive(), /155 clips\/hour/)
+  await show({ backupActive: true }, cooling)
+  assert.match(panel(), /Waiting for backup/)
+  assert.doesNotMatch(panel(), /Paused for cooling|Estimat|clips\/hour/)
+  await show({}, { ...cooling, running: 0, thermalState: 'sensor_unavailable', temperatureC: null })
+  assert.match(panel(), /Paused · CPU temperature unavailable/)
+  assert.doesNotMatch(panel(), /CPU package|Estimat|clips\/hour/)
+  await show({}, { ...cooling, thermalState: 'ready', temperatureC: 78 })
+  assert.match(panel(), /CPU package 78 °C/)
+  assert.match(panel(), /Converting with CPU x265/)
+  assert.match(panel(), /Estimated finish/)
+  await show({}, { ...cooling, enabled: false, running: 0 })
+  assert.match(panel(), /Off/)
+  assert.doesNotMatch(panel(), /Paused for cooling|Estimat|clips\/hour/)
 })
 
 test('a failed save on another category keeps both drafts and exposes navigation to its invalid field', async t => {

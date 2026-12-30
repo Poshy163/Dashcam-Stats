@@ -1068,12 +1068,12 @@ function ArchiveEstimate({ status, updatedAt }: { status: HevcArchiveStatus; upd
   )
 }
 
-function ArchiveCounters({ status }: { status: HevcArchiveStatus }) {
+function ArchiveCounters({ status, held = false }: { status: HevcArchiveStatus; held?: boolean }) {
   return (
     <dl className="grid grid-cols-3 gap-x-2 gap-y-3 pt-1 md:grid-cols-6">
       {([
         [status.cpuRetry ? 'Main waiting' : 'Eligible', status.eligible],
-        [status.cpuRetry ? 'Main active' : 'Active', status.running],
+        [status.cpuRetry ? 'Main active' : held && status.running ? 'On hold' : 'Active', status.running],
         ['Converted', status.completed],
         ['Skipped', status.skipped],
         ['Errors', status.errors],
@@ -1092,6 +1092,7 @@ function ArchiveCounters({ status }: { status: HevcArchiveStatus }) {
 
 function CpuRetryPanel({ status, updatedAt }: { status: HevcArchiveStatus; updatedAt: number }) {
   if (!status.cpuRetry) return null
+  const { workerLimit, temperatureC, thermalState, pauseC, resumeC } = status.cpuRetry
   // Only the pause signals are shared. Intel batches and their timings belong to the main queue.
   const retry: HevcArchiveStatus = {
     ...status.cpuRetry,
@@ -1102,18 +1103,31 @@ function CpuRetryPanel({ status, updatedAt }: { status: HevcArchiveStatus; updat
     encoder: 'libx265',
     etaEncoder: 'libx265',
   }
+  const thermalHold = !retry.enabled || (!retry.running && !retry.eligible) ? null
+    : thermalState === 'cooling' ? 'Paused for cooling'
+    : thermalState === 'sensor_unavailable' ? 'Paused · CPU temperature unavailable'
+    : null
+  const sharedHold = retry.paused || retry.backupActive || retry.analysisActive
+  const limits = [
+    workerLimit != null && `${workerLimit} CPU worker${workerLimit === 1 ? '' : 's'}`,
+    temperatureC != null && `CPU package ${temperatureC} °C`,
+    pauseC != null && resumeC != null && `Pauses at ${pauseC} °C · Resumes at ${resumeC} °C`,
+  ].filter(Boolean).join(' · ')
   return (
     <section className="space-y-2 border-t border-border pt-3" aria-label="CPU retry queue">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h4 className="text-sm font-semibold">CPU retry queue</h4>
-        <span className="text-xs font-medium text-content-muted" role="status">{archiveActivity(retry)}</span>
+        <span className={cn('text-xs font-medium', thermalHold && !sharedHold ? 'text-state-warn' : 'text-content-muted')} role="status">
+          {thermalHold && !sharedHold ? thermalHold : archiveActivity(retry)}
+        </span>
       </div>
+      {limits && <p className="hint tabular">{limits}</p>}
       <p className="hint">
         Each eligible front clip that saved less than 10% gets one more attempt when enabled.
         Archive totals include these results. The estimate covers only the current retry queue.
       </p>
-      <ArchiveCounters status={retry} />
-      <ArchiveEstimate status={retry} updatedAt={updatedAt} />
+      <ArchiveCounters status={retry} held={!!thermalHold} />
+      {!thermalHold && <ArchiveEstimate status={retry} updatedAt={updatedAt} />}
       {retry.lastReason && (
         <p className="hint break-words">Latest retry note · {archiveNote(retry.lastReason)}</p>
       )}

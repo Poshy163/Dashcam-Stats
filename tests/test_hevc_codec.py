@@ -182,7 +182,8 @@ def test_no_publish_or_overwrite_on_failure(
     original = b"video" * 188
     source.write_bytes(original)
 
-    def encode(argv, timeout, cancel, output):
+    def encode(argv, timeout, cancel, output, *, retry_hold):
+        assert retry_hold is (hold if cpu_retry else None)
         assert "libx265" in argv and "-copyts" in argv and "passthrough" in argv
         assert "-hwaccel" not in argv and "-vaapi_device" not in argv
         threads, keyint = (3, 100) if cpu_retry else (2, 25)
@@ -200,9 +201,17 @@ def test_no_publish_or_overwrite_on_failure(
 
     monkeypatch.setattr(codec, "ffmpeg_path", lambda: "unused")
     monkeypatch.setattr(codec, "_inspect", lambda *args, **kwargs: _probe())
-    monkeypatch.setattr(codec, "_quality", lambda *args: 0.9 if scenario == "quality" else 1.0)
+
+    def hold():
+        return False
+
+    def quality(*args, retry_hold):
+        assert retry_hold is (hold if cpu_retry else None)
+        return 0.9 if scenario == "quality" else 1.0
+
+    monkeypatch.setattr(codec, "_quality", quality)
     monkeypatch.setattr(codec, "_run", encode)
-    kwargs = {"cpu_retry": True, "crf": 26.7} if cpu_retry else {}
+    kwargs = {"cpu_retry": True, "crf": 26.7, "retry_hold": hold} if cpu_retry else {}
     if scenario == "existing":
         target.write_bytes(b"preexisting")
         with pytest.raises(FileExistsError):
@@ -237,7 +246,7 @@ def test_partial_decode_is_not_a_quality_score(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(codec, "ffmpeg_path", lambda: "unused")
-    monkeypatch.setattr(codec, "_run", lambda *args: b"n:1 All:0.999999 (60.0)\n")
+    monkeypatch.setattr(codec, "_run", lambda *args, **kwargs: b"n:1 All:0.999999 (60.0)\n")
     with pytest.raises(codec.CodecRejected, match="frame_count"):
         codec._quality(tmp_path / "a", tmp_path / "b", 2, None)
 
@@ -248,6 +257,6 @@ def test_a_single_bad_frame_fails_even_when_the_mean_passes(
     scores = [0.999] * 9 + [0.879999]
     stats = "".join(f"n:{n} All:{value:.6f}\n" for n, value in enumerate(scores, 1))
     monkeypatch.setattr(codec, "ffmpeg_path", lambda: "unused")
-    monkeypatch.setattr(codec, "_run", lambda *args: stats.encode())
+    monkeypatch.setattr(codec, "_run", lambda *args, **kwargs: stats.encode())
     with pytest.raises(codec.CodecRejected, match="quality"):
         codec._quality(tmp_path / "a", tmp_path / "b", len(scores), None)

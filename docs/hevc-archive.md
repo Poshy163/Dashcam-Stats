@@ -16,15 +16,19 @@ The regular Intel encoder uploads NV12 at the original colour range and starts a
 
 ## CPU retries for skipped front clips
 
-**Settings → Storage → Retry skipped front clips with CPU x265** is off by default. Enable it with the main archive switch on to give each eligible front clip one extra attempt. This includes older skips. Two low-priority CPU slots work independently of Intel and yield to analysis, backups and processing pauses. Each slot takes the oldest eligible size skip first. A retry can permanently replace the original only after passing every normal check.
+**Settings → Storage → Retry skipped front clips with CPU x265** is off by default. Enable it with the main archive switch on to give each eligible front clip one extra attempt. This includes older skips. One low-priority CPU worker takes the oldest eligible size skip first. It yields to analysis, backups and processing pauses. A retry can permanently replace the original only after passing every normal check.
+
+The worker samples the hottest Intel CPU package once per second. At 87°C or above, it defers new CPU retries and suspends the active retry's x265 encode or frame comparison. At 82°C or below it continues the same process. The five-degree gap avoids rapid switching. A continuous ten-minute hold cancels the candidate and returns the untouched original to the retry queue. Normal cancellation for analysis, backup or shutdown still works during a hold.
+
+The Linux worker needs read access to the package sensor in sysfs (`coretemp` package labels or `x86_pkg_temp`). Missing, invalid or stale readings suspend retries. The Storage panel shows the package reading and any thermal hold. The two Intel slots, their regular software fallback and the normal analysis settings are independent of this control.
 
 The retry requires a completed front recording ending in `_camera_0.ts`, the same location, source size and fingerprint, and a prior `size_savings` skip. The worker rechecks protection, camera locks and the original file. New skips include a full source digest for comparison on retry. A failed size or quality check leaves the H.264 original in place and ends retries for that source. Errors, other skip reasons, rear recordings and already converted clips do not enter this queue.
 
 The CPU uses x265 fast at CRF 26.7 with three frame threads per clip. Its keyframe interval can reach 100 frames, about four seconds at 25 fps. Seeking may need extra decoding. Stream-copy exports can retain packets from before the requested start even when playback hides them. Re-encode an excerpt and check the resulting file if the precise boundaries matter before sharing.
 
-The CPU panel shows its own waiting, active, converted, skipped, error and saved-byte totals. Its ETA appears after three timed CPU decisions. It uses the latest 64 successful or skipped retries, allows for partly completed jobs in both slots and estimates the current backlog only. New skips can extend that estimate. The main ETA retains the original decision timings, including Intel fallbacks. Overall totals count each recording once, so a successful retry moves a previously skipped clip to converted.
+The CPU panel shows its own waiting, active, converted, skipped, error and saved-byte totals. Its ETA appears after three timed CPU decisions and hides during a thermal hold. It uses the latest 64 successful or skipped retries, allows for the current job and estimates the current backlog only. New skips and cooling time can extend that estimate. The main ETA retains the original decision timings, including Intel fallbacks. Overall totals count each recording once, so a successful retry moves a previously skipped clip to converted.
 
-Disable the CPU switch to stop new attempts and interrupt encodes without switching off Intel. A pre-commit interruption restores the original skip for later. Each slot recovers its own pending publication at startup, including when the CPU switch is off. Before downgrading to a version without CPU retries, disable the retry switch and wait for its active count to reach zero.
+Disable the CPU switch to stop new attempts and interrupt encodes without switching off Intel. A pre-commit interruption restores the original skip for later. The worker recovers pending publications from either former CPU slot at startup, including when the CPU switch is off. Before downgrading to a version without CPU retries, disable the retry switch and wait for its active count to reach zero.
 
 ## Eligibility and checks
 

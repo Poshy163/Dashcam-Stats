@@ -113,29 +113,34 @@ def _retries():
     [
         ([], 0, 0),
         ([], 1, 100),
-        ([], 4, 200),
-        ([], 5, 300),
+        ([], 4, 400),
+        ([], 5, 500),
         ([90], 0, 89),
-        ([90], 1, 100),  # The free slot can start without waiting for its peer.
-        ([90], 2, 189),
-        ([90, 25], 0, 89),
-        ([90, 25], 1, 124),  # Remaining durations are 89 and 24 seconds.
-        ([25, 90], 3, 224),
-        ([25, 90], 4, 289),
-        ([0, 0], 0, 1),
+        ([90], 1, 189),
+        ([90], 2, 289),
+        ([0], 0, 1),
         ([101], 0, 99),
         ([None], 0, 99),
         ([True], 0, 99),
         ([float("-inf")], 0, 99),
     ],
 )
-def test_cpu_eta_distributes_current_backlog_across_independent_slots(starts, queued, seconds):
-    assert CPU_SLOTS == 2
+def test_cpu_eta_serializes_current_backlog_behind_the_single_worker(starts, queued, seconds):
+    assert CPU_SLOTS == 1
     active = [{"encoder": "libx265", "started_unix_s": start} for start in starts]
     assert cpu_eta(_retries(), active, queued, 100) == {
         "eta_seconds": seconds,
         "eta_samples": 3,
-        "clips_per_hour": 72,
+        "clips_per_hour": 36,
+    }
+
+
+def test_cpu_eta_waits_for_recovery_of_two_old_slots():
+    interrupted = [{"encoder": "libx265", "cpu_slot": slot} for slot in (0, 1)]
+    assert cpu_eta(_retries(), interrupted, 2, 100) == {
+        "eta_seconds": None,
+        "eta_samples": 3,
+        "clips_per_hour": None,
     }
 
 
@@ -158,4 +163,4 @@ def test_cpu_eta_requires_three_valid_recent_retries_unless_drained():
 
 def test_cpu_eta_rounds_once_after_scheduling_all_retries():
     recent = [{"encoder": "libx265", "elapsed_s": 10.25}] * 3
-    assert cpu_eta(recent, [], 7, 100)["eta_seconds"] == 45
+    assert cpu_eta(recent, [], 7, 100)["eta_seconds"] == 79

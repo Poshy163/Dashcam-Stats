@@ -4,7 +4,7 @@ import math
 from collections import defaultdict
 
 BETWEEN_CLIPS_S = 1
-CPU_SLOTS = 2
+CPU_SLOTS = 1
 ETA_WINDOW = 64
 
 
@@ -35,7 +35,7 @@ def cpu_eta(recent: list[dict], active: list[dict], remaining: int, now_s: float
     """Time to drain the current CPU backlog, excluding future skips from the primary queue.
 
     The caller scopes evidence to retries and excludes active recordings from remaining.
-    Each slot starts its next job independently of the other slot's progress.
+    Prior two-slot releases can leave two interrupted jobs awaiting recovery.
     """
     timings = [
         row["elapsed_s"]
@@ -44,13 +44,13 @@ def cpu_eta(recent: list[dict], active: list[dict], remaining: int, now_s: float
     ]
     seconds = None
     rate = None
-    if len(timings) >= 3:
+    if len(timings) >= 3 and len(active) <= CPU_SLOTS:
         mean = sum(timings) / len(timings)
         pace = mean + BETWEEN_CLIPS_S
-        rate = 3600 * CPU_SLOTS / pace
-        slots = [0.0] * CPU_SLOTS
-        for i, job in enumerate(active[:CPU_SLOTS]):
-            start = job.get("started_unix_s")
+        rate = 3600 / pace
+        pending = remaining * pace
+        if active:
+            start = active[0].get("started_unix_s")
             spent = 0.0
             if (
                 isinstance(start, (float, int))
@@ -58,15 +58,8 @@ def cpu_eta(recent: list[dict], active: list[dict], remaining: int, now_s: float
                 and math.isfinite(start)
             ):
                 spent = max(0, now_s - start)
-            slots[i] = max(1, mean - spent)
-
-        # Slot finish times differ by less than one pace. Every full round
-        # adds a clip to each slot. Any tail goes to the earliest free slot.
-        rounds, tail = divmod(remaining, CPU_SLOTS)
-        slots.sort()
-        for i in range(tail):
-            slots[i] += pace
-        seconds = math.ceil(rounds * pace + max(slots))
+            pending += max(1, mean - spent)
+        seconds = math.ceil(pending)
     elif not remaining and not active:
         seconds = 0
     return {"eta_seconds": seconds, "eta_samples": len(timings), "clips_per_hour": rate}

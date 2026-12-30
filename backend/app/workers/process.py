@@ -42,6 +42,7 @@ from app.db.session import (
     session_scope,
 )
 from app.hardware.ffmpeg import media_health
+from app.media import hevc_thermal
 from app.workers.runtime import analysis_runtime, hardware_snapshot
 from app.workers.scheduler import get_scheduler
 from app.workers.worker import get_worker_pool
@@ -109,6 +110,7 @@ class Heartbeat:
             },
             "media": {"health": media_health(), "policy": describe_media_policy()},
             "hardware": hardware_snapshot(),
+            "hevc_thermal": hevc_thermal.snapshot(),
             **self._slow,
             "metrics": {
                 "uptime_s": metrics["uptime_s"],

@@ -24,7 +24,7 @@ from sqlalchemy import and_, exists, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.openvino_session import gpu_backend_disabled, gpu_context_failed
-from app.core import roles
+from app.core import roles, shared_state
 from app.core.backup_priority import _transfers_active
 from app.core.logging import get_logger
 from app.core.paths import PathTraversalError, forget_tree_measurements, safe_join
@@ -41,6 +41,7 @@ from app.db.models import (
 from app.db.session import session_scope
 from app.hardware.ffmpeg import archive_pair_slot, intel_media_lock, probe, run_archive_encoder
 from app.media import hevc_store as store
+from app.media import hevc_thermal
 from app.media.hevc_codec import CodecRejected, CodecReport, transcode
 from app.media.hevc_eta import BETWEEN_CLIPS_S, CPU_SLOTS, ETA_WINDOW, cpu_eta
 from app.media.hevc_eta import eta as _eta
@@ -173,8 +174,26 @@ async def _retry_status(session: AsyncSession, active: list[dict]) -> dict:
         .order_by(HevcArchive.updated_at.desc())
         .limit(ETA_WINDOW)
     )
+    if not _enabled() or not _retry_enabled():
+        heat = {"temperature_c": None, "thermal_state": "idle"}
+    elif roles.runs_analysis():
+        heat = hevc_thermal.snapshot()
+    else:
+        heartbeat = shared_state.read(roles.heartbeat_name(roles.MAIN), max_age_s=6) or {}
+        heat = heartbeat.get("hevc_thermal") or {
+            "temperature_c": None,
+            "thermal_state": "sensor_unavailable",
+        }
+    estimate = cpu_eta(list(recent), active, remaining, time.time())
+    if heat["thermal_state"] in ("sensor_unavailable", "cooling"):
+        estimate.update(eta_seconds=None, clips_per_hour=None)
     return {
-        **cpu_eta(list(recent), active, remaining, time.time()),
+        **estimate,
+        "worker_limit": CPU_SLOTS,
+        "temperature_c": heat["temperature_c"],
+        "thermal_state": heat["thermal_state"],
+        "pause_c": hevc_thermal.PAUSE_C,
+        "resume_c": hevc_thermal.RESUME_C,
         "enabled": _retry_enabled(),
         "eligible": remaining,
         "running": len(active),
@@ -585,6 +604,7 @@ async def _encode(
             swap.target,
             crf=RETRY_CRF if "cpu_slot" in job.evidence else CRF,
             cpu_retry="cpu_slot" in job.evidence,
+            retry_hold=hevc_thermal.held if "cpu_slot" in job.evidence else None,
             min_ssim=MIN_SSIM,
             min_savings=MIN_SAVINGS,
             cancel=cancelled,
@@ -911,26 +931,30 @@ async def _claim_retry(
 
 
 async def process_one(cancel: threading.Event, *, cpu_slot: int | None = None) -> bool:
-    """Recover or encode only work owned by the caller's cross-process lock."""
+    """Recover or encode only work owned by the caller's cross-process locks."""
+    if cpu_slot is not None and cpu_slot != 0:
+        return False
     started = time.time()
     root = Path(await get_settings_service().footage_dir())
     device = _intel_device() if cpu_slot is None else None
     prior = None
     pair = device is not None and _parallel_enabled() and time.monotonic() >= _pair_retry_at
     async with session_scope() as session:
-        pending = await session.scalar(
-            select(HevcArchive)
-            .where(
-                HevcArchive.state.in_(ACTIVE),
-                _slot().is_(None) if cpu_slot is None else _slot() == cpu_slot,
+        recovery = select(HevcArchive).where(HevcArchive.state.in_(ACTIVE))
+        if cpu_slot is None:
+            recovery = recovery.where(_slot().is_(None))
+        else:
+            # A disabled archive can still discard interrupted work, even if a
+            # committed job from the other old CPU slot must wait to finalize.
+            recovery = recovery.where(_slot().in_((0, 1))).order_by(
+                HevcArchive.state == "finalizing"
             )
-            .limit(1)
-        )
+        pending = await session.scalar(recovery.limit(1))
         if pending:
             saved = await session.get(Recording, pending.recording_id)
             records = [saved] if saved else []
         elif (
-            (cpu_slot is not None and not _retry_enabled())
+            (cpu_slot is not None and (not _retry_enabled() or hevc_thermal.held()))
             or _busy()
             or await session.scalar(_analysis_pending())
         ):
@@ -976,12 +1000,18 @@ async def process_one(cancel: threading.Event, *, cpu_slot: int | None = None) -
 
     sample = int(get_settings_service().get_nowait("scanner.fingerprint_bytes"))
     if cpu_slot is not None:
-        if cancel.is_set() or _busy() or not _retry_enabled() or await _analysis_active():
+        if (
+            cancel.is_set()
+            or _busy()
+            or not _retry_enabled()
+            or hevc_thermal.held()
+            or await _analysis_active()
+        ):
             return False
         rec = records[0]
         job = await _claim_retry(rec, prior, root, cpu_slot, started)
         if job is None:
-            # The other slot won the race. Check the next clip after normal pacing.
+            # The source or intent changed. Rescan after normal pacing.
             return True
         try:
             swap = store.Swap(await asyncio.to_thread(_resolve, root, rec), job.evidence["token"])
@@ -1065,7 +1095,12 @@ async def run(
         await asyncio.wait(startup)
     while not stop.is_set():
         try:
-            with store.publication_lock(cpu_slot=cpu_slot):
+            with contextlib.ExitStack() as locks:
+                locks.enter_context(store.publication_lock(cpu_slot=cpu_slot))
+                if cpu_slot == 0:
+                    # A two-worker release may have left either CPU slot in
+                    # flight. Own both old locks through recovery and drain.
+                    locks.enter_context(store.publication_lock(cpu_slot=1))
                 # A task cancellation cannot stop an in-flight filesystem thread.
                 # Signal cancellation first, then drain before releasing ownership.
                 batch = asyncio.create_task(process_one(stop, cpu_slot=cpu_slot))
@@ -1078,13 +1113,26 @@ async def run(
         except Exception:
             log.exception("HEVC archive deferred, will check recovery before another encode")
             worked = False
-        await asyncio.sleep(BETWEEN_CLIPS_S if worked else 30)
+        if cpu_slot is not None and _retry_enabled() and _enabled() and hevc_thermal.held():
+            # Wake promptly once cool, without repeatedly querying the archive.
+            for _ in range(30):
+                await asyncio.sleep(1)
+                if not hevc_thermal.held() or stop.is_set():
+                    break
+        else:
+            await asyncio.sleep(BETWEEN_CLIPS_S if worked else 30)
 
 
 @contextlib.asynccontextmanager
 async def lifespan(*startup: asyncio.Task):
     stop = threading.Event()
     tasks = [asyncio.create_task(run(stop, startup), name="hevc-archive")]
+    tasks.append(
+        asyncio.create_task(
+            hevc_thermal.monitor(lambda: _enabled() and _retry_enabled()),
+            name="hevc-retry-temperature",
+        )
+    )
     tasks.extend(
         asyncio.create_task(run(stop, startup, cpu_slot=i), name=f"hevc-cpu-retry-{i}")
         for i in range(CPU_SLOTS)

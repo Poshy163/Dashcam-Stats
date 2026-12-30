@@ -86,7 +86,8 @@ def test_gpu_preserves_range_stream_order_and_timing(
             assert args[args.index(name) + 1] == value
         stream.write(b"h" * 940)
 
-    def verify(left, right, frames, cancel):
+    def verify(left, right, frames, cancel, *, retry_hold):
+        assert retry_hold is None
         assert (left, right, frames) == (source, target, 3)
         calls.append("verify")
         return 0.98
@@ -120,7 +121,7 @@ def test_low_power_verification_rejects_changes_under_the_open_descriptor(files,
     before = _probe(pix_fmt="yuv420p")
     monkeypatch.setattr(codec, "_inspect", lambda *args, **kwargs: before)
 
-    def changed(*args):
+    def changed(*args, **kwargs):
         with target.open("ab") as other:
             other.write(b"changed")
         return 0.99
@@ -148,7 +149,7 @@ def test_failed_gpu_candidate_is_removed(files, monkeypatch, reason):
     if reason == "audio_mismatch":
         after = replace(before, audio_packets=[(90000, "a"), (97200, "changed")])
     monkeypatch.setattr(codec, "_inspect", lambda *a, encoded=False: after if encoded else before)
-    monkeypatch.setattr(codec, "_quality", lambda *a: 0.96 if reason == "quality" else 0.99)
+    monkeypatch.setattr(codec, "_quality", lambda *a, **kw: 0.96 if reason == "quality" else 0.99)
     cancelled = False
 
     def encode(args, stream):

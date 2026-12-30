@@ -94,6 +94,7 @@ async def test_real_hevc_backfill_preserves_analysis_and_skips_protected_clips(
     # the database checks for queued work, protected files and settled analysis.
     monkeypatch.setattr(hevc_archive, "_transfers_active", lambda: False)
     monkeypatch.setattr(hevc_archive.queue, "is_paused", lambda: False)
+    monkeypatch.setattr("app.media.hevc_thermal.held", lambda: False)
     root = app_config.footage_dir
     clip = root / "20261230171100_camera_0.ts"
     protected = root / "20261230171200_camera_0.ts"

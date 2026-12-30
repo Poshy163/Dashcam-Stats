@@ -12,6 +12,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -79,7 +80,14 @@ def _check_cancel(cancel: Cancel) -> None:
         raise RuntimeError("cancelled")
 
 
-def _run(argv: list[str], timeout: float, cancel: Cancel, output: BinaryIO | None = None) -> bytes:
+def _run(
+    argv: list[str],
+    timeout: float,
+    cancel: Cancel,
+    output: BinaryIO | None = None,
+    *,
+    retry_hold: Callable[[], bool] | None = None,
+) -> bytes:
     """Keep child IO off pipes while polling cancellation, including in worker threads."""
     _check_cancel(cancel)
     flags = 0
@@ -87,6 +95,10 @@ def _run(argv: list[str], timeout: float, cancel: Cancel, output: BinaryIO | Non
         flags = subprocess.BELOW_NORMAL_PRIORITY_CLASS
     elif nice := shutil.which("nice"):
         argv = [nice, "-n", "10", *argv]
+    if retry_hold is not None and (setpriv := shutil.which("setpriv")):
+        # A stopped FFmpeg cannot notice a lost parent. Arrange for the kernel
+        # to kill it even if the supervisor has to forcibly restart our worker.
+        argv = [setpriv, "--pdeathsig", "KILL", *argv]
     with tempfile.TemporaryFile() as log, tempfile.TemporaryFile() as data, ExitStack() as startup:
         startup.enter_context(archive_launch_slot(cancel))
         with subprocess.Popen(
@@ -101,14 +113,32 @@ def _run(argv: list[str], timeout: float, cancel: Cancel, output: BinaryIO | Non
                 # The process cleanup below also covers a cancelled startup.
                 startup.close()
                 deadline = time.monotonic() + timeout
+                paused_at = None
                 while True:
                     _check_cancel(cancel)
-                    if time.monotonic() >= deadline:
-                        raise RuntimeError("ffmpeg_timeout")
                     if max(os.fstat(f.fileno()).st_size for f in (data, log)) > _MAX_LOG:
                         raise CodecRejected("inspection_limit")
                     if process.poll() is not None:
                         break
+                    now = time.monotonic()
+                    if paused_at is None and now >= deadline:
+                        raise RuntimeError("ffmpeg_timeout")
+                    if retry_hold is not None and retry_hold():
+                        # Only our own software child is suspended. No Intel or startup
+                        # lock is held. Keep checking cancellation even while stopped.
+                        if paused_at is None:
+                            if os.name != "posix":
+                                raise RuntimeError("cancelled")
+                            process.send_signal(signal.SIGSTOP)
+                            paused_at = now
+                        elif now - paused_at >= 600:
+                            # Release the partial candidate and restore the original
+                            # skip rather than keeping a stuck job or recording an error.
+                            raise RuntimeError("cancelled")
+                    elif paused_at is not None:
+                        process.send_signal(signal.SIGCONT)
+                        deadline += now - paused_at
+                        paused_at = None
                     try:
                         process.wait(timeout=0.25)
                     except subprocess.TimeoutExpired:
@@ -224,7 +254,14 @@ def _compare(source: _Probe, candidate: _Probe) -> None:
         raise CodecRejected("audio_mismatch")
 
 
-def _quality(source: Path, target: Path, frames: int, cancel: Cancel) -> float:
+def _quality(
+    source: Path,
+    target: Path,
+    frames: int,
+    cancel: Cancel,
+    *,
+    retry_hold: Callable[[], bool] | None = None,
+) -> float:
     # Full CPU decode. Keep timestamps in the same clock rather than independently
     # normalising video and audio starts. Missing or duplicated frames fail closed.
     inputs = []
@@ -268,6 +305,7 @@ def _quality(source: Path, target: Path, frames: int, cancel: Cancel) -> float:
         ],
         600,
         cancel,
+        retry_hold=retry_hold,
     )
     scores = [float(s) for s in re.findall(rb"\bAll:([0-9]+\.[0-9]+)\b", stats)]
     if len(scores) != frames or any(not 0 <= score <= 1 for score in scores):
@@ -290,6 +328,7 @@ def transcode(
     high_effort: bool = False,
     low_power: bool = False,
     cpu_retry: bool = False,
+    retry_hold: Callable[[], bool] | None = None,
     run_gpu: Callable[[list[str], BinaryIO], None] | None = None,
 ) -> CodecReport:
     """Write a new HEVC candidate. The caller owns GPU arbitration and child reaping.
@@ -301,6 +340,8 @@ def transcode(
         raise ValueError("Invalid archive quality policy")
     if cpu_retry and (vaapi_device is not None or run_gpu is not None or low_power or high_effort):
         raise ValueError("CPU retry cannot use VAAPI")
+    if retry_hold is not None and not cpu_retry:
+        raise ValueError("Only CPU retries can be thermally paused")
     if vaapi_device is not None:
         if not vaapi_device or run_gpu is None:
             raise ValueError("VAAPI requires a device and a gated runner")
@@ -403,7 +444,7 @@ def transcode(
                 run_gpu(args, stream)
                 _check_cancel(cancel)
             else:
-                _run(args, 1800, cancel, stream)
+                _run(args, 1800, cancel, stream, retry_hold=retry_hold)
             stream.flush()
             os.fsync(stream.fileno())
             written = os.fstat(stream.fileno())
@@ -413,7 +454,7 @@ def transcode(
                 raise CodecRejected("size_savings")
             after = _inspect(target, cancel, encoded=True)
             _compare(before, after)
-            ssim = _quality(source, target, len(before.video_pts), cancel)
+            ssim = _quality(source, target, len(before.video_pts), cancel, retry_hold=retry_hold)
             if ssim < min_ssim:
                 raise CodecRejected("quality")
             verified_digest = None
