@@ -636,7 +636,6 @@ _NOISY_LOGGERS = {
     "sqlalchemy.pool": logging.WARNING,
     "aiosqlite": logging.WARNING,
     "asyncio": logging.WARNING,
-    "PIL": logging.WARNING,
     "urllib3": logging.WARNING,
     "watchfiles": logging.WARNING,
     "multipart": logging.WARNING,

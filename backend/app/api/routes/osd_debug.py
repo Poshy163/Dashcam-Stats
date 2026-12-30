@@ -15,7 +15,6 @@ sends you looking in the wrong place.
 
 from __future__ import annotations
 
-import io
 from datetime import timedelta
 
 import numpy as np
@@ -206,7 +205,7 @@ async def osd_debug_image(
     overlay says the region is. Reading only the final text cannot tell those apart, which
     is why every one of these bugs took a frame dump to find.
     """
-    from PIL import Image, ImageDraw
+    import cv2
 
     _recording, frame, crop, extractor, _info = await _read(recording_id, session, t)
     if frame is None:
@@ -218,45 +217,43 @@ async def osd_debug_image(
 
     gray = frame[..., 0] if frame.ndim == 3 else frame
     strip = _crop_strip(gray, crop)
+    if not strip.size:
+        raise HTTPException(422, "the selected overlay region is outside the decoded frame")
     text, confidence = ("", 0.0)
     if extractor.templates is None:
         mask = binarise(strip)
     else:
         mask, text, confidence = decode_strip(strip, extractor.templates)
 
-    strip_img = Image.fromarray(strip.astype(np.uint8)).convert("RGB")
-    mask_img = Image.fromarray((mask * 255).astype(np.uint8)).convert("RGB")
+    strip_img = cv2.cvtColor(strip.astype(np.uint8, copy=False), cv2.COLOR_GRAY2BGR)
+    mask_img = cv2.cvtColor(mask.astype(np.uint8) * 255, cv2.COLOR_GRAY2BGR)
 
-    rgb = frame if frame.ndim == 3 else np.stack([frame] * 3, axis=-1)
-    # Frames arrive BGR from the decoder; PIL expects RGB.
-    preview = Image.fromarray(rgb[:, :, ::-1].astype(np.uint8))
+    # The decoder and OpenCV both use BGR. Draw on a private copy so the outline
+    # cannot change the original frame or the strip used to generate the mask.
+    preview = (
+        frame.astype(np.uint8, copy=True)
+        if frame.ndim == 3 and frame.shape[2] == 3
+        else cv2.cvtColor(gray.astype(np.uint8, copy=False), cv2.COLOR_GRAY2BGR)
+    )
 
     # Every panel shares one width, and that width is the strip's. The strip and the mask
     # are the panels being *read* — a glyph that is 20 px across in the source has to stay
     # legible, so they are never scaled down. Fitting the frame to them instead costs
     # nothing, since the strip was cut from a frame of exactly that width.
-    width = max(strip_img.width, mask_img.width, 1)
-    if preview.width != width:
-        scale = width / preview.width
-        preview = preview.resize((width, max(1, int(preview.height * scale))))
-    else:
-        scale = 1.0
+    width = max(strip_img.shape[1], mask_img.shape[1], 1)
+    scale = width / preview.shape[1]
+    if preview.shape[1] != width:
+        preview = cv2.resize(
+            preview, (width, max(1, int(preview.shape[0] * scale))), interpolation=cv2.INTER_AREA
+        )
 
     # Outline where the strip was taken from, so a misplaced region is obvious at a glance.
-    ImageDraw.Draw(preview).rectangle(
-        [
-            crop.x * scale,
-            crop.y * scale,
-            (crop.x + crop.width) * scale - 1,
-            (crop.y + crop.height) * scale - 1,
-        ],
-        outline=(255, 64, 64),
-        width=3,
-    )
+    x0, y0 = int(crop.x * scale), int(crop.y * scale)
+    x1 = max(x0 + 1, int((crop.x + crop.width) * scale))
+    y1 = max(y0 + 1, int((crop.y + crop.height) * scale))
+    roi = preview[y0:y1, x0:x1]
+    roi[:3] = roi[-3:] = roi[:, :3] = roi[:, -3:] = (64, 64, 255)
 
-    # Labels are ASCII on purpose: PIL's built-in bitmap font has no glyph for an em
-    # dash and draws a replacement box, which looks like a rendering fault in a view whose
-    # whole job is showing you what a rendering fault looks like.
     gap = 10
     caption_h = 34
     panels = [
@@ -264,28 +261,36 @@ async def osd_debug_image(
         ("cropped strip, as decoded", strip_img),
         ("after thresholding: what the classifier actually sees", mask_img),
     ]
-    height = sum(p.height + caption_h + gap for _label, p in panels) + caption_h + gap
-    canvas = Image.new("RGB", (width, height), (16, 16, 20))
-    draw = ImageDraw.Draw(canvas)
+    height = sum(p.shape[0] + caption_h + gap for _label, p in panels) + caption_h + gap
+    canvas = np.full((height, width, 3), (20, 16, 16), dtype=np.uint8)
+
+    def caption(label: str, top: int, colour: tuple[int, int, int]) -> None:
+        cv2.putText(
+            canvas, label, (6, top + 22), cv2.FONT_HERSHEY_SIMPLEX, 0.48, colour, 1, cv2.LINE_AA
+        )
 
     y = 0
     for label, panel in panels:
-        draw.text((6, y + 8), label, fill=(150, 160, 180))
+        caption(label, y, (180, 160, 150))
         y += caption_h
-        canvas.paste(panel, (0, y))
-        y += panel.height + gap
+        canvas[y : y + panel.shape[0], : panel.shape[1]] = panel
+        y += panel.shape[0] + gap
 
     decoded = text or "(nothing decoded)"
-    draw.text(
-        (6, y + 8),
+    caption(
         f"decoded: {decoded}    confidence {confidence:.2f}",
-        fill=(150, 255, 170) if text else (255, 140, 140),
+        y,
+        (170, 255, 150) if text else (140, 140, 255),
     )
 
-    buffer = io.BytesIO()
-    canvas.save(buffer, format="PNG", optimize=True)
+    try:
+        success, encoded = cv2.imencode(".png", canvas)
+    except cv2.error as exc:
+        raise HTTPException(500, "could not encode the OSD debug image") from exc
+    if not success:
+        raise HTTPException(500, "could not encode the OSD debug image")
     return Response(
-        content=buffer.getvalue(),
+        content=encoded.tobytes(),
         media_type="image/png",
         # Frames never change for a given recording and offset, but the region and the
         # templates can, so this is short-lived rather than immutable.
