@@ -397,6 +397,21 @@ class Scanner:
         pending: list[_Observation] = []
         for entry in batch:
             row = existing.get(entry.rel_path)
+            if row is not None and (entry.size, entry.mtime_ns) != (row.size_bytes, row.mtime_ns):
+                # A filesystem swap precedes its database commit. Never demote
+                # that recording or publish the pre-swap scandir observation.
+                from app.media.hevc_store import archiving, identity
+
+                try:
+                    if await asyncio.to_thread(archiving, entry.path) or (
+                        row.video_codec == "hevc"
+                        and await asyncio.to_thread(identity, entry.path)
+                        != (entry.size, entry.mtime_ns)
+                    ):
+                        continue
+                except OSError:
+                    summary.errors += 1
+                    continue
             verdict = assess(
                 size=entry.size,
                 mtime_ns=entry.mtime_ns,

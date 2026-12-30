@@ -278,6 +278,7 @@ class TestFittingThePlanToFreeSpace:
         assert fit.deferred == []
 
 
+@pytest.mark.usefixtures("app_config")
 class TestTheStagedCommit:
     """Nothing reaches the footage directory until it is byte-complete."""
 
@@ -1612,6 +1613,55 @@ class TestARunEndToEnd:
         assert again.state is RunState.IDLE
         assert again.files == 0
         assert unit.served["names"] is not None
+
+    async def test_incident_provenance_and_post_archive_card_revisit(
+        self, db_session, unit, app_config, monkeypatch
+    ):
+        from uuid import uuid4
+
+        from app.ingest import adb, puller
+        from app.ingest.models import RunState
+        from app.media import hevc_store
+
+        ordinary, incident = unit.payload
+        locked = "/storage/Tfcard/DCIM/LockVideo"
+
+        async def resolve_locked(address, source):
+            return locked
+
+        async def inventory(address, source):
+            return [
+                RemoteFile(name, len(body), 0, source)
+                for name, body in unit.payload.items()
+                if (source == locked) == (name == incident)
+            ]
+
+        monkeypatch.setattr(adb, "resolve_locked", resolve_locked)
+        monkeypatch.setattr(adb, "inventory", inventory)
+        await self._enable(**{"ingest.include_locked": True})
+        first = await puller.run_pull(trigger="manual")
+        assert first.state is RunState.OK and first.files == 2
+        root = app_config.footage_dir
+        assert hevc_store.locked(root / incident)
+        assert not hevc_store.locked(root / ordinary)
+
+        # Only the ordinary recording is eligible. Simulate its completed publication
+        # between visits while the original H.264 is still present on the card.
+        path = root / ordinary
+        swap = hevc_store.Swap(path, uuid4().hex)
+        swap.target.write_bytes(b"validated HEVC")
+        encoded = hevc_store.identity(swap.target)
+        with hevc_store.publication_lock(path):
+            swap.publish(hevc_store.identity(path), encoded)
+            swap.finish((len(unit.payload[ordinary]), *encoded))
+        del unit.payload[incident]
+        unit.served["names"] = None
+        await self._enable(**{"ingest.delete_after_verify": True})
+        second = await puller.run_pull(trigger="manual")
+        assert second.state is RunState.IDLE and second.files == 0
+        assert unit.served["names"] is None
+        assert unit.deleted == []
+        assert path.read_bytes() == b"validated HEVC"
 
     def _shrinking_disk(self, monkeypatch, footage, free_bytes: int):
         """A footage volume with ``free_bytes`` to spare before anything is copied,
@@ -4444,6 +4494,7 @@ class TestProtectedRecordings:
 
         assert len(files) == 1
         assert files[0].directory.endswith("Video"), "the first listing wins"
+        assert files[0].also_locked, "a name collision must preserve the archival veto"
 
     def test_the_transfer_is_batched_per_directory(self):
         """`tar` is rooted where it runs. The alternative — rooting it at the parent so

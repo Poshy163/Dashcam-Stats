@@ -330,8 +330,15 @@ async def execute(
         if not target.is_file():
             return None
         try:
-            size = target.stat().st_size
-            target.unlink()
+            from app.media.hevc_store import archiving, locked, publication_lock
+
+            with publication_lock(target):
+                if archiving(target) or locked(target):
+                    return None
+                size = target.stat().st_size
+                if size != candidate.size_bytes:
+                    return None
+                target.unlink()
         except OSError as exc:
             log.warning("could not delete recording", file=candidate.filename, error=str(exc))
             return None

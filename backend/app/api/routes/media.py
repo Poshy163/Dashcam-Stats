@@ -106,6 +106,9 @@ async def stream_recording(
     if recording.file_missing:
         raise HTTPException(status.HTTP_410_GONE, "This recording is no longer on disk")
 
+    # Release the read transaction before waiting for a compatibility encode or a viewer.
+    await session.commit()
+
     # Both the resolution and the stat below can enter a hard network mount, so neither runs
     # on the event loop. Everything else in the process -- /health, the SPA, the queue polls,
     # the workers' heartbeats -- is behind whichever of them the storage server is slowest
@@ -118,8 +121,7 @@ async def stream_recording(
     except FileNotFoundError:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Recording file not found") from None
 
-    # The camera records MPEG-TS, which no browser can demux. The H.264 inside is fine,
-    # so this hands back a remuxed MP4 (copied, not re-encoded) and serves that instead.
+    # Keep the source codec for capable players. Others request AVC explicitly.
     if compatibility:
         try:
             playable = await compatible_playback(path, recording_id)
@@ -129,12 +131,13 @@ async def stream_recording(
                 422, "Could not create a compatible video for this recording"
             ) from exc
     else:
-        playable = await ensure_playable(path, recording_id)
+        playable = await ensure_playable(path, recording_id, video_codec=recording.video_codec)
     path = playable.path
 
     size = (await asyncio.to_thread(path.stat)).st_size
     media_type = playable.media_type
-    base_headers = {"Accept-Ranges": "bytes", "Cache-Control": "private, max-age=3600"}
+    # A recording can change from AVC to HEVC without changing its stream URL.
+    base_headers = {"Accept-Ranges": "bytes", "Cache-Control": "private, no-cache"}
     if playable.encoder:
         base_headers["X-Playback-Encoder"] = playable.encoder
 
@@ -200,13 +203,19 @@ async def export_recording(
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "End must be after start")
     if recording.duration_s is not None and start >= recording.duration_s:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Start is outside the recording")
+    await session.commit()
     try:
         # Off the loop, like its sibling in `stream_recording`: this is the call that
         # enters the network mount.
         source = await asyncio.to_thread(resolve_footage_path, recording.rel_path, must_exist=True)
-        clip = await ensure_export_clip(source, recording.id, start_s=start, end_s=end)
+        clip = await ensure_export_clip(
+            source, recording.id, start_s=start, end_s=end, video_codec=recording.video_codec
+        )
     except (PathTraversalError, FileNotFoundError):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Recording file not found") from None
+    except FFmpegError as exc:
+        log.warning("MP4 export failed", recording_id=recording_id, error=exc.stderr)
+        raise HTTPException(422, "Could not export an MP4 clip for this recording") from exc
     name = f"{recording.filename.rsplit('.', 1)[0]}-{start:.0f}s.mp4"
     # An exported clip carries no cache headers of its own, and `.mp4` is another
     # extension a CDN caches by default. Said explicitly for the same reason as above.

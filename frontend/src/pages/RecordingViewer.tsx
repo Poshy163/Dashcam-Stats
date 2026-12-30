@@ -582,6 +582,7 @@ function RecordingViewerContent({ recordingId }: { recordingId: number }) {
               ref={videoRef}
               className="w-full rounded-lg bg-black"
               recordingId={r.id}
+              videoCodec={r.videoCodec}
               controls
               preload="metadata"
               playsInline

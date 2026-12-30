@@ -62,6 +62,55 @@ async function mount(t, initial = 'scanner') {
   return { root, client, button, input, edit, click, alerts, summaryFocus }
 }
 
+test('Storage shows saved HEVC status and confirms lossy replacement before editing', async t => {
+  const view = await mount(t, 'storage')
+  const key = 'storage.hevc_enabled'
+  const storage = { key: 'storage', label: 'Storage', description: '', settings: [
+    { ...field(key, 'Archive', 'bool', false), dangerous: true },
+  ] }
+  const oldFetch = globalThis.fetch
+  t.after(() => { globalThis.fetch = oldFetch })
+  globalThis.fetch = async url => {
+    assert.equal(url, '/api/retention/hevc')
+    return new Response(JSON.stringify({
+      enabled: false, paused: false, backup_active: false, analysis_active: false,
+      eligible: 31, running: 0, completed: 18, skipped: 1, errors: 0,
+      saved_bytes: 1048576, last_reason: 'size_savings',
+    }))
+  }
+  const status = await api.retention.hevc()
+  const show = async changes => {
+    await act(async () => {
+      view.client.setQueryData(['retention', 'hevc'], { ...status, ...changes })
+      await new Promise(resolve => setTimeout(resolve, 0))
+    })
+  }
+  await show({})
+  await act(async () => {
+    view.client.setQueryData(['settings'], [...categories(), storage])
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  const panel = () => text(view.root.root.findByProps({ 'aria-label': 'H.265 archive' }))
+  assert.match(panel(), /Off/)
+  assert.match(panel(), /permanently replaces/)
+  assert.match(panel(), /Eligible31Active0Converted18Skipped1Errors0Saved1.0 MB/)
+  assert.match(panel(), /saved too little space/)
+  await act(async () => view.input(key).props.onChange({ target: { checked: true } }))
+  assert.equal(view.input(key).props.checked, false)
+  assert.match(text(view.root.root), /cannot restore the H.264 originals/)
+  await view.click('I understand, apply it')
+  assert.equal(view.input(key).props.checked, true)
+  assert.match(panel(), /Off/, 'an unsaved draft must not claim the server is converting')
+  await show({ enabled: true, backupActive: true })
+  assert.match(panel(), /Waiting for backup/)
+  await show({ enabled: true, analysisActive: true })
+  assert.match(panel(), /Waiting for analysis/)
+  await show({ enabled: true, paused: true })
+  assert.match(panel(), /Queue paused/)
+  await show({ enabled: true, running: 1 })
+  assert.match(panel(), /Converting/)
+})
+
 test('a failed save on another category keeps both drafts and exposes navigation to its invalid field', async t => {
   const view = await mount(t)
   let submitted

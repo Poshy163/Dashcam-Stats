@@ -39,6 +39,7 @@ def start_move(monkeypatch, tmp_path):
     return start
 
 
+@pytest.mark.usefixtures("app_config")
 async def test_filing_runs_inside_one_live_tar_stream(start_move, tmp_path, monkeypatch):
     files = [RemoteFile(f"clip{i}.ts", 32_768, 0) for i in range(9)]
     data = io.BytesIO()

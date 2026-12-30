@@ -17,6 +17,7 @@ from app.ai.openvino_session import restore_gpu_failure_state
 from app.core import roles
 from app.core.logging import get_logger
 from app.hardware.detect import detect_hardware_async
+from app.media import hevc_archive
 from app.pipeline.stages import warm_models
 from app.workers import queue
 from app.workers.scheduler import get_scheduler
@@ -78,7 +79,8 @@ async def analysis_runtime() -> AsyncIterator[None]:
     # waits on the same shared cache this fills.
     warm = asyncio.create_task(warm_models(), name="warm-models")
     try:
-        yield
+        async with contextlib.nullcontext() if cpu_assist else hevc_archive.lifespan():
+            yield
     finally:
         for task in (_hardware, warm):
             if task is None:

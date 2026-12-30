@@ -26,7 +26,7 @@ import math
 import re
 import shutil
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from app.core.logging import get_logger
 from app.ingest.models import RemoteFile, UnitInfo, UnitState
@@ -769,20 +769,20 @@ async def inventory_all(address: str, sources: list[str]) -> list[RemoteFile]:
     than copying it, so it should never happen; that is exactly why it is worth refusing
     rather than trusting.
     """
-    seen: set[str] = set()
-    files: list[RemoteFile] = []
+    seen: dict[str, RemoteFile] = {}
     for source in sources:
         for item in await inventory(address, source):
             if item.name in seen:
+                if source.rstrip("/").rsplit("/", 1)[-1] == LOCKED_DIRNAME:
+                    seen[item.name] = replace(seen[item.name], also_locked=True)
                 log.warning(
                     "ignoring a duplicate recording name on the card",
                     name=item.name,
                     directory=source,
                 )
                 continue
-            seen.add(item.name)
-            files.append(item)
-    return files
+            seen[item.name] = item
+    return list(seen.values())
 
 
 async def clear_listener(address: str) -> None:

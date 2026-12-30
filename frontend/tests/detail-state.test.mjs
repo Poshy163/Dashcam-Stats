@@ -56,6 +56,41 @@ test('recording playback retries codec errors once and seeks back to the origina
   assert.equal(errors, 2)
 })
 
+test('HEVC recordings choose a supported stream and recover from audio-only playback', async t => {
+  const previous = globalThis.document
+  let support = ''
+  const probes = []
+  globalThis.document = { createElement(tag) {
+    assert.equal(tag, 'video')
+    return { canPlayType(mime) { probes.push(mime); return support } }
+  } }
+  const roots = []
+  t.after(() => {
+    if (previous === undefined) delete globalThis.document
+    else globalThis.document = previous
+    act(() => { for (const root of roots) root.unmount() })
+  })
+  async function mount(videoCodec) {
+    let root
+    await act(async () => {
+      root = create(React.createElement(RecordingVideo, { recordingId: 43, videoCodec }))
+    })
+    roots.push(root)
+    return () => root.root.findByType('video')
+  }
+  const original = '/stream/43'
+  const compatible = '/stream/43?compatibility=true'
+  assert.equal((await mount('h264'))().props.src, original)
+  assert.equal(probes.length, 0)
+  assert.equal((await mount('hevc'))().props.src, compatible)
+  assert.match(probes[0], /hvc1/)
+  support = 'probably'
+  const video = await mount('hevc')
+  assert.equal(video().props.src, original)
+  await act(async () => video().props.onLoadedMetadata({ currentTarget: { videoWidth: 0, currentTime: 0, paused: true } }))
+  assert.equal(video().props.src, compatible)
+})
+
 async function settle() {
   for (let n = 0; n < 4; n++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
 }

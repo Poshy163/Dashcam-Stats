@@ -176,6 +176,7 @@ def test_fixed_cardinality_and_percentiles():
     assert times["radio_checkpoint"]["total_ms"] == 375
 
 
+@pytest.mark.usefixtures("app_config")
 def test_publication_uses_only_expected_files_and_refuses_path_escape(tmp_path, monkeypatch):
     staging, dest = tmp_path / "stage", tmp_path / "published"
     staging.mkdir()

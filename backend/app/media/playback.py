@@ -4,10 +4,9 @@ The camera records MPEG-TS, and no browser can play it. Chrome, Firefox and Safa
 demuxers for MP4, WebM and Ogg only -- there is no MPEG-TS support in any of them, so a
 ``<video src="...ts">`` element simply fails, however healthy the stream is.
 
-The video inside is already H.264 and the audio already AAC, both natively playable. Only
-the container is wrong, so this remuxes rather than transcodes: ``-c copy`` rewrites the
-container and touches not a single frame. A two-minute segment converts in about a second
-and the picture is bit-identical.
+Camera originals use H.264. Space-saving archives can use HEVC in the same container.
+Both can be copied losslessly to MP4 for playback and exports. Clients without HEVC
+support can request a separate H.264 compatibility copy.
 
 The result is cached rather than streamed on the fly, because a live remux cannot answer
 HTTP range requests -- and without ranges the player cannot seek, which would break
@@ -27,7 +26,14 @@ from pathlib import Path
 
 from app.config import get_config
 from app.core.logging import get_logger
-from app.hardware.ffmpeg import DEFAULT_DECODE_TIMEOUT, FFmpegError, encode_playback, ffmpeg_path
+from app.hardware.ffmpeg import (
+    DEFAULT_DECODE_TIMEOUT,
+    FFmpegError,
+    _run_process,
+    encode_playback,
+    ffmpeg_path,
+    probe,
+)
 
 log = get_logger(__name__)
 
@@ -96,8 +102,18 @@ async def _lock_for(recording_id: int) -> asyncio.Lock:
         return _locks.setdefault(recording_id, asyncio.Lock())
 
 
-async def _remux(source: Path, target: Path) -> bool:
-    """Rewrite *source* into a faststart MP4 without re-encoding."""
+async def _cache_stem(source: Path, recording_id: int) -> str:
+    """A conversion can keep the recording ID, source path and original timestamp."""
+    stat = await asyncio.to_thread(source.stat)
+    return f"{recording_id:08d}-{stat.st_ino:x}-{stat.st_size:x}-{stat.st_mtime_ns:x}"
+
+
+async def _remux(source: Path, target: Path, video_codec: str | None) -> bool:
+    """Keep the encoded frames and let the MP4 muxer write AVC or HEVC NALs."""
+    if not video_codec:
+        # A clip may be opened before the metadata stage runs.
+        video_codec = (await probe(source)).video_codec
+    hevc = (video_codec or "").lower() in {"hevc", "h265", "h.265", "hvc1", "hev1"}
     partial = target.with_suffix(".part.mp4")
     cmd = [
         ffmpeg_path(),
@@ -106,11 +122,10 @@ async def _remux(source: Path, target: Path) -> bool:
         "error",
         "-nostdin",
         "-y",
-        # Dashcam segments carry a rolling PTS that can start well above zero and
-        # occasionally wraps; without this the MP4 inherits a huge start offset and the
-        # player shows a duration of hours for a two-minute clip.
+        # The camera's original H.264 timestamps can wrap. HEVC encoders can
+        # produce B-frames, so retain the distinction between DTS and PTS.
         "-fflags",
-        "+genpts+igndts",
+        "+genpts" if hevc else "+genpts+igndts",
         "-i",
         str(source),
         "-map",
@@ -119,117 +134,28 @@ async def _remux(source: Path, target: Path) -> bool:
         "0:a?",
         "-c",
         "copy",
-        # H.264 in MPEG-TS is Annex-B; MP4 needs length-prefixed NALs.
-        "-bsf:v",
-        "h264_mp4toannexb=0",
-        # Puts the index at the front so playback can start before the whole file has
-        # been fetched, and lets the browser seek immediately.
+        # An HEVC stream copied from MPEG-TS otherwise defaults to hev1.
+        *(["-tag:v", "hvc1"] if hevc else []),
         "-movflags",
         "+faststart",
         str(partial),
     ]
-
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.PIPE,
-    )
     try:
-        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=DEFAULT_DECODE_TIMEOUT)
-    except TimeoutError:
-        with contextlib.suppress(ProcessLookupError):
-            proc.kill()
-        with contextlib.suppress(Exception):
-            # Bounded, like every other wait here. An unbounded one on a child that will
-            # not die is the same hang one line further down.
-            await asyncio.wait_for(proc.wait(), timeout=5.0)
+        code, _, stderr = await _run_process(cmd, DEFAULT_DECODE_TIMEOUT)
+        if code or not partial.is_file() or not partial.stat().st_size:
+            log.warning(
+                "remux failed", file=source.name, error=stderr.decode("utf-8", "replace")[-500:]
+            )
+            return False
+        partial.replace(target)
+        return True
+    finally:
         partial.unlink(missing_ok=True)
-        log.warning("remux timed out", file=source.name)
-        return False
-
-    if proc.returncode != 0 or not partial.exists() or partial.stat().st_size == 0:
-        detail = stderr.decode("utf-8", "replace")[-500:]
-        # The h264_mp4toannexb filter is rejected outright when the stream is already in
-        # MP4 form; retry without it before giving up.
-        partial.unlink(missing_ok=True)
-        if "h264_mp4toannexb" in detail:
-            return await _remux_plain(source, target)
-        log.warning("remux failed", file=source.name, error=detail)
-        return False
-
-    # Rename only once complete, so an interrupted remux never leaves a half file that
-    # looks like a valid cache entry.
-    partial.replace(target)
-    return True
 
 
-async def _remux_plain(source: Path, target: Path) -> bool:
-    partial = target.with_suffix(".part.mp4")
-    cmd = [
-        ffmpeg_path(),
-        "-hide_banner",
-        "-v",
-        "error",
-        "-nostdin",
-        "-y",
-        "-fflags",
-        "+genpts+igndts",
-        "-i",
-        str(source),
-        "-map",
-        "0:v:0",
-        "-map",
-        "0:a?",
-        "-c",
-        "copy",
-        "-movflags",
-        "+faststart",
-        str(partial),
-    ]
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    stderr = await _communicate(proc, source, "remux")
-    if stderr is None:
-        partial.unlink(missing_ok=True)
-        return False
-    if proc.returncode != 0 or not partial.exists() or partial.stat().st_size == 0:
-        partial.unlink(missing_ok=True)
-        log.warning(
-            "remux failed", file=source.name, error=stderr.decode("utf-8", "replace")[-500:]
-        )
-        return False
-    partial.replace(target)
-    return True
-
-
-async def _communicate(proc, source: Path, what: str) -> bytes | None:
-    """Drain a remux child under a timeout, killing it if it will not finish.
-
-    Two of the three ffmpeg calls in this module awaited ``communicate()`` with no bound.
-    An ffmpeg blocked in an uninterruptible read on a network mount never returns from
-    that, and because these run while holding the per-recording lock, the request never
-    completes *and* every later ``/stream``, ``/export.mp4`` and ``/osd-debug`` for the same
-    recording blocks behind it for the life of the process. Returns the child's stderr, or
-    ``None`` when it had to be killed.
-    """
-    try:
-        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=DEFAULT_DECODE_TIMEOUT)
-        return stderr
-    except TimeoutError:
-        with contextlib.suppress(ProcessLookupError):
-            proc.kill()
-        with contextlib.suppress(Exception):
-            await asyncio.wait_for(proc.wait(), timeout=5.0)
-        log.warning(f"{what} timed out", file=source.name, timeout_s=DEFAULT_DECODE_TIMEOUT)
-        return None
-
-
-async def ensure_playable(source: Path, recording_id: int) -> Playable:
+async def ensure_playable(
+    source: Path, recording_id: int, *, video_codec: str | None = None
+) -> Playable:
     """Return something the browser can actually play.
 
     Native containers are served straight from the footage directory. Anything else is
@@ -238,7 +164,8 @@ async def ensure_playable(source: Path, recording_id: int) -> Playable:
     if is_browser_native(source):
         return Playable(path=source, media_type="video/mp4", from_cache=False)
 
-    target = cache_dir() / f"{recording_id:08d}.mp4"
+    stem = await _cache_stem(source, recording_id)
+    target = cache_dir() / f"{stem}.mp4"
     if target.is_file() and target.stat().st_size > 0:
         # Touch so the eviction sweep treats recently watched clips as hot.
         with contextlib.suppress(OSError):
@@ -252,7 +179,7 @@ async def ensure_playable(source: Path, recording_id: int) -> Playable:
             return Playable(path=target, media_type="video/mp4", from_cache=True)
 
         try:
-            ok = await _remux(source, target)
+            ok = await _remux(source, target, video_codec)
         except FFmpegError as exc:
             log.warning("remux unavailable", file=source.name, error=str(exc))
             ok = False
@@ -268,8 +195,7 @@ async def ensure_playable(source: Path, recording_id: int) -> Playable:
 
 async def compatible_playback(source: Path, recording_id: int) -> Playable:
     """Cache a browser-compatible copy separately from full-quality stream copies."""
-    stat = await asyncio.to_thread(source.stat)
-    stem = f"{recording_id:08d}-{stat.st_size:x}-{stat.st_mtime_ns:x}"
+    stem = await _cache_stem(source, recording_id)
     directory = cache_dir()
 
     def cached() -> Playable | None:
@@ -304,13 +230,19 @@ async def compatible_playback(source: Path, recording_id: int) -> Playable:
 
 
 async def ensure_export_clip(
-    source: Path, recording_id: int, *, start_s: float = 0.0, end_s: float | None = None
+    source: Path,
+    recording_id: int,
+    *,
+    start_s: float = 0.0,
+    end_s: float | None = None,
+    video_codec: str | None = None,
 ) -> Path:
     """Create a cached, lossless MP4 excerpt suitable for downloading."""
-    playable = await ensure_playable(source, recording_id)
+    playable = await ensure_playable(source, recording_id, video_codec=video_codec)
+    stem = playable.path.stem if playable.from_cache else await _cache_stem(source, recording_id)
     exports = export_dir()
     end_key = "end" if end_s is None else f"{end_s:.2f}"
-    target = exports / f"{recording_id:08d}-{start_s:.2f}-{end_key}.mp4"
+    target = exports / f"{stem}-{start_s:.2f}-{end_key}.mp4"
     if target.is_file() and target.stat().st_size > 0:
         _touch(target)
         return target
@@ -347,20 +279,13 @@ async def ensure_export_clip(
                 str(partial),
             ]
         )
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stderr = await _communicate(proc, source, "export")
-        if stderr is None:
+        try:
+            code, _, stderr = await _run_process(cmd, DEFAULT_DECODE_TIMEOUT)
+            if code or not partial.is_file() or not partial.stat().st_size:
+                raise FFmpegError(stderr.decode("utf-8", "replace")[-1000:])
+            partial.replace(target)
+        finally:
             partial.unlink(missing_ok=True)
-            raise FFmpegError(f"export of {source.name} timed out")
-        if proc.returncode != 0 or not partial.is_file() or partial.stat().st_size == 0:
-            partial.unlink(missing_ok=True)
-            raise FFmpegError(stderr.decode("utf-8", "replace")[-1000:])
-        partial.replace(target)
     # Swept here as well as after a remux: an export is the same kind of disposable copy
     # and shares the same budget, and this is the only moment one is created.
     await asyncio.to_thread(prune_cache, keep=target)

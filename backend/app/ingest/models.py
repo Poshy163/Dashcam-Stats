@@ -74,6 +74,9 @@ class RemoteFile:
     #: and the receiver rejects those outright to prevent traversal. Grouping keeps that
     #: guard exactly as strict as it was.
     directory: str = ""
+    #: An incident under the same name in a later inventory still vetoes archival
+    #: even though only the first directory can own the incoming transfer.
+    also_locked: bool = False
 
 
 @dataclass(slots=True)

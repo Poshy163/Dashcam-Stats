@@ -35,6 +35,7 @@ def _archive(payload):
     return output.getvalue()
 
 
+@pytest.mark.usefixtures("app_config")
 @pytest.mark.parametrize("failure", ["eof", "timeout"])
 async def test_real_socket_interruption_resumes_only_unfinished_files(
     monkeypatch, tmp_path, status, failure

@@ -181,11 +181,15 @@ def _discard_preservation(copy: _Preservation) -> None:
 
 
 def _prepare_preservation(footage: Path, item: RemoteFile) -> _Preservation:
+    from app.media.hevc_store import archive_identity, archiving
+
     root = footage.resolve(strict=True)
     root_identity = _directory_identity(root)
+    original = root / item.name
+    if archiving(original) or archive_identity(original) is not None:
+        raise _LocalRefusal("archive_not_original")
     private = _private_directory(root)
     private_identity = _directory_identity(private)
-    original = root / item.name
     source, before = _open_original(original, item.size)
     try:
         descriptor, temporary_name = tempfile.mkstemp(
@@ -311,9 +315,13 @@ def _original_still_matches(copy: _Preservation) -> bool:
 
 
 def _arm_deletion(copy: _Preservation) -> None:
+    from app.media.hevc_store import archive_identity, archiving
+
     _check_private_directory(copy)
     if not _file_still_matches(copy.snapshot, copy.size, copy.snapshot_identity, copy.sha256):
         raise _LocalRefusal("preservation_changed")
+    if archiving(copy.original) or archive_identity(copy.original) is not None:
+        raise _LocalRefusal("archive_not_original")
     _write_receipt(copy, "delete_requested")
 
 

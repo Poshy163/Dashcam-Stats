@@ -1302,6 +1302,35 @@ def display_url() -> str:
     return origin.with_api_key(origin.as_kiosk(override)) if override else origin.backup_url()
 
 
+async def _remember_locked_sources(
+    footage: Path,
+    inventory: list[RemoteFile],
+    safety: asyncio.Task[tuple[bool, str | None]],
+) -> None:
+    """Keep incident provenance before flattening the camera directories into one.
+
+    A user may lock a clip *after* it was copied. Record these observations even
+    during a duplicate-only visit. Never create markers on an unverified mount.
+    """
+    locked = [
+        footage / item.name
+        for item in inventory
+        if (item.also_locked or item.directory.rstrip("/").rsplit("/", 1)[-1] == adb.LOCKED_DIRNAME)
+        and adb.is_safe_name(item.name)
+        and not item.name.endswith("\n")
+    ]
+    if not locked or not (await safety)[0]:
+        return
+
+    def remember() -> None:
+        from app.media.hevc_store import mark_locked
+
+        for path in locked:
+            mark_locked(path)
+
+    await asyncio.to_thread(remember)
+
+
 def delta(
     remote: list[RemoteFile],
     footage: Path,
@@ -1342,6 +1371,8 @@ def delta(
     file that must not be copied. Defaults to this machine's clock only so the function
     stays callable without a unit.
     """
+    from app.media.hevc_store import archive_identity, archiving
+
     now = time.time() if now is None else now
     plan = DeltaPlan()
     seen = already_seen or set()
@@ -1358,10 +1389,26 @@ def delta(
 
         local = footage / item.name
         try:
-            local_stat = local.stat()
-            same = stat.S_ISREG(local_stat.st_mode) and local_stat.st_size == item.size
+            local_stat = local.stat(follow_symlinks=False)
         except OSError:
-            same = False
+            local_stat = None
+        try:
+            pending = archiving(local)
+            receipt = None if pending else archive_identity(local)
+        except OSError as exc:
+            log.warning("cannot verify archive receipt", file=item.name, error=redact(exc))
+            pending, receipt = True, None
+        regular = local_stat is not None and stat.S_ISREG(local_stat.st_mode)
+        if pending or receipt is not None:
+            # Only an exact original-size and local-derivative stat match suppresses
+            # backlog. The derivative is never a candidate for card reclamation,
+            # even if its size coincidentally matches a newly reused camera name.
+            if not regular or receipt != (item.size, local_stat.st_size, local_stat.st_mtime_ns):
+                plan.backlog_files += 1
+                plan.backlog_bytes += item.size
+                log.warning("deferring recording with unsettled archive identity", file=item.name)
+            continue
+        same = regular and local_stat.st_size == item.size
         if same:
             # This is an unverified candidate, never permission to unlink. The optional
             # cleanup pass compares full hashes and preserves a durable independent copy.
@@ -1912,69 +1959,81 @@ def commit(staging: Path, footage: Path, expected: dict[str, int]) -> list[str]:
                 path.unlink()
                 continue
 
-            target = footage / path.name
-            try:
-                target_stat = target.lstat()
-            except FileNotFoundError:
-                existing = None
-            else:
-                if not stat.S_ISREG(target_stat.st_mode):
-                    continue
-                existing = target_stat.st_size
-            if existing == wanted:
-                # Somebody else got there first after delta planned this transfer. Equal
-                # size is not equal identity: a recorder-reused name or concurrent writer
-                # may have published unrelated bytes. This is a rare collision path, so a
-                # full streaming comparison is cheaper than risking the card source.
-                if not _files_equal(path, target):
-                    log.warning(
-                        "not committing a same-size recording over different local content",
-                        file=path.name,
-                        bytes=wanted,
-                    )
-                    # Preserve it below a directory that commit() and run-start _clean()
-                    # both ignore. The source is retained too because this name is absent
-                    # from ``committed``.
-                    conflict_dir = staging / ".conflicts"
-                    conflict_dir.mkdir(exist_ok=True)
-                    conflict = conflict_dir / path.name
-                    if conflict.exists():
-                        conflict = conflict_dir / f"{path.stem}-{time.time_ns()}{path.suffix}"
-                    path.replace(conflict)
-                    continue
-                _sync_file_and_parent(target)
-                path.unlink()
+            if _publish_recording(path, footage / path.name, wanted):
                 committed.append(path.name)
-                continue
-            if existing is not None and existing > wanted:
-                log.warning(
-                    "not replacing a larger recording already in the library",
-                    file=path.name,
-                    existing_bytes=existing,
-                    incoming_bytes=wanted,
-                )
-                path.unlink()
-                continue
-
-            # Flush the bytes before publication. A successful rename alone only makes the
-            # name atomic; it does not make dirty pages durable, yet the caller may delete
-            # the card copy as soon as this function reports the name committed.
-            with timed_operation("file_sync"):
-                _sync_file(path)
-
-            # Same filesystem by construction, so this is an atomic rename and the scanner
-            # can never observe a half-written file under its own name.
-            with timed_operation("rename"):
-                path.replace(target)
-            # Persist the directory entry where the platform supports directory handles.
-            # Windows cannot open a directory this way; flushed file contents plus its
-            # replace semantics remain the strongest portable boundary available there.
-            with timed_operation("directory_sync"):
-                _sync_directory(footage)
-            committed.append(path.name)
         except OSError as exc:
             log.warning("could not commit a staged recording", file=path.name, error=redact(exc))
     return committed
+
+
+def _target_identity(path: Path) -> tuple[int, int, int, int, int] | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError("recording target must be a regular file")
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _publish_recording(path: Path, target: Path, wanted: int) -> bool:
+    """Only a durable original can be reported as committed to the card-reclaim path."""
+    from app.media.hevc_store import archive_identity, archiving, publication_lock
+
+    before = _target_identity(target)
+    existing = before[2] if before is not None else None
+    # Keep full comparisons and flushes outside the archive's short publish lock.
+    # A reused filename can have the same byte count but different content.
+    identical = existing == wanted and _files_equal(path, target)
+    if identical:
+        _sync_file_and_parent(target)
+    elif existing is None or existing < wanted:
+        with timed_operation("file_sync"):
+            _sync_file(path)
+
+    with publication_lock(target):
+        # An archive may have been published between delta and commit. It is
+        # deliberately smaller than the original, never a truncated arrival.
+        if archiving(target) or archive_identity(target) is not None:
+            log.warning("preserving archived recording and its camera source", file=path.name)
+            return False
+        if _target_identity(target) != before:
+            log.warning("recording changed during commit", file=path.name)
+            return False
+        if existing == wanted:
+            if identical:
+                path.unlink()
+                return True
+            log.warning(
+                "not committing a same-size recording over different local content",
+                file=path.name,
+                bytes=wanted,
+            )
+            # Both commit and run-start staging cleanup ignore this directory.
+            conflict_dir = path.parent / ".conflicts"
+            conflict_dir.mkdir(exist_ok=True)
+            conflict = conflict_dir / path.name
+            if conflict.exists():
+                conflict = conflict_dir / f"{path.stem}-{time.time_ns()}{path.suffix}"
+            path.replace(conflict)
+            return False
+        if existing is not None and existing > wanted:
+            log.warning(
+                "not replacing a larger recording already in the library",
+                file=path.name,
+                existing_bytes=existing,
+                incoming_bytes=wanted,
+            )
+            path.unlink()
+            return False
+
+        # Same filesystem by construction. Persist the directory entry before
+        # reporting success, since the caller may immediately reclaim the card.
+        with timed_operation("rename"):
+            path.replace(target)
+        with timed_operation("directory_sync"):
+            _sync_directory(target.parent)
+        return True
 
 
 def _sync_file(path: Path) -> None:
@@ -2573,6 +2632,7 @@ async def _run_pull_started(
             filtered_inventory = await _filter_parked_inventory(
                 info, remote, movement_logger, refresh_logger=True
             )
+        await _remember_locked_sources(footage, remote, safety)
         remote = filtered_inventory.files
         status.set_phase(Phase.PREPARING)
         # Off the event loop: this stats every candidate against the footage share, which
@@ -3187,6 +3247,7 @@ async def _run_pull_started(
                 movement_logger,
                 refresh_logger=True,
             )
+            await _remember_locked_sources(footage, sweep_inventory.files, safety)
             filtered_inventory = sweep_inventory
             more = await asyncio.to_thread(
                 delta,

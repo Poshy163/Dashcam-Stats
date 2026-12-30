@@ -762,6 +762,22 @@ class PlateObservation(Base):
 # --------------------------------------------------------------------------------------
 
 
+class HevcArchive(Base):
+    """One recoverable archive attempt per original recording generation."""
+
+    __tablename__ = "hevc_archives"
+    recording_id: Mapped[int] = mapped_column(
+        ForeignKey("recordings.id", ondelete="CASCADE"), primary_key=True
+    )
+    source_fingerprint: Mapped[str] = mapped_column(String(128))
+    source_bytes: Mapped[int] = mapped_column(Int64)
+    output_bytes: Mapped[int | None] = mapped_column(Int64)
+    state: Mapped[str] = mapped_column(String(24), index=True)
+    detail: Mapped[str | None] = mapped_column(String(96))
+    updated_at: Mapped[datetime] = mapped_column(UtcDateTime, default=utcnow)
+    evidence: Mapped[dict] = mapped_column(JSON)
+
+
 class ProcessingJob(Base):
     """Durable work queue. Claimed atomically so restarts never lose or duplicate work."""
 

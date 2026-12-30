@@ -722,6 +722,17 @@ SETTINGS: tuple[SettingDef, ...] = (
     ),
     # ---------------------------------------------------------------- storage
     SettingDef(
+        "storage.hevc_enabled",
+        "Replace analysed H.264 footage with verified H.265",
+        "bool",
+        False,
+        "storage",
+        "Applies to existing and future completed MPEG-TS clips while analysis and backup are idle. "
+        "Compression is lossy. After verification the original is permanently replaced, even if "
+        "retention deletion is off. Protected and event clips are excluded. Turn off to stop.",
+        dangerous=True,
+    ),
+    SettingDef(
         "storage.max_footage_gb",
         "Maximum dashcam footage",
         "int",

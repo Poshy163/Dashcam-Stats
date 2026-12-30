@@ -135,6 +135,7 @@ export default function JourneyPlayer({ journey, driveId }: { journey: JourneyDe
           key={clip.id}
           className="aspect-video w-full"
           recordingId={clip.id}
+          videoCodec={clip.videoCodec}
           controls
           preload="metadata"
           playsInline

@@ -1,0 +1,386 @@
+"""Low-priority, CPU-only HEVC encoding of closed Q30 MPEG-TS recordings.
+
+The caller owns scheduling and publication. A successful result leaves a new, verified
+candidate at the requested path. The source is always opened read-only.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, BinaryIO
+
+from app.hardware.ffmpeg import ffmpeg_path, ffprobe_path
+
+Cancel = Callable[[], bool] | None
+_MAX_LOG = 16 * 1024 * 1024
+_CLOCK = 90_000
+_VIDEO = (
+    "index",
+    "width",
+    "height",
+    "color_space",
+    "color_primaries",
+    "color_transfer",
+    "sample_aspect_ratio",
+)
+_AUDIO = ("index", "sample_rate", "channels", "channel_layout", "profile")
+_ENTRIES = (
+    "packet=stream_index,pts,data_hash:packet_side_data=:program=:format=format_name,duration:"
+    "stream=codec_name,codec_type,time_base,start_pts,duration_ts,pix_fmt,color_range,field_order,"
+    + ",".join(dict.fromkeys((*_VIDEO, *_AUDIO)))
+)
+
+
+class CodecRejected(Exception):
+    """A per-clip, terminal skip. Never replace the source."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+@dataclass(frozen=True, slots=True)
+class CodecReport:
+    source_bytes: int
+    output_bytes: int
+    frames: int
+    ssim: float
+    savings: float
+    duration_s: float
+    output_duration_s: float
+    width: int
+    height: int
+
+
+@dataclass(slots=True)
+class _Probe:
+    video: dict[str, Any]
+    audio: dict[str, Any]
+    duration_s: float
+    video_pts: list[int]
+    audio_packets: list[tuple[int, str]]
+
+
+def _check_cancel(cancel: Cancel) -> None:
+    if cancel is not None and cancel():
+        raise RuntimeError("cancelled")
+
+
+def _run(argv: list[str], timeout: float, cancel: Cancel, output: BinaryIO | None = None) -> bytes:
+    """Keep child IO off pipes while polling cancellation, including in worker threads."""
+    _check_cancel(cancel)
+    flags = 0
+    if os.name == "nt":
+        flags = subprocess.BELOW_NORMAL_PRIORITY_CLASS
+    elif nice := shutil.which("nice"):
+        argv = [nice, "-n", "10", *argv]
+    with tempfile.TemporaryFile() as log, tempfile.TemporaryFile() as data:
+        with subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=output or data,
+            stderr=log,
+            creationflags=flags,
+        ) as process:
+            try:
+                deadline = time.monotonic() + timeout
+                while True:
+                    _check_cancel(cancel)
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("ffmpeg_timeout")
+                    if max(os.fstat(f.fileno()).st_size for f in (data, log)) > _MAX_LOG:
+                        raise CodecRejected("inspection_limit")
+                    if process.poll() is not None:
+                        break
+                    try:
+                        process.wait(timeout=0.25)
+                    except subprocess.TimeoutExpired:
+                        pass
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+        if process.returncode or os.fstat(log.fileno()).st_size:
+            # Do not log arbitrary file paths, embedded metadata or ffmpeg diagnostics.
+            raise RuntimeError("ffmpeg_failed" if output else "verification_failed")
+        data.seek(0)
+        return data.read(_MAX_LOG)
+
+
+def _inspect(path: Path, cancel: Cancel, *, encoded: bool = False) -> _Probe:
+    # ffprobe packet hashes let us compare every AAC access unit without opening the
+    # audio in Python. The compressed video hashes necessarily change.
+    raw = _run(
+        [
+            ffprobe_path(),
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-f",
+            "mpegts",
+            "-show_packets",
+            "-show_data_hash",
+            "sha256",
+            "-show_entries",
+            _ENTRIES,
+            "-of",
+            "json=compact=1",
+            str(path.absolute()),
+        ],
+        120,
+        cancel,
+    )
+    try:
+        info = json.loads(raw)
+        streams = info["streams"]
+        if len(streams) not in (1, 2) or info["format"]["format_name"] != "mpegts":
+            raise CodecRejected("unsupported_streams")
+        video = [s for s in streams if s["codec_type"] == "video"]
+        audio = [s for s in streams if s["codec_type"] == "audio"]
+        if len(video) != 1 or len(audio) != len(streams) - 1:
+            raise CodecRejected("unsupported_streams")
+        v, a = video[0], audio[0] if audio else {}
+        if v["codec_name"] == "hevc" and not encoded:
+            raise CodecRejected("already_hevc")
+        if (
+            v["codec_name"] != ("hevc" if encoded else "h264")
+            or (a and a["codec_name"] != "aac")
+            or v["pix_fmt"] not in ("yuv420p", "yuvj420p")
+            or v.get("field_order", "unknown") not in ("progressive", "unknown")
+            or any(s["time_base"] != "1/90000" for s in streams)
+            or not (0 < v["width"] <= 4096 and 0 < v["height"] <= 2160)
+        ):
+            raise CodecRejected("unsupported_streams")
+        duration = float(info["format"]["duration"])
+        if not 0 < duration <= 300:
+            raise CodecRejected("invalid_duration")
+        video_pts: list[int] = []
+        audio_packets: list[tuple[int, str]] = []
+        for packet in info["packets"]:
+            pts = int(packet["pts"])
+            if packet["stream_index"] == v["index"]:
+                video_pts.append(pts)
+            elif a and packet["stream_index"] == a["index"]:
+                audio_packets.append((pts, packet["data_hash"]))
+            else:
+                raise CodecRejected("unsupported_streams")
+        # B-frames can change decode order. Presentation times, including all gaps
+        # from the variable-rate Q30 front sensor, must still match tick for tick.
+        video_pts.sort()
+        if (
+            not video_pts
+            or len(set(video_pts)) != len(video_pts)
+            or v["start_pts"] != video_pts[0]
+            or v["duration_ts"] <= 0
+        ):
+            raise CodecRejected("invalid_timing")
+        if a and (
+            not audio_packets
+            or a["start_pts"] != audio_packets[0][0]
+            or a["duration_ts"] <= 0
+            or abs(audio_packets[-1][0] - video_pts[-1]) > _CLOCK
+        ):
+            raise CodecRejected("invalid_audio")
+        return _Probe(v, a, duration, video_pts, audio_packets)
+    except (KeyError, TypeError, ValueError, IndexError) as exc:
+        raise CodecRejected("invalid_output" if encoded else "invalid_source") from exc
+
+
+def _full_range(video: dict[str, Any]) -> bool:
+    return video.get("color_range") == "pc" or video["pix_fmt"] == "yuvj420p"
+
+
+def _compare(source: _Probe, candidate: _Probe) -> None:
+    left, right = source.video, candidate.video
+    if any(left.get(k) != right.get(k) for k in _VIDEO) or _full_range(left) != _full_range(right):
+        raise CodecRejected("video_layout")
+    if (
+        source.video_pts != candidate.video_pts
+        or abs(source.duration_s - candidate.duration_s) > 0.05
+        or abs(left["duration_ts"] - right["duration_ts"]) > _CLOCK // 20
+    ):
+        raise CodecRejected("video_timing")
+    if source.audio_packets != candidate.audio_packets or any(
+        source.audio.get(k) != candidate.audio.get(k) for k in (*_AUDIO, "duration_ts")
+    ):
+        raise CodecRejected("audio_mismatch")
+
+
+def _quality(source: Path, target: Path, frames: int, cancel: Cancel) -> float:
+    # Full CPU decode. Keep timestamps in the same clock rather than independently
+    # normalising video and audio starts. Missing or duplicated frames fail closed.
+    inputs = []
+    for path in (source, target):
+        inputs.extend(
+            [
+                "-threads",
+                "2",
+                "-protocol_whitelist",
+                "file",
+                "-f",
+                "mpegts",
+                "-i",
+                str(path.absolute()),
+            ]
+        )
+    stats = _run(
+        [
+            ffmpeg_path(),
+            "-nostdin",
+            "-v",
+            "error",
+            "-xerror",
+            "-copyts",
+            *inputs,
+            "-filter_complex_threads",
+            "2",
+            "-filter_complex",
+            "[0:v][1:v]ssim=stats_file=-:shortest=1[ss]",
+            "-map",
+            "[ss]",
+            "-map",
+            "1:a?",
+            "-fps_mode:v",
+            "passthrough",
+            "-threads",
+            "1",
+            "-f",
+            "null",
+            "-",
+        ],
+        600,
+        cancel,
+    )
+    scores = [float(s) for s in re.findall(rb"\bAll:([0-9]+\.[0-9]+)\b", stats)]
+    if len(scores) != frames or any(not 0 <= score <= 1 for score in scores):
+        raise CodecRejected("frame_count")
+    if min(scores) < 0.88:
+        raise CodecRejected("quality")
+    return math.fsum(scores) / frames
+
+
+def transcode(
+    source: Path,
+    target: Path,
+    *,
+    crf: int = 21,
+    min_savings: float = 0.10,
+    min_ssim: float = 0.97,
+    cancel: Cancel = None,
+) -> CodecReport:
+    """Write a new HEVC candidate. Both savings and SSIM are fractions in [0, 1]."""
+    if not (0 <= min_savings <= 1 and 0 <= min_ssim <= 1 and 0 <= crf <= 51):
+        raise ValueError("Invalid archive quality policy")
+    if (
+        source.is_symlink()
+        or source.name.lower().startswith("pre_")
+        or source.suffix.lower() != ".ts"
+    ):
+        raise CodecRejected("unsupported_source")
+    initial = source.stat()
+    if not initial.st_size or initial.st_size % 188:
+        raise CodecRejected("invalid_source")
+    before = _inspect(source, cancel)
+    args = [
+        ffmpeg_path(),
+        "-nostdin",
+        "-v",
+        "error",
+        "-xerror",
+        "-copyts",
+        "-threads",
+        "2",
+        "-protocol_whitelist",
+        "file",
+        "-f",
+        "mpegts",
+        "-i",
+        str(source.absolute()),
+        "-map",
+        "0",
+        "-c:a",
+        "copy",
+        "-c:v",
+        "libx265",
+        "-preset",
+        "fast",
+        "-crf",
+        str(crf),
+        "-threads:v",
+        "2",
+        "-x265-params",
+        # Dedicated frame threads avoid x265's per-NUMA worker pools. The latter
+        # try to set affinity inside restricted Docker guests even with -threads.
+        "pools=none:frame-threads=2:log-level=error:keyint=25",
+        "-fps_mode:v",
+        "passthrough",
+        "-enc_time_base:v",
+        "1:90000",
+        "-avoid_negative_ts",
+        "disabled",
+        "-mpegts_copyts",
+        "1",
+        "-muxdelay",
+        "0",
+        "-fs",
+        str(initial.st_size),
+        "-f",
+        "mpegts",
+        "pipe:1",
+    ]
+    # Create exclusively and stream to this descriptor so ffmpeg can never overwrite
+    # an existing path, including the source or a symlink to it.
+    with target.open("xb") as stream:
+        created = os.fstat(stream.fileno())
+        try:
+            _run(args, 1800, cancel, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+            size = os.fstat(stream.fileno()).st_size
+            savings = (initial.st_size - size) / initial.st_size
+            if not size or size >= initial.st_size or savings < min_savings:
+                raise CodecRejected("size_savings")
+            after = _inspect(target, cancel, encoded=True)
+            _compare(before, after)
+            ssim = _quality(source, target, len(before.video_pts), cancel)
+            if ssim < min_ssim:
+                raise CodecRejected("quality")
+            final = source.stat()
+            if (
+                not os.path.samestat(initial, final)
+                or initial.st_size != final.st_size
+                or initial.st_mtime_ns != final.st_mtime_ns
+                or not os.path.samestat(created, target.lstat())
+            ):
+                raise RuntimeError("source_or_target_changed")
+            _check_cancel(cancel)
+            return CodecReport(
+                initial.st_size,
+                size,
+                len(before.video_pts),
+                ssim,
+                savings,
+                before.duration_s,
+                after.duration_s,
+                before.video["width"],
+                before.video["height"],
+            )
+        except BaseException:
+            stream.close()
+            try:
+                if os.path.samestat(created, target.lstat()):
+                    target.unlink()
+            except FileNotFoundError:
+                pass
+            raise

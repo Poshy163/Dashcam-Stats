@@ -5,7 +5,7 @@ import { useSearchParams } from 'react-router-dom'
 import Spinner from '@/components/Spinner'
 import { ErrorState, PageHeader } from '@/components/ui'
 import { DISPLAY_SETTINGS_KEY } from '@/lib/useDisplaySettings'
-import { api } from '@/lib/api'
+import { api, type HevcArchiveStatus } from '@/lib/api'
 import { cn } from '@/lib/cn'
 import { formatBytes, formatDate, formatRelative } from '@/lib/format'
 import { invalidateAnalysisQueries } from '@/lib/queryInvalidation'
@@ -55,6 +55,7 @@ export default function Settings() {
       setSaved(true)
       setTimeout(() => setSaved(false), 3000)
       client.setQueryData(['settings'], categories)
+      if ('storage.hevc_enabled' in submitted) void client.invalidateQueries({ queryKey: ['retention', 'hevc'] })
       void client.invalidateQueries({ queryKey: DISPLAY_SETTINGS_KEY })
       client.invalidateQueries({ queryKey: ['status'] })
       client.invalidateQueries({ queryKey: ['system-hardware'] })
@@ -70,6 +71,7 @@ export default function Settings() {
     mutationFn: (key: string) => api.settings.reset([key]),
     onSuccess: (categories, key) => {
       client.setQueryData(['settings'], categories)
+      if (key === 'storage.hevc_enabled') void client.invalidateQueries({ queryKey: ['retention', 'hevc'] })
       void client.invalidateQueries({ queryKey: DISPLAY_SETTINGS_KEY })
       // A saved default must also replace this field's unsaved draft. Otherwise the
       // draft hides the reset and the next Save silently writes the old value back.
@@ -238,6 +240,9 @@ export default function Settings() {
           <section className="card p-5 sm:p-6">
             <h2 className="text-lg font-semibold tracking-tight">{category.label}</h2>
             {category.description && <p className="hint mt-0.5">{category.description}</p>}
+            {category.key === 'storage' && category.settings.some(s => s.key === 'storage.hevc_enabled') && (
+              <HevcArchivePanel />
+            )}
 
             <div className="mt-4 space-y-4">
               {category.settings.map((setting) => (
@@ -647,8 +652,9 @@ function Field({
       {pendingDangerous !== undefined && (
         <div className="max-w-md rounded border border-state-error/40 p-2 text-xs">
           <p className="text-state-error">
-            This option can permanently delete source footage. Deletion cannot be undone;
-            path, mount and writability safety checks will still be enforced.
+            {setting.key === 'storage.hevc_enabled'
+              ? 'Saving this setting starts automatic H.265 conversion for existing and future footage. Some detail can be lost. Turning it off cannot restore the H.264 originals.'
+              : 'This option can permanently delete source footage. Deletion cannot be undone. Path, mount and writability safety checks will still be enforced.'}
           </p>
           <div className="mt-2 flex gap-2">
             <button
@@ -975,6 +981,75 @@ function describeAgent(agent: string | null): string {
   )
   const label = [browser === 'Edg' ? 'Edge' : browser, platform].filter(Boolean).join(' on ')
   return label || 'Unknown browser'
+}
+
+function archiveActivity(status: HevcArchiveStatus) {
+  if (!status.enabled) return status.running ? 'Stopping' : 'Off'
+  if (status.paused) return 'Queue paused'
+  if (status.backupActive) return 'Waiting for backup'
+  if (status.analysisActive) return 'Waiting for analysis'
+  if (status.running) return 'Converting'
+  return status.eligible ? 'Ready' : 'Idle'
+}
+
+function archiveNote(reason: string) {
+  switch (reason) {
+    case 'size_savings': return 'Kept the original because the new file saved too little space.'
+    case 'quality': return 'Kept the original because the new video lost too much detail.'
+    case 'camera_locked': return 'Skipped a recording protected by the camera.'
+    case 'unsupported_streams': return 'Kept the original because its tracks cannot be converted safely.'
+    default: return reason.replaceAll('_', ' ')
+  }
+}
+
+function HevcArchivePanel() {
+  const query = useQuery({
+    queryKey: ['retention', 'hevc'],
+    queryFn: api.retention.hevc,
+    refetchInterval: ({ state }) => state.data?.enabled || state.data?.running ? 15_000 : 60_000,
+  })
+  const status = query.data
+  return (
+    <section className="mt-4 space-y-2 rounded-lg border border-border bg-surface-sunken p-3" aria-label="H.265 archive">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-sm font-semibold">H.265 archive</h3>
+        {status && !query.isError && (
+          <span className="text-xs font-medium text-content-muted" role="status">{archiveActivity(status)}</span>
+        )}
+      </div>
+      <p className="text-xs text-state-warn">
+        When enabled, lossy compression permanently replaces eligible H.264 originals after analysis,
+        including recordings already in the library.
+      </p>
+      {query.isLoading && <Spinner label="Loading archive progress…" />}
+      {query.isError ? (
+        <ErrorState title="Could not load archive progress" error={query.error} retry={() => query.refetch()} />
+      ) : status && (
+        <>
+          <dl className="grid grid-cols-3 gap-x-2 gap-y-3 pt-1 md:grid-cols-6">
+            {([
+              ['Eligible', status.eligible],
+              ['Active', status.running],
+              ['Converted', status.completed],
+              ['Skipped', status.skipped],
+              ['Errors', status.errors],
+              ['Saved', formatBytes(status.savedBytes)],
+            ] as const).map(([label, value]) => (
+              <div key={label}>
+                <dt className="text-xs text-content-muted">{label}</dt>
+                <dd className={cn('tabular text-sm font-semibold', label === 'Errors' && status.errors > 0 && 'text-state-error')}>
+                  {typeof value === 'number' ? value.toLocaleString() : value}
+                </dd>
+              </div>
+            ))}
+          </dl>
+          {status.lastReason && (
+            <p className="hint break-words">Latest note · {archiveNote(status.lastReason)}</p>
+          )}
+        </>
+      )}
+    </section>
+  )
 }
 
 // Takes the pieces it needs rather than the whole mutation object: TanStack's

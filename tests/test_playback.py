@@ -201,11 +201,16 @@ class TestRemux:
 
 
 @pytest.mark.parametrize(
-    "poisoned,vaapi_code,expected",
-    [(False, 0, "h264_vaapi"), (False, 1, "libx264"), (True, 0, "libx264")],
+    "poisoned,worker_owns_gpu,vaapi_code,expected",
+    [
+        (False, False, 0, "h264_vaapi"),
+        (False, False, 1, "libx264"),
+        (True, False, 0, "libx264"),
+        (False, True, 0, "libx264"),
+    ],
 )
 async def test_compatibility_encoder_selection(
-    tmp_path, monkeypatch, poisoned, vaapi_code, expected
+    tmp_path, monkeypatch, poisoned, worker_owns_gpu, vaapi_code, expected
 ):
     from app.ai import openvino_session
     from app.hardware import detect, ffmpeg
@@ -213,6 +218,9 @@ async def test_compatibility_encoder_selection(
     monkeypatch.setattr(detect, "DRI_PATH", tmp_path)
     (tmp_path / "renderD128").touch()
     monkeypatch.setattr(openvino_session, "gpu_context_failed", lambda: poisoned)
+    monkeypatch.setattr(
+        ffmpeg, "software_decode_reason", lambda: "worker owns GPU" if worker_owns_gpu else None
+    )
     monkeypatch.setattr(ffmpeg, "ffmpeg_path", lambda: "ffmpeg")
     calls = []
 
@@ -231,7 +239,11 @@ async def test_compatibility_encoder_selection(
     monkeypatch.setattr(ffmpeg, "_run_process", run)
     assert await ffmpeg.encode_playback(tmp_path / "input.ts", tmp_path / "output.mp4") == expected
     assert calls == (
-        ["libx264"] if poisoned else ["h264_vaapi", "libx264"] if vaapi_code else ["h264_vaapi"]
+        ["libx264"]
+        if poisoned or worker_owns_gpu
+        else ["h264_vaapi", "libx264"]
+        if vaapi_code
+        else ["h264_vaapi"]
     )
 
 
@@ -302,3 +314,113 @@ async def test_compatible_stream_serves_decodable_h264_aac_and_ranges(
         [ffmpeg.ffmpeg_path(), "-v", "error", "-i", str(copy), "-f", "null", "-"], 30
     )
     assert code == 0 and not err
+
+
+@pytest.mark.needs_ffmpeg
+async def test_hevc_replacement_stream_export_and_compatibility(
+    app_config, client, db_session, front_clip, monkeypatch, tmp_path
+):
+    """A backfill preserves the recording ID and pathname, but changes the media bytes."""
+    import os
+    import shutil
+
+    from app.db.models import Recording
+    from app.hardware import detect, ffmpeg
+
+    monkeypatch.setattr(detect, "DRI_PATH", tmp_path / "no-gpu")
+    original = app_config.footage_dir / "input.ts"
+    shutil.copyfile(front_clip, original)
+    rec = Recording(filename=original.name, rel_path=original.name, video_codec="h264")
+    db_session.add(rec)
+    await db_session.commit()
+    stream = f"/stream/{rec.id}"
+    download = f"/api/recordings/{rec.id}/export.mp4?start=0&end=2"
+    old_stream = await client.get(stream)
+    old_export = await client.get(download)
+    assert old_stream.status_code == old_export.status_code == 200
+    assert b"avc1" in old_stream.content and b"avc1" in old_export.content
+    candidate = tmp_path / "candidate.ts"
+    code, _, err = await ffmpeg._run_process(
+        [
+            ffmpeg.ffmpeg_path(),
+            "-v",
+            "error",
+            "-i",
+            str(original),
+            "-vf",
+            "scale=320:180",
+            "-c:v",
+            "libx265",
+            "-preset",
+            "ultrafast",
+            "-x265-params",
+            "log-level=error:pools=none:frame-threads=1:keyint=25",
+            "-c:a",
+            "copy",
+            "-output_ts_offset",
+            "4000",
+            str(candidate),
+        ],
+        60,
+    )
+    if code and b"Unknown encoder" in err:
+        pytest.skip("FFmpeg has no libx265 encoder")
+    assert code == 0, err
+    stamp = original.stat().st_mtime_ns
+    os.utime(candidate, ns=(stamp, stamp))
+    candidate.replace(original)
+    rec.video_codec = "hevc"
+    await db_session.commit()
+    before = (await ffmpeg.ffprobe_raw(original))["streams"]
+    video_delay = float(before[0]["start_time"]) - float(before[1]["start_time"])
+    responses = {
+        "stream": (await client.get(stream), "hevc"),
+        "export": (await client.get(download), "hevc"),
+        "compatibility": (await client.get(stream + "?compatibility=true"), "h264"),
+    }
+    for name, (response, codec) in responses.items():
+        assert response.status_code == 200
+        assert response.headers["content-type"] == "video/mp4"
+        output = tmp_path / f"{name}.mp4"
+        output.write_bytes(response.content)
+        info = await ffmpeg.ffprobe_raw(output)
+        video, audio = info["streams"]
+        assert audio["codec_name"] == "aac"
+        assert video["codec_name"] == codec
+        assert video["width"] == 320
+        if codec == "hevc":
+            assert video["codec_tag_string"] == "hvc1"
+        # The camera's AAC can lead the first frame. Normalise the rolling clock
+        # while preserving that offset, including when B-frames reorder decode.
+        assert abs(float(info["format"]["start_time"])) < 0.1
+        assert float(video["start_time"]) - float(audio["start_time"]) == pytest.approx(
+            video_delay, abs=0.04
+        )
+        code, _, err = await ffmpeg._run_process(
+            [ffmpeg.ffmpeg_path(), "-v", "error", "-xerror", "-i", str(output), "-f", "null", "-"],
+            30,
+        )
+        assert not code and not err, err
+    partial = await client.get(stream, headers={"Range": "bytes=0-1023"})
+    assert partial.status_code == 206 and partial.content == responses["stream"][0].content[:1024]
+    assert (await ffmpeg.probe(original)).video_codec == "hevc"
+
+
+async def test_remux_and_export_discard_partials_on_interruption(app_config, tmp_path, monkeypatch):
+    from app.media import playback
+
+    async def interrupted(cmd, timeout):
+        Path(cmd[-1]).write_bytes(b"partial")
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(playback, "_run_process", interrupted)
+    source = tmp_path / "video.ts"
+    source.write_bytes(b"dummy")
+    with pytest.raises(asyncio.CancelledError):
+        await playback.ensure_playable(source, 10, video_codec="hevc")
+    assert not list(playback.cache_dir().iterdir())
+    native = source.with_suffix(".mp4")
+    source.rename(native)
+    with pytest.raises(asyncio.CancelledError):
+        await playback.ensure_export_clip(native, 10)
+    assert not list(playback.export_dir().iterdir())

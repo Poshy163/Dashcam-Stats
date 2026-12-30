@@ -140,12 +140,13 @@ def create_schema(connection: Connection) -> bool:
     from alembic.script import ScriptDirectory
     from sqlalchemy import inspect
 
-    from app.db.models import Base
+    from app.db.models import Base, HevcArchive
     from app.db.session import alembic_config
 
     connection.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": SCHEMA_LOCK_KEY})
     install_compat_functions(connection)
     if inspect(connection).has_table("alembic_version"):
+        HevcArchive.__table__.create(connection, checkfirst=True)
         # Idempotent, so a database created before the map revision existed gains it.
         install_map_revision(connection)
         return False

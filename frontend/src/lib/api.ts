@@ -896,6 +896,20 @@ export interface OBDLoggerEvent {
   buildGitSha: string
 }
 
+export interface HevcArchiveStatus {
+  enabled: boolean
+  paused: boolean
+  backupActive: boolean
+  analysisActive: boolean
+  eligible: number
+  running: number
+  completed: number
+  skipped: number
+  errors: number
+  savedBytes: number
+  lastReason: string | null
+}
+
 export interface RecordingFilters extends Query {
   availability?: 'all' | 'available' | 'missing'
   page?: number
@@ -1107,6 +1121,7 @@ export const api = {
   telemetryQuality: (query?: { page?: number; pageSize?: number; reason?: string; dateFrom?: string; dateTo?: string }) => request<TelemetryQuality>('/telemetry/quality', { query }),
 
   retention: {
+    hevc: () => request<HevcArchiveStatus>('/retention/hevc'),
     plan: () => post<RetentionPlan>('/retention/plan'),
     run: () => post<RetentionPlan>('/retention/run'),
     safety: () => request<SafetyReport>('/retention/safety'),

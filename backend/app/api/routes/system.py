@@ -624,6 +624,14 @@ def _merge_into(plan, other) -> None:
         plan.blocked, plan.blocked_reason = True, other.blocked_reason
 
 
+@router.get("/retention/hevc")
+async def hevc_status(session: SessionDep) -> dict:
+    """Read-only backfill totals. Enabling replacement is a separate storage setting."""
+    from app.media.hevc_archive import status
+
+    return await status(session)
+
+
 @router.post("/retention/plan", response_model=RetentionPlanOut)
 async def retention_plan(session: SessionDep):
     """Evaluate retention without touching anything.

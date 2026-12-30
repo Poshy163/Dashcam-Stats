@@ -79,7 +79,7 @@ async def _read(recording_id: RowId, session, offset_s: float):
     # directly is unreliable because its rolling PTS can start above zero or wrap: a debug
     # request for 1:34 has returned the frame from 1:31, which made correct stored telemetry
     # look wrong. The cached remux copies every frame and only repairs the container clock.
-    playable = await ensure_playable(path, int(recording.id))
+    playable = await ensure_playable(path, int(recording.id), video_codec=info.video_codec)
     frame = await extract_frame(playable.path, offset_s, hwaccel=hwaccel)
     return recording, frame, crop, extractor, info
 

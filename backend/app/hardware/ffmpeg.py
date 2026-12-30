@@ -770,7 +770,9 @@ async def encode_playback(source: Path, output: Path) -> str:
     pad = "pad=ceil(iw/2)*2:ceil(ih/2)*2"
     for node in sorted(DRI_PATH.glob("renderD*")):
         async with intel_media_lock() as gate:
-            if not gate.gpu_safe() or gpu_context_failed():
+            # A web-process lock cannot see the analysis worker using OpenVINO.
+            # Apply the same device ownership policy as for hardware decoding.
+            if not gate.gpu_safe() or gpu_context_failed() or software_decode_reason() is not None:
                 break
             cmd = [
                 *base,
