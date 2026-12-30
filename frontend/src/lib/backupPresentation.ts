@@ -1,4 +1,28 @@
-import type { IngestRadioStatus, IngestStatus } from './api'
+import type { IngestRadioStatus, IngestRun, IngestStatus } from './api'
+import { recoveryVerified } from './operationalStatus'
+
+// The puller sets this exact warning when an otherwise successful transfer needs recovery.
+// A combined message can include a real transfer failure and must remain visible.
+export function onlyRecoveryWarning(error: string | null | undefined): boolean {
+  return !error || error === 'radio restoration remains pending and will be retried'
+}
+
+export function savedBeforeRecovery(run?: IngestRun): boolean {
+  const accounting = run?.accounting
+  return run?.state === 'partial' && !!run.finishedAt && onlyRecoveryWarning(run.error) &&
+    accounting?.stopReason === 'radio_recovery' && accounting.radioRecoveryPending === true &&
+    accounting.footageSavedFiles > 0 && accounting.footageRemainingFiles === 0 &&
+    !accounting.footageRemainingBytes && !accounting.obdFailed
+}
+
+/** The radio endpoint returns a single transition without a run ID. Only match the latest run. */
+export function verifiedAfterTransfer(run: IngestRun | undefined, transition: IngestRadioStatus['transition'] | undefined): boolean {
+  if (!run?.accounting?.radioRecoveryPending || !run.startedAt || !run.finishedAt ||
+      !transition?.completedAt || !transition.obdLogger || !recoveryVerified(transition)) return false
+  const created = Date.parse(transition.createdAt)
+  const finished = Date.parse(run.finishedAt)
+  return Date.parse(run.startedAt) <= created && created <= finished && finished < Date.parse(transition.completedAt)
+}
 
 export function unverifiedRadioRestores(transition: IngestRadioStatus['transition'] | undefined): ('bluetooth' | 'hotspot')[] {
   if (!transition) return []

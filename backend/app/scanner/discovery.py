@@ -21,7 +21,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, tzinfo
 from pathlib import Path
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.logging import get_logger
@@ -37,17 +38,20 @@ from app.db.models import (
     ScanRun,
     StageState,
 )
-from app.db.session import session_scope
+from app.db.session import session_scope, writer_context
 from app.retention.safety import DISK_VS_INDEX_MIN_RATIO
 from app.scanner.fingerprint import fingerprint_file
 from app.scanner.naming import parse_recording_name, resolve_camera
-from app.scanner.stability import assess
+from app.scanner.stability import Verdict, assess
 
 log = get_logger(__name__)
 
 #: Rows are flushed in batches so a scan over a very large share holds a bounded amount
 #: of state regardless of how many files it finds.
 _BATCH_SIZE = 200
+# Bound both the lifetime of a prepared observation and the number of rows written
+# under a single SQLite writer reservation. Unchanged rows never take that reservation.
+_PUBLISH_SIZE = 16
 
 #: The states ``queue_unprocessed`` will hand to a worker. Declared once because two places
 #: depend on the same answer: the query itself, and the settling branch that has to take a
@@ -64,6 +68,33 @@ class _Entry:
     rel_path: str
     size: int
     mtime_ns: int
+
+
+@dataclass(slots=True)
+class _Observation:
+    entry: _Entry
+    previous: Recording | None
+    verdict: Verdict
+    fingerprint: str | None = None
+    after: os.stat_result | None = None
+
+
+def _version(row: Recording | None) -> tuple | None:
+    """Reject observations superseded by another scan, processing or retention."""
+    if row is None:
+        return None
+    return (
+        row.id,
+        row.first_seen_at,
+        row.file_missing,
+        row.deleted_at,
+        row.size_bytes,
+        row.mtime_ns,
+        row.fingerprint,
+        row.fingerprint_size_bytes,
+        row.fingerprint_mtime_ns,
+        row.state,
+    )
 
 
 @dataclass(slots=True)
@@ -218,7 +249,9 @@ class Scanner:
                                 mtime_ns=stat.st_mtime_ns,
                             )
                         except OSError:
-                            # A single unreadable entry must not abort the whole scan.
+                            # Continue indexing readable files, but a failed stat is
+                            # not evidence that this entry was deleted.
+                            (self._walk_errors if errors is None else errors).append(entry.path)
                             continue
             except OSError as exc:
                 # Counted, not just logged. A directory that becomes unreadable partway
@@ -250,6 +283,7 @@ class Scanner:
 
     async def _scan(self, trigger: str) -> ScanSummary:
         started = time.monotonic()
+        scan_started_at = datetime.now(UTC)
         summary = ScanSummary()
         walk_errors: list[str] = []
         settings = get_settings_service()
@@ -293,7 +327,8 @@ class Scanner:
                 for entry in batch:
                     summary.seen += 1
                     seen_paths.add(entry.rel_path)
-                await self._process_batch(batch, summary, now_ns, settle_ns, sample_bytes, tz)
+                with writer_context("scanner-batch", run_id):
+                    await self._process_batch(batch, summary, now_ns, settle_ns, sample_bytes, tz)
         except Exception as exc:
             summary.errors += 1
             summary.error_message = f"{type(exc).__name__}: {exc}"
@@ -304,7 +339,7 @@ class Scanner:
         summary.errors += len(walk_errors)
         skip_reason = await self._reconciliation_blocked(summary)
         if skip_reason is None:
-            summary.missing = await self._mark_missing(seen_paths, summary)
+            summary.missing = await self._mark_missing(seen_paths, scan_started_at)
         else:
             summary.error_message = summary.error_message or skip_reason
             log.warning("skipped marking files missing", reason=skip_reason, seen=summary.seen)
@@ -324,6 +359,7 @@ class Scanner:
         # Exactly one line per scan. One per file would bury everything else in the log.
         log.info(
             "footage scan complete",
+            scan_id=run_id,
             trigger=trigger,
             seen=summary.seen,
             new=summary.new,
@@ -349,87 +385,139 @@ class Scanner:
         sample_bytes: int,
         tz: tzinfo,
     ) -> None:
+        # A subsequent camera SELECT used to autoflush the previous INSERT, holding
+        # SQLite's only writer across every remaining NFS fingerprint in the batch.
+        # Release even the read session before waiting for the share.
         async with session_scope() as session:
-            rows = (
-                (
-                    await session.execute(
-                        select(Recording).where(Recording.rel_path.in_([e.rel_path for e in batch]))
-                    )
-                )
-                .scalars()
-                .all()
+            rows = await session.scalars(
+                select(Recording).where(Recording.rel_path.in_([e.rel_path for e in batch]))
             )
             existing = {row.rel_path: row for row in rows}
 
-            stamped = datetime.now(UTC)
-            for entry in batch:
-                row = existing.get(entry.rel_path)
-                try:
-                    await self._reconcile(
-                        session,
-                        entry,
-                        row,
-                        summary,
-                        now_ns,
-                        settle_ns,
-                        sample_bytes,
-                        tz,
+        pending: list[_Observation] = []
+        for entry in batch:
+            row = existing.get(entry.rel_path)
+            verdict = assess(
+                size=entry.size,
+                mtime_ns=entry.mtime_ns,
+                now_ns=now_ns,
+                settle_ns=settle_ns,
+                previous_size=row.size_bytes if row is not None else None,
+                previous_mtime_ns=row.mtime_ns if row is not None else None,
+            )
+            observation = _Observation(entry, row, verdict)
+            if verdict.ready:
+                if (
+                    row is not None
+                    and row.fingerprint is not None
+                    and (
+                        row.fingerprint_size_bytes,
+                        row.fingerprint_mtime_ns,
                     )
-                except Exception as exc:
+                    == (entry.size, entry.mtime_ns)
+                ):
+                    if not row.file_missing and row.state is not RecordingState.SETTLING:
+                        continue
+                else:
+                    try:
+                        observation.fingerprint = await fingerprint_file(entry.path, sample_bytes)
+                    except OSError as exc:
+                        summary.errors += 1
+                        log.warning("could not index file", file=entry.rel_path, error=str(exc))
+                        continue
+            pending.append(observation)
+            if len(pending) == _PUBLISH_SIZE:
+                await self._publish(pending, summary, tz)
+                pending.clear()
+        if pending:
+            await self._publish(pending, summary, tz)
+
+    async def _publish(self, pending: list[_Observation], summary: ScanSummary, tz: tzinfo) -> None:
+        # Recheck each sampled path after reading the whole group. This also catches a
+        # replacement of an earlier clip during a slow read of a later one.
+        ready: list[_Observation] = []
+        for observation in pending:
+            if observation.fingerprint is not None:
+                try:
+                    observation.after = await asyncio.to_thread(observation.entry.path.stat)
+                except OSError as exc:
                     summary.errors += 1
-                    log.warning("could not index file", file=entry.rel_path, error=str(exc))
+                    log.warning(
+                        "could not index file", file=observation.entry.rel_path, error=str(exc)
+                    )
                     continue
-                # Stamped here, and only for a row the scan actually changed.
-                #
-                # This used to be assigned unconditionally at the top of `_reconcile`, and
-                # it quietly made the module docstring above false: an unchanged file cost
-                # one stat *and one UPDATE*, so every scan rewrote every indexed row. On a
-                # library of twenty thousand recordings that is twenty thousand row writes
-                # an hour -- through SQLite's single write lock, competing with the workers
-                # -- for a column that nothing in the application, the API or the UI ever
-                # reads back. Measured on a settled fifty-file library: the whole scan went
-                # from one 50-row `UPDATE recordings SET last_scanned_at=?` to no recording
-                # writes at all.
-                #
-                # "When was this file last seen" is not lost. It is the finish time of the
-                # newest successful `scan_runs` row, which is one row rather than N, and a
-                # recording that has *stopped* being seen is marked `file_missing` by the
-                # reconciliation at the end of the scan.
+            ready.append(observation)
+        if not ready:
+            return
+
+        try:
+            delta = await self._write_observations(ready, tz)
+        except IntegrityError as exc:
+            # PostgreSQL cannot SELECT FOR UPDATE a row which did not exist. If
+            # another scan inserted a recording or camera first, recheck once in a
+            # fresh transaction. Other integrity failures must abort the scan.
+            if getattr(exc.orig, "sqlstate", None) != "23505":
+                raise
+            delta = await self._write_observations(ready, tz)
+        # Only count rows after a successful commit.
+        summary.new += delta.new
+        summary.changed += delta.changed
+        summary.unsettled += delta.unsettled
+        summary.invalid += delta.invalid
+
+    async def _write_observations(
+        self, observations: list[_Observation], tz: tzinfo
+    ) -> ScanSummary:
+        delta = ScanSummary()
+        async with session_scope() as session:
+            # Fence the recheck and publication together. There is no filesystem
+            # access from here to commit, including for previously unseen cameras.
+            if session.get_bind().dialect.name == "sqlite":
+                await (await session.connection()).exec_driver_sql("BEGIN IMMEDIATE")
+            rows = await session.scalars(
+                select(Recording)
+                .where(Recording.rel_path.in_([o.entry.rel_path for o in observations]))
+                .order_by(Recording.id)
+                .with_for_update()
+            )
+            existing = {row.rel_path: row for row in rows}
+            camera_ids: dict[str, int] = {}
+            stamped = datetime.now(UTC)
+            for observation in observations:
+                row = existing.get(observation.entry.rel_path)
+                if _version(row) != _version(observation.previous):
+                    # The old stat must never undo a newer fingerprint or deletion.
+                    # Ask the settling follow-up for a fresh observation.
+                    delta.unsettled += 1
+                    continue
+                await self._reconcile(session, observation, row, delta, tz, camera_ids)
                 if row is not None and session.is_modified(row, include_collections=False):
                     row.last_scanned_at = stamped
+        return delta
 
     async def _reconcile(
         self,
         session: AsyncSession,
-        entry: _Entry,
+        observation: _Observation,
         row: Recording | None,
         summary: ScanSummary,
-        now_ns: int,
-        settle_ns: int,
-        sample_bytes: int,
         tz: tzinfo,
+        camera_ids: dict[str, int],
     ) -> None:
         now = datetime.now(UTC)
-        # Three answers, not two: ready, still moving, or stable and unusable. See
-        # app.scanner.stability -- the distinction between the last two is what stops a
-        # zero-byte segment consuming four processing attempts on every bulk requeue while
-        # a file the dashcam is still writing is merely asked about again next scan.
-        verdict = assess(
-            size=entry.size,
-            mtime_ns=entry.mtime_ns,
-            now_ns=now_ns,
-            settle_ns=settle_ns,
-            previous_size=row.size_bytes if row is not None else None,
-            previous_mtime_ns=row.mtime_ns if row is not None else None,
-        )
+        entry = observation.entry
+        verdict = observation.verdict
 
         if row is None:
             parsed = parse_recording_name(entry.path.name)
-            camera = await resolve_camera(session, parsed.camera_key) if parsed else None
+            if parsed and parsed.camera_key not in camera_ids:
+                camera_ids[parsed.camera_key] = (
+                    await resolve_camera(session, parsed.camera_key)
+                ).id
             recording = Recording(
                 rel_path=entry.rel_path,
                 filename=entry.path.name,
-                camera_id=camera.id if camera else None,
+                camera_id=camera_ids[parsed.camera_key] if parsed else None,
                 size_bytes=entry.size,
                 mtime_ns=entry.mtime_ns,
                 started_at=parsed.started_at.replace(tzinfo=tz).astimezone(UTC) if parsed else None,
@@ -438,8 +526,9 @@ class Scanner:
                 last_scanned_at=now,
             )
             if verdict.ready:
-                recording.fingerprint = await fingerprint_file(entry.path, sample_bytes)
-                after = await asyncio.to_thread(entry.path.stat)
+                recording.fingerprint = observation.fingerprint
+                after = observation.after
+                assert after is not None
                 if (after.st_size, after.st_mtime_ns) == (entry.size, entry.mtime_ns):
                     recording.fingerprint_size_bytes = entry.size
                     recording.fingerprint_mtime_ns = entry.mtime_ns
@@ -553,12 +642,13 @@ class Scanner:
         ) == (entry.size, entry.mtime_ns):
             return
 
-        fingerprint = await fingerprint_file(entry.path, sample_bytes)
+        fingerprint = observation.fingerprint
         # The scandir stat describes the path before the fingerprint read. If the camera,
         # copier or operator replaced it during that read, recording the old stat as the
         # digest's provenance can let the next scan take the unchanged fast path for bytes
         # that were never fingerprinted consistently. Hold it for another observation.
-        after = await asyncio.to_thread(entry.path.stat)
+        after = observation.after
+        assert fingerprint is not None and after is not None
         if (after.st_size, after.st_mtime_ns) != (entry.size, entry.mtime_ns):
             row.size_bytes = after.st_size
             row.mtime_ns = after.st_mtime_ns
@@ -620,30 +710,33 @@ class Scanner:
         row.fingerprint_mtime_ns = None
         log.info("recording cannot be processed", file=row.filename, reason=reason)
 
-    async def _mark_missing(self, seen: set[str], summary: ScanSummary) -> int:
+    async def _mark_missing(self, seen: set[str], scan_started_at: datetime) -> int:
         """Flag indexed files that are no longer on disk.
 
         Rows are kept, never deleted: the detections, plates and telemetry derived from a
         recording remain useful history after the video itself is gone.
         """
-        marked = 0
+        # A concurrent scan may have published an arrival after this walk passed
+        # its directory. Check the same cutoff on the UPDATE as on the SELECT.
+        eligible = (
+            Recording.file_missing.is_(False),
+            Recording.first_seen_at < scan_started_at,
+            or_(Recording.last_scanned_at.is_(None), Recording.last_scanned_at < scan_started_at),
+        )
         async with session_scope() as session:
             rows = (
-                await session.execute(
-                    select(Recording.id, Recording.rel_path).where(
-                        Recording.file_missing.is_(False)
-                    )
-                )
+                await session.execute(select(Recording.id, Recording.rel_path).where(*eligible))
             ).all()
             missing_ids = [rid for rid, rel in rows if rel not in seen]
-            if missing_ids:
-                await session.execute(
-                    update(Recording)
-                    .where(Recording.id.in_(missing_ids))
-                    .values(file_missing=True, deleted_at=datetime.now(UTC))
-                )
-                marked = len(missing_ids)
-        return marked
+            if not missing_ids:
+                return 0
+            result = await session.execute(
+                update(Recording)
+                .where(Recording.id.in_(missing_ids), *eligible)
+                .values(file_missing=True, deleted_at=datetime.now(UTC))
+                .execution_options(synchronize_session=False)
+            )
+            return result.rowcount
 
     async def _finish_run(self, run_id: int, summary: ScanSummary, started: float) -> None:
         summary.duration_s = time.monotonic() - started

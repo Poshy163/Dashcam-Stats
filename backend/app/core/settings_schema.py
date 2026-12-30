@@ -1168,11 +1168,15 @@ SETTINGS: tuple[SettingDef, ...] = (
         "select",
         "oldest_first",
         "ingest",
-        "Oldest first keeps the library contiguous and is right while the camera is nearly "
-        "caught up. Switch to newest first if the backlog is permanently larger than one "
-        "driveway window — otherwise every window goes on the oldest recordings and today's "
-        "drive is never reached.",
-        choices=(("oldest_first", "Oldest first"), ("newest_first", "Newest first")),
+        "Oldest first keeps the library contiguous. Newest first favours today's recordings "
+        "when the backlog exceeds one backup window. Choose Incidents and recent clips to "
+        "copy locked recordings first. Within each directory, this option keeps front and "
+        "rear clips together and takes the oldest pair or single clip after three recent ones.",
+        choices=(
+            ("oldest_first", "Oldest first"),
+            ("newest_first", "Newest first"),
+            ("incidents_recent", "Incidents and recent clips"),
+        ),
         requires="ingest.enabled",
     ),
     SettingDef(

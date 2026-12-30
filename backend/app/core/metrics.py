@@ -17,8 +17,10 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import threading
 import time
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -41,6 +43,44 @@ LAG_STALL_S = 0.1
 #: Bucket for paths that matched no route (unknown /api paths, the asset mount). Keyed on
 #: the route *template*, never the raw path, so ids cannot grow the table without bound.
 UNMATCHED = "(unmatched)"
+
+# Only fixed names are accepted. These also go into the worker heartbeat.
+_DURATIONS = (
+    "sqlite_writer",
+    "radio_checkpoint",
+    "commit_queue_wait",
+    "publish_batch",
+    "file_sync",
+    "directory_sync",
+    "rename",
+    "card_reclaim",
+    "receive_gap",
+)
+
+
+@dataclass
+class DurationStats:
+    count: int = 0
+    total_s: float = 0.0
+    max_s: float = 0.0
+    recent: deque[float] = field(default_factory=lambda: deque(maxlen=RECENT_SAMPLES))
+
+    def add(self, seconds: float) -> None:
+        self.count += 1
+        self.total_s += seconds
+        self.max_s = max(self.max_s, seconds)
+        self.recent.append(seconds)
+
+    def describe(self) -> dict[str, Any]:
+        samples = sorted(self.recent)
+        return {
+            "count": self.count,
+            "total_ms": _ms(self.total_s),
+            "max_ms": _ms(self.max_s),
+            "p50_ms": _ms(_percentile(samples, 0.5)),
+            "p95_ms": _ms(_percentile(samples, 0.95)),
+            "p99_ms": _ms(_percentile(samples, 0.99)),
+        }
 
 
 @dataclass
@@ -104,6 +144,7 @@ class RouteStats:
 
 class Metrics:
     def __init__(self) -> None:
+        self._duration_lock = threading.Lock()
         self.reset()
 
     def reset(self) -> None:
@@ -115,6 +156,8 @@ class Metrics:
         self.lock_retries = 0
         self.lock_failures = 0
         self.lock_retries_by_operation: dict[str, int] = {}
+        with self._duration_lock:
+            self.durations = {name: DurationStats() for name in _DURATIONS}
 
     # -- recording -------------------------------------------------------------------
 
@@ -142,6 +185,12 @@ class Metrics:
     def record_lock_failure(self) -> None:
         self.lock_failures += 1
 
+    def record_duration(self, name: str, seconds: float) -> None:
+        # Publication runs in a thread, and sampling happens on the event loop.
+        with self._duration_lock:
+            if name in self.durations:
+                self.durations[name].add(max(0.0, seconds))
+
     # -- reporting -------------------------------------------------------------------
 
     def describe(self) -> dict[str, Any]:
@@ -152,6 +201,8 @@ class Metrics:
         # Costliest first: total time is what the process actually spent on a route.
         routes.sort(key=lambda row: row["total_s"], reverse=True)
         lag = sorted(self.lag)
+        with self._duration_lock:
+            timings = {key: stat.describe() for key, stat in self.durations.items() if stat.count}
         return {
             "since": self.started_at,
             "uptime_s": round(time.time() - self.started_at, 1),
@@ -177,6 +228,7 @@ class Metrics:
                 },
             },
             "database": {
+                "operation_timings": timings,
                 "lock_retries": self.lock_retries,
                 "lock_failures": self.lock_failures,
                 "lock_retries_by_operation": dict(
@@ -195,6 +247,15 @@ _metrics = Metrics()
 
 def get_metrics() -> Metrics:
     return _metrics
+
+
+@contextmanager
+def timed_operation(name: str):
+    started = time.perf_counter()
+    try:
+        yield
+    finally:
+        _metrics.record_duration(name, time.perf_counter() - started)
 
 
 # ------------------------------------------------------------------------------------

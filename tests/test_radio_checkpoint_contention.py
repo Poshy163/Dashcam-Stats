@@ -10,13 +10,23 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from sqlalchemy import text, update
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
 
+from app.core.metrics import Metrics
 from app.db.models import IngestRadioTransition
 from app.db.session import get_engine, session_scope
 from app.ingest import radio_coordinator
 
 pytestmark = pytest.mark.sqlite_only  # SQLite's own behaviour; see conftest's PostgreSQL mode
+
+
+@pytest.fixture
+def telemetry(monkeypatch):
+    metrics = Metrics()
+    log = Mock()
+    monkeypatch.setattr(radio_coordinator, "get_metrics", lambda: metrics)
+    monkeypatch.setattr(radio_coordinator, "log", log)
+    return metrics, log
 
 
 @pytest.fixture
@@ -64,7 +74,7 @@ async def assert_default_timeout():
 
 
 async def test_transient_writer_retries_and_dates_lease_after_lock_acquisition(
-    transition, app_config, monkeypatch
+    transition, app_config, monkeypatch, telemetry
 ):
     monkeypatch.setattr(radio_coordinator, "CHECKPOINT_BUSY_TIMEOUT_MS", 40)
     monkeypatch.setattr(radio_coordinator, "CHECKPOINT_LOCK_RETRY_S", 0.01)
@@ -84,11 +94,23 @@ async def test_transient_writer_retries_and_dates_lease_after_lock_acquisition(
         seconds=radio_coordinator.LEASE_TTL_S
     )
     assert not transition.lease_lost
+    metrics, log = telemetry
+    event = log.warning.call_args.kwargs
+    assert event["outcome"] == "recovered"
+    assert event["attempts"] > 1
+    assert event["sqlite_code"] == sqlite3.SQLITE_BUSY
+    assert event["stage_ms"]["writer"] > 0
+    assert set(event["stage_ms"]) == {"pool", "writer", "update", "commit"}
+    assert event["since_commit_ms"] >= 0
+    assert transition.lease_owner not in str(event)
+    assert metrics.lock_retries_by_operation["radio_checkpoint"] == event["attempts"] - 1
+    assert not metrics.lock_failures
+    assert metrics.durations["radio_checkpoint"].count == 1
     await assert_default_timeout()
 
 
 async def test_prolonged_writer_fails_heartbeat_closed_without_expiring_owner_silently(
-    transition, app_config, monkeypatch
+    transition, app_config, monkeypatch, telemetry
 ):
     before = await persisted(transition)
     cancelled = asyncio.Event()
@@ -115,6 +137,16 @@ async def test_prolonged_writer_fails_heartbeat_closed_without_expiring_owner_si
     assert after.lease_owner == transition.lease_owner
     assert after.heartbeat_at == before.heartbeat_at
     assert after.lease_expires_at == before.lease_expires_at
+    metrics, log = telemetry
+    event = log.warning.call_args.kwargs
+    assert event["operation"] == "heartbeat"
+    assert event["outcome"] == "lock_timeout"
+    assert event["stage"] == "writer"
+    assert event["retry_budget_ms"] == pytest.approx(120)
+    assert event["prior_lease_left_ms"] > 10_000
+    assert event["late_ms"] >= 0
+    assert metrics.lock_failures == 1
+    assert metrics.durations["radio_checkpoint"].count == 1
     await assert_default_timeout()
 
 
@@ -140,7 +172,7 @@ async def test_cancelled_checkpoint_rolls_back_and_does_not_leave_short_timeout_
     assert (await persisted(transition)).last_error == "post-cancellation checkpoint"
 
 
-async def test_changed_owner_is_never_renewed_or_retried(transition, monkeypatch):
+async def test_changed_owner_is_never_renewed_or_retried(transition, telemetry):
     async with session_scope() as session:
         await session.execute(
             update(IngestRadioTransition)
@@ -151,6 +183,9 @@ async def test_changed_owner_is_never_renewed_or_retried(transition, monkeypatch
         await transition.checkpoint()
     assert transition.lease_lost
     assert (await persisted(transition)).lease_owner == "another-owner"
+    metrics, log = telemetry
+    assert log.warning.call_args.kwargs["outcome"] == "ownership_lost"
+    assert metrics.lock_retries == metrics.lock_failures == 0
     await assert_default_timeout()
 
 
@@ -233,7 +268,7 @@ async def test_expired_persisted_owner_is_not_resurrected_but_can_record_recover
 
 
 async def test_pool_checkout_is_bounded_by_the_same_confirmed_lease_budget(
-    transition, app_config, monkeypatch
+    transition, app_config, monkeypatch, telemetry
 ):
     engine = create_async_engine(
         app_config.sqlalchemy_url, pool_size=1, max_overflow=0, pool_timeout=30
@@ -246,5 +281,43 @@ async def test_pool_checkout_is_bounded_by_the_same_confirmed_lease_budget(
                 await asyncio.wait_for(transition.checkpoint(), timeout=1)
         assert transition.lease_lost
         assert transition.process_fence.held
+        metrics, log = telemetry
+        event = log.warning.call_args.kwargs
+        assert event["outcome"] == "deadline"
+        assert event["stage"] == "pool"
+        assert metrics.lock_retries == metrics.lock_failures == 0
     finally:
         await engine.dispose()
+
+
+@pytest.mark.parametrize("stage", ["update", "commit"])
+async def test_checkpoint_budget_bounds_stalled_database_calls(
+    transition, monkeypatch, telemetry, stage
+):
+    before = await persisted(transition)
+    original_execute = AsyncConnection.execute
+
+    async def blocked_update(self, statement, *args, **kwargs):
+        if statement.is_update:
+            await asyncio.Event().wait()
+        return await original_execute(self, statement, *args, **kwargs)
+
+    async def blocked_commit(self):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(radio_coordinator, "CHECKPOINT_MAX_RETRY_S", 0.12)
+    if stage == "update":
+        monkeypatch.setattr(AsyncConnection, "execute", blocked_update)
+    else:
+        monkeypatch.setattr(AsyncConnection, "commit", blocked_commit)
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(transition.checkpoint(), timeout=1)
+    assert transition.lease_lost
+    assert transition.process_fence.held
+    assert (await persisted(transition)).heartbeat_at == before.heartbeat_at
+    metrics, log = telemetry
+    event = log.warning.call_args.kwargs
+    assert event["outcome"] == "deadline"
+    assert event["stage"] == stage
+    assert metrics.lock_retries == metrics.lock_failures == 0
+    await assert_default_timeout()

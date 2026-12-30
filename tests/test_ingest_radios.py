@@ -12,10 +12,11 @@ from __future__ import annotations
 
 import asyncio
 import time
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from app.ingest import adb, radios
+from app.ingest import adb, radio_coordinator, radios
 
 #: A dumpsys extract shaped like the modern (Android 13+) rendering, WifiSsid wrapper
 #: and all, surrounded by client-side noise that must not be mistaken for the hotspot.
@@ -1134,6 +1135,107 @@ class TestTheHotspot:
         )
         assert not _issued(unit_shell.commands, "start-softap")
         assert _issued(unit_shell.commands, "action.start.tethering")
+
+    @pytest.mark.parametrize(
+        "result", ["late", "missing", "wrong", "unreadable", "watchdog", "logger", "lost"]
+    )
+    async def test_late_vendor_ap_keeps_full_restore_proof_and_never_restarts(
+        self, db_session, unit_shell, monkeypatch, result
+    ):
+        from app.db.models import IngestRadioTransition
+        from app.db.session import session_scope
+        from app.ingest import obd_control
+        from app.ingest.status import IngestStatus
+
+        status = IngestStatus()
+        monkeypatch.setattr(radio_coordinator, "get_status", lambda: status)
+        monkeypatch.setattr(IngestStatus, "radio_recovery_remaining_s", lambda _: 180.0)
+        monkeypatch.setattr(radios, "new_quieting_allowed", lambda: True)
+        monkeypatch.setattr(radios, "read_device_boot_id", AsyncMock(return_value="test-boot"))
+        monkeypatch.setattr(radios, "HOTSPOT_REARM_SETTLE_S", 0.0)
+        monkeypatch.setattr(radios, "HOTSPOT_REARM_POLL_S", 0.003)
+        monkeypatch.setattr(radios, "HOTSPOT_LATE_VERIFY_S", 0.25)
+        late = {
+            "missing": _IP_NO_AP,
+            "wrong": _IP_WITH_AP.replace("ap0", "wlan1"),
+            "unreadable": "unreadable",
+        }.get(result, _IP_WITH_AP)
+        unit_shell.replies["ip -o addr"] = [_IP_NO_AP, _IP_NO_AP, _IP_NO_AP, late]
+        unit_shell.replies["pm path com.zjinnova.zlink"] = _APPROVED_VENDOR_ATTESTATION
+        transition = await radio_coordinator.begin(
+            trigger="manual",
+            address=UNIT,
+            logger_status=None,
+            logger_status_path="/safe/status.json",
+            watchdog_deadline_s=300,
+            allow_zlink_rearm=True,
+        )
+        controller = transition.controller
+        controller._watchdog = _WATCHDOG_HANDLE
+        controller._watchdog_proof.renewed(time.monotonic(), 300)
+        if result == "lost":
+            controller._watchdog_lost.set()
+        transition._hotspot_restore_mode = radios.HOTSPOT_RESTORE_BLUETOOTH_REARM
+        transition._logger_valid_until = asyncio.get_running_loop().time() + 180
+        disarm = AsyncMock(return_value=result != "watchdog")
+        resume = AsyncMock(return_value=result != "logger")
+        monkeypatch.setattr(controller, "stand_down_watchdog", disarm)
+        monkeypatch.setattr(controller, "restore_bluetooth", AsyncMock(return_value=True))
+        monkeypatch.setattr(obd_control, "resume_logger", resume)
+        log = Mock()
+        monkeypatch.setattr(radio_coordinator, "log", log)
+        try:
+            await transition.checkpoint(
+                bluetooth_before="on",
+                bluetooth_disable_attempted=True,
+                hotspot_before="on",
+                hotspot_interface="ap0",
+                hotspot_disable_attempted=True,
+                logger_request_id="request-1",
+            )
+            assert await transition.restore() is (result == "late")
+        finally:
+            await transition.close()
+        async with session_scope() as session:
+            row = await session.get(IngestRadioTransition, transition.id)
+        verified = result in {"late", "logger", "watchdog"}
+        assert row.hotspot_restore_verified is verified
+        assert row.logger_resume_verified is (result == "late")
+        assert row.active is row.recovery_required is (result != "late")
+        assert disarm.await_count == int(verified)
+        assert resume.await_count == int(result in {"late", "logger"})
+        assert len(_issued(unit_shell.commands, "action.start.tethering")) == 1
+        assert not _issued(unit_shell.commands, "start-softap")
+        if result == "late":
+            assert len(_issued(unit_shell.commands, "ip -o addr")) >= 5
+            assert list(log.info.call_args.kwargs["confirmed_at_ms"]) == [
+                "bluetooth",
+                "hotspot",
+                "watchdog_disarmed",
+                "logger_resumed",
+            ]
+        if result == "lost":
+            assert len(_issued(unit_shell.commands, "ip -o addr")) == 2
+
+    async def test_late_verify_hard_cap_includes_a_stalled_read(self, monkeypatch):
+        controller = radios.RadioController(UNIT, watchdog_deadline_s=300)
+        controller._watchdog = _WATCHDOG_HANDLE
+        controller._watchdog_proof.renewed(time.monotonic(), 300)
+        monkeypatch.setattr(radios, "HOTSPOT_REARM_POLL_S", 0)
+        monkeypatch.setattr(radios, "HOTSPOT_LATE_VERIFY_S", 0.05)
+        cancelled = asyncio.Event()
+
+        async def blocked(_address):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+        monkeypatch.setattr(radios, "_serving_ap", blocked)
+        assert not await asyncio.wait_for(
+            controller._verify_late_hotspot("ap0", lambda _: True), timeout=1
+        )
+        assert cancelled.is_set()
 
     async def test_opted_in_zlink_restore_stays_pending_when_the_ap_does_not_return(
         self, unit_shell, monkeypatch

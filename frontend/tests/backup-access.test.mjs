@@ -91,6 +91,75 @@ test('transfer history separates measured receive speed and whole-run speed for 
   assert.deepEqual(rates, [['Overall 3.7 MB/s', 'Receiving —'], ['Overall 8.2 MB/s', 'Receiving 15.1 MB/s'], ['Overall 0.0 MB/s', 'Receiving —']])
 })
 
+const radioWarning = 'radio restoration remains pending and will be retried'
+const radioStop = { ...idle, state: 'partial', last_error: radioWarning, last_stop_reason: 'radio_recovery', last_radio_recovery_pending: true }
+const radioRun = {
+  id: 3, started_at: '2026-10-01T06:00:00Z', finished_at: '2026-10-01T06:02:00Z', state: 'partial', error: radioWarning,
+  accounting: {
+    footage_saved_files: 4, footage_saved_bytes: 1024, footage_remaining_files: 0, footage_remaining_bytes: 0,
+    stop_reason: 'radio_recovery', radio_recovery_pending: true, obd_failed: 0,
+  },
+}
+const restoredRadio = { restore_verified: true, disable_attempted: true, baseline: 'on' }
+const recovered = {
+  active: false, recovery_required: false, phase: 'complete', bluetooth: restoredRadio, hotspot: restoredRadio,
+  created_at: '2026-10-01T06:00:15Z', completed_at: '2026-10-01T06:03:00Z',
+  obd_logger: { quiesce_attempted: true, quiesce_verified: true, resume_attempted: true, resume_verified: true },
+}
+
+test('a fully saved batch shows its original recovery stop and the later radio and logger confirmation', async t => {
+  const { root, client } = await mount(t, {
+    getStatus: () => radioStop, history: [radioRun, { ...radioRun, id: 2 }],
+    getRadioStatus: () => ({ quieting_enabled: true, transition: recovered }),
+  })
+  const status = () => root.root.findByProps({ label: 'Status' }).props
+  assert.equal(status().value, 'Footage saved')
+  assert.match(status().hint, /Radios and OBD logger verified after the transfer/)
+  assert.match(text(root), /Radio recovery was pending at finish/)
+  assert.doesNotMatch(text(root), /Partly copied|Last attempt reported a problem|will be retried|None confirmed in recent transfers/)
+  const rows = root.root.findAllByType('tr').filter(row => row.findAllByType('div').some(node => node.children.includes('Radio recovery was pending at finish.')))
+  assert.deepEqual(rows.map(row => row.findAllByType('div').some(node => node.children.includes(status().hint))), [true, false])
+  const initial = client.getQueryData(['ingest-radio-status'])
+  for (const change of [
+    { createdAt: '2026-10-01T05:59:59Z' }, { createdAt: '2026-10-01T06:02:01Z' },
+    { completedAt: '2026-10-01T06:01:58Z' }, { completedAt: null }, { createdAt: 'invalid' },
+    { obdLogger: null }, { obdLogger: { ...initial.transition.obdLogger, resumeVerified: false } },
+    { bluetooth: { ...initial.transition.bluetooth, restoreVerified: false } },
+  ]) {
+    await act(async () => client.setQueryData(['ingest-radio-status'], { ...initial, transition: { ...initial.transition, ...change } }))
+    await flush()
+    assert.equal(status().value, 'Footage saved')
+    assert.match(status().hint, /No later confirmation/)
+    assert.doesNotMatch(text(root), /verified after the transfer/)
+  }
+})
+
+test('unknown or remaining footage, empty transfers and true failures stay partial even when radios recover', async t => {
+  const { root, client } = await mount(t, {
+    getStatus: () => radioStop, history: [radioRun],
+    getRadioStatus: () => ({ quieting_enabled: true, transition: recovered }),
+  })
+  const initial = client.getQueryData(['ingest-history'])
+  const run = initial.items[0]
+  for (const change of [
+    { footageRemainingFiles: null }, { footageRemainingFiles: 2 }, { footageRemainingBytes: 1 },
+    { footageSavedFiles: 0 }, { obdFailed: 1 }, { stopReason: 'failure' },
+  ]) {
+    await act(async () => client.setQueryData(['ingest-history'], { ...initial, items: [{ ...run, accounting: { ...run.accounting, ...change } }] }))
+    await flush()
+    assert.equal(root.root.findByProps({ label: 'Status' }).props.value, 'Partly copied')
+  }
+  const error = `disk full; ${radioWarning}`
+  await act(async () => {
+    client.setQueryData(['ingest-history'], { ...initial, items: [{ ...run, error }] })
+    client.setQueryData(['ingest-status'], current => ({ ...current, lastError: error }))
+  })
+  await flush()
+  assert.equal(root.root.findByProps({ label: 'Status' }).props.value, 'Partly copied')
+  assert.match(text(root), /Last attempt reported a problem/)
+  assert.match(text(root), /disk full/)
+})
+
 test('offline summary uses footage saved on partial runs, keeps historical recovery separate and stays current on older pages', async t => {
   const accounting = {
     last_inventory_at: '2026-10-01T06:00:00Z', footage_saved_files: 4, footage_saved_bytes: 1024,
@@ -101,17 +170,14 @@ test('offline summary uses footage saved on partial runs, keeps historical recov
     ...accounting, stop_reason: null, radio_recovery_pending: false, footage_remaining_files: 0,
   } }
   const old = { ...complete, id: 1, state: 'partial', accounting: { ...accounting, stop_reason: 'unit_reboot' } }
-  const restored = { restore_verified: true, disable_attempted: true, baseline: 'on' }
   const { root, client } = await mount(t, {
     history: page => paginated(page === 1 ? [partial, complete] : [old], page, 2, 3),
     getStatus: () => ({ ...idle, state: 'offline', last_error: 'window ended', last_stop_reason: 'sleep_deadline', last_radio_recovery_pending: true }),
-    getRadioStatus: () => ({ quieting_enabled: true, transition: {
-      active: false, recovery_required: false, phase: 'complete', bluetooth: restored, hotspot: restored,
-    } }),
+    getRadioStatus: () => ({ quieting_enabled: true, transition: recovered }),
   })
   assert.equal(root.root.findByProps({ label: 'Last known remaining' }).props.value, '2.0 KB')
   assert.match(root.root.findByProps({ label: 'Last copied' }).props.hint, /Stopped for scheduled sleep/)
-  assert.match(text(root), /latest radio status confirms restoration/)
+  assert.match(text(root), /Radios and OBD logger verified after the transfer/)
   assert.doesNotMatch(text(root), /Last attempt reported a problem|None confirmed in recent transfers/)
   await act(async () => button(root, 'Next').props.onClick())
   await flush()

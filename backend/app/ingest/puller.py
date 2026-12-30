@@ -25,6 +25,7 @@ from pathlib import Path
 from app.config import get_config
 from app.core.backup_priority import prioritize_footage_transfer
 from app.core.logging import get_logger
+from app.core.metrics import get_metrics, timed_operation
 from app.core.settings_schema import (
     INGEST_SLEEP_WINDOW_ACTIVE_SECONDS,
     INGEST_SLEEP_WINDOW_IDLE_SECONDS,
@@ -73,6 +74,7 @@ from app.ingest.obd_transfer import (
 )
 from app.ingest.run_accounting import RunAccounting, observed_temperature
 from app.ingest.status import IngestStatus, get_status
+from app.ingest.transfer_order import incidents_recent
 
 log = get_logger(__name__)
 
@@ -129,7 +131,7 @@ QUIET_INDEXER_RECHECK_S = 1.0
 # attestation alone permits three 15-second reads; the old 30-second total could cancel
 # before sending its start request, after Bluetooth had already been restored. Leave
 # room for Bluetooth/AP verification, watchdog stand-down and the two OBD resume reads.
-RADIO_RESTORE_TIMEOUT_S = 120.0
+RADIO_RESTORE_TIMEOUT_S = radio_coordinator.RADIO_RESTORE_TIMEOUT_S
 
 
 #: How often, while a transfer runs, the page is checked to still be in front. The vendor's
@@ -843,7 +845,11 @@ class _CommitPipeline:
             await self._handler(chunk)
             return
         self._raise_if_failed()
-        await self._queue.put(chunk)
+        if self._queue.full():
+            with timed_operation("commit_queue_wait"):
+                await self._queue.put(chunk)
+        else:
+            self._queue.put_nowait(chunk)
 
     async def _drain(self) -> None:
         while True:
@@ -1079,6 +1085,7 @@ async def _move(
     # One recovery per pass, never one per chunk. A bad link must not consume the
     # whole sleep window retrying every recording. Later runs still use the normal delta.
     recovery_used = False
+    received_at: float | None = None
     for directory, batch in _by_directory(files, info.source):
         chunks = (
             [batch[i : i + chunk_size] for i in range(0, len(batch), chunk_size)]
@@ -1116,6 +1123,8 @@ async def _move(
                     timeout_s=timeout_s,
                 )
                 status.set_phase(Phase.TRANSFERRING)
+                if received_at is not None:
+                    get_metrics().record_duration("receive_gap", time.perf_counter() - received_at)
                 part, was_serving = await _receive_footage(
                     partial(
                         transport.receive,
@@ -1131,6 +1140,7 @@ async def _move(
                     listener,
                     status,
                 )
+                received_at = time.perf_counter()
                 batch_result.files.extend(part.files)
                 batch_result.bytes_received += part.bytes_received
                 batch_result.seconds += part.seconds
@@ -1138,7 +1148,8 @@ async def _move(
                 batch_result.error = part.error
                 if part.error and not part.complete and not was_serving:
                     batch_result.error = f"{part.error} (the head unit stopped serving first)"
-                pending = [item for item in pending if item.name not in set(part.files)]
+                arrived = set(part.files)
+                pending = [item for item in pending if item.name not in arrived]
                 if lease is not None:
                     lease.raise_if_lease_lost()
                 if part.complete or not pending or not part.retryable or recovery_used:
@@ -1299,6 +1310,7 @@ def delta(
     camera: str,
     already_seen: set[str] | None = None,
     newest_first: bool = False,
+    transfer_order: str | None = None,
     now: float | None = None,
 ) -> DeltaPlan:
     """Decide what to fetch.
@@ -1363,7 +1375,11 @@ def delta(
             continue
         plan.files.append(item)
 
-    plan.files.sort(key=lambda item: item.name, reverse=newest_first)
+    if transfer_order == "incidents_recent":
+        plan.files = incidents_recent(plan.files)
+    else:
+        reverse = newest_first if transfer_order is None else transfer_order == "newest_first"
+        plan.files.sort(key=lambda item: item.name, reverse=reverse)
     return plan
 
 
@@ -1864,18 +1880,20 @@ def commit(staging: Path, footage: Path, expected: dict[str, int]) -> list[str]:
         )
         return committed
 
-    for path in sorted(staging.iterdir()):
-        wanted = expected.get(path.name)
-        if wanted is None:
-            # The next chunk may already be arriving while this chunk is committed.
-            # Only this inventory belongs to us: deleting another chunk's staging file
-            # can discard a complete transfer or unlink a file the receiver still writes.
-            # Stale/unrequested files are cleaned before a run starts, never mid-stream.
+    # Only look up this closed batch. A concurrent receiver may be writing a
+    # different chunk. Never walk the whole network staging directory per file.
+    for name, wanted in sorted(expected.items()):
+        if wanted is None or not adb.is_safe_name(name) or name.endswith("\n"):
             continue
-        if not path.is_file():
-            continue
+        path = staging / name
         try:
-            staged = path.stat().st_size
+            try:
+                source_stat = path.lstat()
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(source_stat.st_mode):
+                continue
+            staged = source_stat.st_size
             if staged != wanted:
                 # Never silently. This check is what keeps a half-arrived file out of the
                 # library, and it is also the exact place a recording that never lands
@@ -1895,7 +1913,14 @@ def commit(staging: Path, footage: Path, expected: dict[str, int]) -> list[str]:
                 continue
 
             target = footage / path.name
-            existing = target.stat().st_size if target.is_file() else None
+            try:
+                target_stat = target.lstat()
+            except FileNotFoundError:
+                existing = None
+            else:
+                if not stat.S_ISREG(target_stat.st_mode):
+                    continue
+                existing = target_stat.st_size
             if existing == wanted:
                 # Somebody else got there first after delta planned this transfer. Equal
                 # size is not equal identity: a recorder-reused name or concurrent writer
@@ -1934,15 +1959,18 @@ def commit(staging: Path, footage: Path, expected: dict[str, int]) -> list[str]:
             # Flush the bytes before publication. A successful rename alone only makes the
             # name atomic; it does not make dirty pages durable, yet the caller may delete
             # the card copy as soon as this function reports the name committed.
-            _sync_file(path)
+            with timed_operation("file_sync"):
+                _sync_file(path)
 
             # Same filesystem by construction, so this is an atomic rename and the scanner
             # can never observe a half-written file under its own name.
-            path.replace(target)
+            with timed_operation("rename"):
+                path.replace(target)
             # Persist the directory entry where the platform supports directory handles.
             # Windows cannot open a directory this way; flushed file contents plus its
             # replace semantics remain the strongest portable boundary available there.
-            _sync_directory(footage)
+            with timed_operation("directory_sync"):
+                _sync_directory(footage)
             committed.append(path.name)
         except OSError as exc:
             log.warning("could not commit a staged recording", file=path.name, error=redact(exc))
@@ -2569,7 +2597,7 @@ async def _run_pull_started(
             skip_active_s=int(_get("skip_active_seconds", 15)),
             camera="both",
             already_seen=await removed,
-            newest_first=str(_get("transfer_order", "oldest_first")) == "newest_first",
+            transfer_order=str(_get("transfer_order", "oldest_first")),
             now=time.time() + skew,
         )
         plan = await asyncio.to_thread(
@@ -3086,7 +3114,8 @@ async def _run_pull_started(
 
         async def _commit_and_reclaim_chunk(chunk: list[RemoteFile]) -> None:
             chunk_expected = {item.name: item.size for item in chunk}
-            chunk_committed = await asyncio.to_thread(commit, staging, footage, chunk_expected)
+            with timed_operation("publish_batch"):
+                chunk_committed = await asyncio.to_thread(commit, staging, footage, chunk_expected)
             if chunk_committed:
                 committed.extend(chunk_committed)
                 accounting.commit(chunk_committed, chunk_expected)
@@ -3096,7 +3125,8 @@ async def _run_pull_started(
                     by_name = {item.name: item for item in chunk}
                     to_reclaim = [by_name[name] for name in chunk_committed if name in by_name]
                     if to_reclaim:
-                        await _reclaim(info, to_reclaim, lease=radio_transition)
+                        with timed_operation("card_reclaim"):
+                            await _reclaim(info, to_reclaim, lease=radio_transition)
 
         async def _move_and_commit(
             files: list[RemoteFile],
@@ -3165,7 +3195,7 @@ async def _run_pull_started(
                 skip_active_s=int(_get("skip_active_seconds", 15)),
                 camera="both",
                 already_seen=await removed,
-                newest_first=str(_get("transfer_order", "oldest_first")) == "newest_first",
+                transfer_order=str(_get("transfer_order", "oldest_first")),
                 now=time.time() + skew,
             )
             more = await asyncio.to_thread(

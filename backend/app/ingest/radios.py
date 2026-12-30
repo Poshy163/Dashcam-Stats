@@ -510,6 +510,9 @@ CONFIRM_INTERVAL_S = 0.5
 HOTSPOT_REARM_SETTLE_S = 6.0
 HOTSPOT_REARM_POLL_S = 0.25
 HOTSPOT_REARM_STABILITY_S = 1.0
+# The saved Q30 profile sometimes appears 7–8 seconds after normal settle.
+# Reserve a single passive verification window. Never send a second start.
+HOTSPOT_LATE_VERIFY_S = 10.0
 
 
 async def _confirm_bluetooth_on(address: str) -> bool:
@@ -2354,6 +2357,41 @@ class RadioController:
                 verify_until = max(verify_until, stable_since + HOTSPOT_REARM_STABILITY_S)
             await asyncio.sleep(min(HOTSPOT_REARM_POLL_S, max(0.0, verify_until - observed_at)))
 
+    async def _verify_late_hotspot(
+        self, expected_interface: str, can_wait: Callable[[float], bool]
+    ) -> bool:
+        """Recheck only a proven-empty inventory while this watchdog still owns recovery."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + HOTSPOT_LATE_VERIFY_S
+
+        def safe() -> bool:
+            remaining = deadline - loop.time()
+            return (
+                remaining > 0
+                and self._watchdog is not None
+                and not self._watchdog_lost.is_set()
+                and self._watchdog_proof.permits_retry()
+                and self._watchdog_proof.valid_until
+                > time.monotonic() + remaining + WATCHDOG_LEASE_RECOVERY_MARGIN_S
+                and can_wait(remaining)
+            )
+
+        try:
+            # Include ADB latency and the full stability tail in the same hard cap.
+            async with asyncio.timeout_at(deadline):
+                while safe():
+                    await asyncio.sleep(HOTSPOT_REARM_POLL_S)
+                    if not safe():
+                        return False
+                    serving = await self._wait_for_hotspot_rearm(
+                        expected_interface=expected_interface
+                    )
+                    if serving != "":
+                        return serving == expected_interface and safe()
+        except TimeoutError:
+            pass
+        return False
+
     async def restore_hotspot(
         self,
         baseline: str,
@@ -2361,6 +2399,7 @@ class RadioController:
         restore_mode: str | None = None,
         *,
         expected_interface: str | None = None,
+        can_wait: Callable[[float], bool] | None = None,
     ) -> bool:
         """Restore the observed AP state and verify the effect.
 
@@ -2407,8 +2446,14 @@ class RadioController:
                     self._hotspot_rearm_deadline = time.monotonic() + HOTSPOT_REARM_SETTLE_S
                 serving = await self._wait_for_hotspot_rearm(expected_interface=expected_interface)
                 restored = serving == expected_interface
+                if serving == "" and can_wait is not None:
+                    restored = await self._verify_late_hotspot(expected_interface, can_wait)
                 if restored:
-                    log.info("hotspot recovery verified the captured interface", stage="verified")
+                    log.info(
+                        "hotspot recovery verified the captured interface",
+                        stage="verified",
+                        late=serving == "",
+                    )
                 else:
                     log.warning(
                         "hotspot recovery did not observe a stable AP", stage="stable_ap_unobserved"

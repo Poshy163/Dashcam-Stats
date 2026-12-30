@@ -12,7 +12,7 @@ import contextlib
 import re
 import secrets
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -24,6 +24,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.config import get_config
 from app.core.logging import get_logger
+from app.core.metrics import get_metrics
 from app.core.process_lock import ProcessFileLock, try_acquire
 from app.db.models import IngestRadioTransition
 from app.db.retry import is_locked_error
@@ -45,6 +46,9 @@ CHECKPOINT_BUSY_TIMEOUT_MS = 1_000
 CHECKPOINT_LOCK_RETRY_S = 0.1
 CHECKPOINT_MAX_RETRY_S = 25.0
 CHECKPOINT_RECOVERY_HEADROOM_S = 10.0
+RADIO_RESTORE_TIMEOUT_S = 120.0
+# Keep time for watchdog disarm and logger release (up to four 6s ADB commands).
+RESTORE_FINISH_RESERVE_S = 30.0
 LOGGER_QUIESCE_RENEW_INTERVAL_S = 20.0
 LOGGER_QUIESCE_HEADROOM_S = 90.0
 LOGGER_RADIO_RECOVERY_MARGIN_S = 30.0
@@ -124,6 +128,24 @@ def _error_text(error: object) -> str:
 
 
 @dataclass(slots=True)
+class _CheckpointTiming:
+    """Aggregate time across attempts, including the attempt that failed."""
+
+    stage: str = "budget"
+    elapsed: dict[str, float] = field(default_factory=dict)
+
+    @contextlib.contextmanager
+    def measure(self, stage: str) -> Iterator[None]:
+        self.stage = stage
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        try:
+            yield
+        finally:
+            self.elapsed[stage] = self.elapsed.get(stage, 0.0) + (loop.time() - start)
+
+
+@dataclass(slots=True)
 class RadioTransition:
     id: int
     transition_id: str
@@ -153,6 +175,8 @@ class RadioTransition:
     _logger_valid_until: float | None = field(default=None, repr=False)
     _logger_resumed: bool = field(default=False, repr=False)
     _lease_valid_until: float | None = field(default=None, repr=False)
+    _last_lease_commit: float | None = field(default=None, repr=False)
+    _heartbeat_due: float | None = field(default=None, repr=False)
     _restoring_task: asyncio.Task[Any] | None = field(default=None, repr=False)
     _radios_quiet: bool = field(default=False, repr=False)
 
@@ -265,10 +289,15 @@ class RadioTransition:
                 return
 
     async def _heartbeat_loop(self) -> None:
+        loop = asyncio.get_running_loop()
+        self._heartbeat_due = loop.time() + HEARTBEAT_INTERVAL_S
         while not self._closed:
-            await asyncio.sleep(HEARTBEAT_INTERVAL_S)
+            await asyncio.sleep(max(0.0, self._heartbeat_due - loop.time()))
             try:
                 await self.checkpoint()
+                # Let the watchdog and logger checks use the interval. A slow check
+                # should not incur a further ten seconds' delay or overlap the next.
+                self._heartbeat_due = loop.time() + HEARTBEAT_INTERVAL_S
             except Exception as exc:
                 # Signal the transfer's thread-safe cancellation event immediately. The
                 # process fence remains held, so a slow commit/ADB call may finish without
@@ -383,45 +412,96 @@ class RadioTransition:
         cleanup = self._restoring_task is asyncio.current_task() or (
             isinstance(explicit_expiry, datetime) and explicit_expiry <= _now()
         )
-        retry_until = loop.time() + CHECKPOINT_MAX_RETRY_S
+        started = loop.time()
+        prior_expiry = self._lease_valid_until or 0.0
+        prior_commit = self._last_lease_commit
+        heartbeat = self._heartbeat_task is asyncio.current_task()
+        lateness = max(0.0, started - (self._heartbeat_due or started)) if heartbeat else 0.0
+        retry_until = started + CHECKPOINT_MAX_RETRY_S
         if not cleanup:
-            retry_until = min(
-                retry_until, (self._lease_valid_until or 0.0) - CHECKPOINT_RECOVERY_HEADROOM_S
-            )
+            retry_until = min(retry_until, prior_expiry - CHECKPOINT_RECOVERY_HEADROOM_S)
         last_error: Exception | None = None
-        while True:
-            remaining = retry_until - loop.time()
-            if remaining <= 0:
-                error = last_error or RadioTransitionError(
-                    "the proven ingest radio lease has insufficient renewal headroom"
+        attempts = 0
+        timing = _CheckpointTiming()
+        outcome = "cancelled"
+        metrics = get_metrics()
+        try:
+            while True:
+                remaining = retry_until - loop.time()
+                if remaining <= 0:
+                    outcome = "lock_timeout" if last_error else "insufficient_headroom"
+                    error = last_error or RadioTransitionError(
+                        "the proven ingest radio lease has insufficient renewal headroom"
+                    )
+                    if not cleanup:
+                        self._signal_lease_loss(error)
+                    if last_error:
+                        metrics.record_lock_failure()
+                    raise error
+                if attempts:
+                    metrics.record_lock_retry("radio_checkpoint")
+                attempts += 1
+                try:
+                    await self._checkpoint_once(
+                        values, retry_until=retry_until, allow_expired=cleanup, timing=timing
+                    )
+                    outcome = "recovered" if last_error else "committed"
+                    return
+                except Exception as exc:
+                    if not is_locked_error(exc):
+                        if isinstance(exc, TimeoutError):
+                            outcome = "deadline"
+                            if not cleanup:
+                                self._signal_lease_loss(exc)
+                        elif isinstance(exc, RadioTransitionError):
+                            outcome = "ownership_lost"
+                        else:
+                            outcome = "error"
+                        raise
+                    last_error = exc
+                    await asyncio.sleep(
+                        min(CHECKPOINT_LOCK_RETRY_S, max(0, retry_until - loop.time()))
+                    )
+        finally:
+            finished = loop.time()
+            elapsed = finished - started
+            metrics.record_duration("radio_checkpoint", elapsed)
+            if outcome != "committed" or elapsed >= 1.0 or lateness >= 1.0:
+                log.warning(
+                    "ingest radio checkpoint timing",
+                    operation="heartbeat" if heartbeat else "cleanup" if cleanup else "checkpoint",
+                    phase=phase.value if isinstance(phase, TransitionPhase) else None,
+                    outcome=outcome,
+                    attempts=attempts,
+                    stage=timing.stage,
+                    stage_ms={k: round(v * 1000, 1) for k, v in timing.elapsed.items()},
+                    sqlite_code=getattr(
+                        getattr(last_error, "orig", last_error), "sqlite_errorcode", None
+                    ),
+                    elapsed_ms=round(elapsed * 1000, 1),
+                    late_ms=round(lateness * 1000, 1),
+                    since_commit_ms=round((started - prior_commit) * 1000, 1)
+                    if prior_commit is not None
+                    else None,
+                    prior_lease_left_ms=round((prior_expiry - finished) * 1000, 1),
+                    retry_budget_ms=round(max(0.0, retry_until - started) * 1000, 1),
                 )
-                if not cleanup:
-                    self._signal_lease_loss(error)
-                raise error
-            try:
-                await self._checkpoint_once(
-                    values,
-                    retry_until=retry_until,
-                    allow_expired=cleanup,
-                )
-                return
-            except Exception as exc:
-                if isinstance(exc, TimeoutError) and not cleanup:
-                    self._signal_lease_loss(exc)
-                if not is_locked_error(exc):
-                    raise
-                last_error = exc
-                await asyncio.sleep(min(CHECKPOINT_LOCK_RETRY_S, max(0, retry_until - loop.time())))
 
     async def _checkpoint_once(
-        self, values: dict[str, Any], *, retry_until: float, allow_expired: bool
+        self,
+        values: dict[str, Any],
+        *,
+        retry_until: float,
+        allow_expired: bool,
+        timing: _CheckpointTiming,
     ) -> None:
         engine = get_engine()
         loop = asyncio.get_running_loop()
         async with contextlib.AsyncExitStack() as stack:
-            # Pool checkout can itself wait30s; cap it before any SQL is issued.
-            async with asyncio.timeout(max(0, retry_until - loop.time())):
-                connection = await stack.enter_async_context(engine.connect())
+            # Pool checkout can itself wait 30s. Cap it before any SQL is issued.
+            with timing.measure("pool"):
+                async with asyncio.timeout_at(retry_until):
+                    connection = await stack.enter_async_context(engine.connect())
             sqlite = connection.dialect.name == "sqlite"
             previous_timeout = None
             try:
@@ -434,7 +514,8 @@ class RadioTransition:
                     # This scope contains only one UPDATE, never device/filesystem IO.
                     # Take the writer first so successful renewal timestamps cannot be
                     # aged by the lock wait before they are even committed.
-                    await connection.exec_driver_sql("BEGIN IMMEDIATE")
+                    with timing.measure("writer"):
+                        await connection.exec_driver_sql("BEGIN IMMEDIATE")
                 if loop.time() >= retry_until:
                     raise TimeoutError("the proven radio lease checkpoint budget was exhausted")
                 lease_started = asyncio.get_running_loop().time()
@@ -448,14 +529,19 @@ class RadioTransition:
                 )
                 if not allow_expired:
                     statement = statement.where(IngestRadioTransition.lease_expires_at > now)
-                result = await connection.execute(statement.values(**fresh_values))
+                with timing.measure("update"):
+                    async with asyncio.timeout_at(retry_until):
+                        result = await connection.execute(statement.values(**fresh_values))
                 if result.rowcount != 1:
                     error = RadioTransitionError(
                         "the ingest radio lease is no longer owned or expired"
                     )
                     self._signal_lease_loss(error)
                     raise error
-                await connection.commit()
+                with timing.measure("commit"):
+                    async with asyncio.timeout_at(retry_until):
+                        await connection.commit()
+                self._last_lease_commit = loop.time()
                 confirmed_until = lease_started + max(
                     0.0, (fresh_values["lease_expires_at"] - now).total_seconds()
                 )
@@ -470,7 +556,7 @@ class RadioTransition:
             finally:
                 # busy_timeout belongs to the pooled connection, not the transaction.
                 # Restore it before returning this connection to unrelated DB callers.
-                if previous_timeout is not None:
+                if previous_timeout is not None and not connection.invalidated:
                     await connection.exec_driver_sql(f"PRAGMA busy_timeout={previous_timeout}")
 
     async def _row(self) -> IngestRadioTransition:
@@ -754,8 +840,37 @@ class RadioTransition:
             if result.rowcount != 1:
                 self._signal_lease_loss("exceptional restore lost durable ownership")
 
+    def _can_wait_for_hotspot(
+        self, seconds: float, *, restore_deadline: float, logger_pending: bool
+    ) -> bool:
+        """Optional observation can spend only verified time left after recovery reserves."""
+        now = asyncio.get_running_loop().time()
+        finish_by = now + seconds + RESTORE_FINISH_RESERVE_S
+        status = get_status()
+        if (
+            self.lease_lost
+            or self._closed
+            or not self.process_fence.held
+            or status.cancel_event.is_set()
+            or finish_by >= restore_deadline
+            or now + seconds + CHECKPOINT_RECOVERY_HEADROOM_S >= (self._lease_valid_until or 0.0)
+            or (logger_pending and finish_by >= (self._logger_valid_until or 0.0))
+        ):
+            return False
+        remaining = status.radio_recovery_remaining_s()
+        return remaining is not None and remaining > (
+            seconds + radios.WATCHDOG_SLEEP_GUARD_S + radios.WATCHDOG_SERVER_STOP_RESERVE_S
+        )
+
     async def _restore(self, *, error: object | None = None) -> bool:
         """Restore exact baseline, then resume the logger and close the transition."""
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        timings: dict[str, float] = {}
+
+        def observed(stage: str) -> None:
+            timings[stage] = round((loop.time() - started) * 1000, 1)
+
         try:
             row = await self._row()
         except RadioTransitionError:
@@ -774,6 +889,8 @@ class RadioTransition:
             bluetooth_ok = await self.controller.restore_bluetooth(row.bluetooth_before)
             if not bluetooth_ok:
                 bluetooth_ok = await self._unit_already_verified("bluetooth")
+            if bluetooth_ok:
+                observed("bluetooth")
             await self.checkpoint(bluetooth_restore_verified=bluetooth_ok)
             if not bluetooth_ok:
                 errors.append("Bluetooth baseline restoration could not be verified")
@@ -790,14 +907,29 @@ class RadioTransition:
                 if plan is not None:
                     hotspot_restore_mode = plan.mode
                     hotspot_config = plan.config
+
+            def can_wait(seconds: float) -> bool:
+                return (
+                    radio_ok
+                    and error is None
+                    and self._can_wait_for_hotspot(
+                        seconds,
+                        restore_deadline=started + RADIO_RESTORE_TIMEOUT_S,
+                        logger_pending=bool(row.logger_request_id),
+                    )
+                )
+
             hotspot_ok = await self.controller.restore_hotspot(
                 row.hotspot_before,
                 hotspot_config,
                 hotspot_restore_mode,
                 expected_interface=row.hotspot_interface,
+                can_wait=can_wait,
             )
             if not hotspot_ok:
                 hotspot_ok = await self._unit_already_verified("hotspot")
+            if hotspot_ok:
+                observed("hotspot")
             await self.checkpoint(hotspot_restore_verified=hotspot_ok)
             if not hotspot_ok:
                 errors.append("hotspot baseline restoration could not be verified")
@@ -805,6 +937,8 @@ class RadioTransition:
 
         if radio_ok and (row.bluetooth_disable_attempted or row.hotspot_disable_attempted):
             watchdog_ok = await self.controller.stand_down_watchdog()
+            if watchdog_ok:
+                observed("watchdog_disarmed")
             if not watchdog_ok:
                 errors.append("radio watchdog could not be safely disarmed")
                 radio_ok = False
@@ -821,6 +955,7 @@ class RadioTransition:
                         self.address, self.logger_status_path or ""
                     )
                     if resume_ok:
+                        observed("logger_resumed")
                         self._logger_resumed = True
                         self._logger_request_id = None
                         self._logger_renew_after = None
@@ -832,6 +967,13 @@ class RadioTransition:
                 resume_ok = False
                 errors.append("OBD logger remains quiesced until radios are restored")
 
+        log.info(
+            "ingest radio recovery verification",
+            confirmed_at_ms=timings,
+            elapsed_ms=round((loop.time() - started) * 1000, 1),
+            radios_verified=radio_ok,
+            logger_verified=resume_ok if row.logger_request_id else None,
+        )
         if radio_ok and resume_ok:
             if row.hotspot_restore_ref is None and self._untracked_capsule_ref is not None:
                 await self.checkpoint(hotspot_restore_ref=self._untracked_capsule_ref)
@@ -1076,6 +1218,7 @@ async def begin(
         lease_loss_callback=lease_loss_callback,
         stop_on_ignition=stop_on_ignition,
         _lease_valid_until=lease_started + LEASE_TTL_S,
+        _last_lease_commit=asyncio.get_running_loop().time(),
     )
     transition.start_heartbeat()
     return transition
@@ -1299,6 +1442,7 @@ async def _adopt_expired(
         watchdog_deadline_s=120,
         process_fence=process_fence,
         _lease_valid_until=lease_started + LEASE_TTL_S,
+        _last_lease_commit=asyncio.get_running_loop().time(),
     )
     transition.start_heartbeat()
     return transition

@@ -21,7 +21,7 @@ from app.core import roles, shared_state
 from app.core.backup_priority import backup_priority_active
 from app.core.logging import get_logger, prune_logs
 from app.core.settings_service import get_settings_service
-from app.db.session import session_scope
+from app.db.session import session_scope, writer_context
 from app.journeys.builder import JourneyBuilder
 from app.journeys.revalidation import revalidate_motion
 from app.pipeline.plate_repair import queue_plate_repairs
@@ -50,6 +50,20 @@ _POST_PROCESS_IDLE_QUEUE_LIMIT = 512
 _SETTLING_SCAN_LIMIT = 3
 _SETTLING_SCAN_MIN_DELAY_S = 30.0
 _INGEST_SCAN_DEBOUNCE_S = 2.0
+
+# Keep the original due time and coalesce further requests while the sender
+# owns the share. A long, continuously refreshed beacon still yields one pass.
+_MAX_BACKUP_DEFERRAL_S = 30 * 60.0
+_BACKGROUND_WRITERS = frozenset(
+    {
+        "scan",
+        "db-maintenance",
+        "prune-logs",
+        "plate-revalidation",
+        "journey-motion-revalidation",
+        "telemetry-ocr-review",
+    }
+)
 
 # Two observations of the same committed map revision filter out bursts of writes.
 # Bound speculative work when a long processing queue keeps publishing new clips.
@@ -102,6 +116,7 @@ class Scheduler:
         self._observed_map_revision: bytes | None = None
         self._finished_map_revision: bytes | None = None
         self._next_map_warm_at = 0.0
+        self._backup_deferred: dict[str, float] = {}
 
     async def start(self) -> None:
         if self._running:
@@ -205,6 +220,15 @@ class Scheduler:
             self._task = None
         log.info("scheduler stopped")
 
+    def _defer_for_backup(self, name: str, now: float) -> bool:
+        """Leave due work queued. No polling of the database or busy retry tasks."""
+        if backup_priority_active():
+            start = self._backup_deferred.setdefault(name, now)
+            if now - start < _MAX_BACKUP_DEFERRAL_S:
+                return True
+        self._backup_deferred.pop(name, None)
+        return False
+
     async def _loop(self) -> None:
         while self._running:
             now = time.monotonic()
@@ -212,8 +236,16 @@ class Scheduler:
                 if now < task.next_run:
                     continue
                 try:
+                    # Check before the interval is advanced, so a due task runs on
+                    # the first tick after a backup. Never postpone retention or
+                    # stale-job reclamation. Manual commands bypass this loop.
+                    if task.name in _BACKGROUND_WRITERS and self._defer_for_backup(
+                        task.name, time.monotonic()
+                    ):
+                        continue
                     if await task.enabled():
-                        await task.run()
+                        with writer_context(task.name):
+                            await task.run()
                         task.runs += 1
                         task.last_error = None
                 except asyncio.CancelledError:
@@ -223,11 +255,8 @@ class Scheduler:
                     task.last_error = f"{type(exc).__name__}: {exc}"
                     log.warning("scheduled task failed", task=task.name, error=str(exc))
                 finally:
-                    try:
-                        interval = max(task.minimum_interval_s, await task.interval_s())
-                    except Exception:
-                        interval = 300.0
-                    task.next_run = time.monotonic() + interval
+                    if task.name not in self._backup_deferred:
+                        await self._reschedule(task)
 
             # This independent deadline survives the TaskState.finally assignment above,
             # including manual scans requested while another scheduled task was running.
@@ -250,6 +279,13 @@ class Scheduler:
                 log.warning("post-processing static cleanup failed", error=str(exc))
 
             await asyncio.sleep(1.0)
+
+    async def _reschedule(self, task: TaskState) -> None:
+        try:
+            interval = max(task.minimum_interval_s, await task.interval_s())
+        except Exception:
+            interval = 300.0
+        task.next_run = time.monotonic() + interval
 
     # -- tasks -------------------------------------------------------------------------
 
@@ -320,6 +356,8 @@ class Scheduler:
         moment = time.monotonic() if now is None else now
         if self._ingest_scan_due_at is None or moment < self._ingest_scan_due_at:
             return False
+        if self._defer_for_backup("ingest-scan", moment):
+            return False
         # Consume before awaiting settings/the scan so a failure cannot retry every tick.
         self._ingest_scan_due_at = None
         if not await get_settings_service().scan_enabled():
@@ -332,10 +370,18 @@ class Scheduler:
     ) -> ScanSummary:
         ingest_generation = self._ingest_scan_generation
         summary = await self._scanner.scan(trigger=trigger)
+        # A manual walk or a due ingestion pass can cover a deferred scheduled
+        # scan. Never clear newer arrivals published during this walk.
+        if self._backup_deferred.pop("scan", None) is not None:
+            for task in self._tasks:
+                if task.name == "scan":
+                    await self._reschedule(task)
+        self._backup_deferred.pop("settling-scan", None)
         if ingest_generation == self._ingest_scan_generation:
             # A scheduled/manual scan can already cover a pending batch. A notification
             # arriving during the walk gets a newer generation and keeps its own deadline.
             self._ingest_scan_due_at = None
+            self._backup_deferred.pop("ingest-scan", None)
         earlier_due = None
         if generation is None:
             # A real scheduled/manual scan starts a new bounded chain. Register before
@@ -360,7 +406,8 @@ class Scheduler:
             async with session_scope() as session:
                 summary.queued = await queue_unprocessed(session)
 
-        await self._post_scan_maintenance(summary)
+        with writer_context("post-scan-maintenance", summary.scan_run_id):
+            await self._post_scan_maintenance(summary)
         return summary
 
     async def _schedule_settling_scan(
@@ -392,6 +439,8 @@ class Scheduler:
         moment = time.monotonic() if now is None else now
         due = self._settling_scan_due_at
         if due is None or moment < due:
+            return False
+        if self._defer_for_backup("settling-scan", moment):
             return False
         generation = self._settling_scan_generation
         settings = get_settings_service()
@@ -533,6 +582,8 @@ class Scheduler:
         due = self._post_process_idle_due_at
         if due is None or moment < due or not self._pending_idle_recordings:
             return False
+        if self._defer_for_backup("post-process-idle", moment):
+            return False
 
         recording_ids = tuple(sorted(self._pending_idle_recordings))[:_POST_PROCESS_IDLE_BATCH_SIZE]
         self._pending_idle_recordings.difference_update(recording_ids)
@@ -594,6 +645,7 @@ class Scheduler:
         self._pending_idle_recordings.update(recording_ids[:room])
 
     def _idle_cleanup_finished(self) -> None:
+        self._backup_deferred.pop("post-process-idle", None)
         self._last_idle_cleanup_at = time.monotonic()
         if not self._pending_idle_recordings:
             self._post_process_idle_due_at = None
@@ -650,6 +702,11 @@ class Scheduler:
     def describe(self) -> list[dict[str, object]]:
         descriptions = [task.as_dict() for task in self._tasks]
         for item in descriptions:
+            name = str(item["name"])
+            if name in self._backup_deferred or (
+                name == "scan" and {"ingest-scan", "settling-scan"} & self._backup_deferred.keys()
+            ):
+                item["deferred_for_backup"] = True
             if item["name"] == "telemetry-ocr-review":
                 item["recordings_checked_since_start"] = self._telemetry_review_count
             deadlines = [

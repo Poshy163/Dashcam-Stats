@@ -21,9 +21,12 @@ import type {
   OBDBundle,
 } from '@/lib/api'
 import { formatBytes, formatDateTime, formatDuration, formatRelative } from '@/lib/format'
-import { backupHold, backupIdleLabel, backupRecoveryNotice, loggerRecoveryEvidence, radioQuietingNotice, unverifiedRadioRestores } from '@/lib/backupPresentation'
+import {
+  backupHold, backupIdleLabel, backupRecoveryNotice, loggerRecoveryEvidence, onlyRecoveryWarning,
+  radioQuietingNotice, savedBeforeRecovery, unverifiedRadioRestores, verifiedAfterTransfer,
+} from '@/lib/backupPresentation'
 import { loggerEvidenceFreshness } from '@/lib/obdLoggerPresentation'
-import { lastAttemptProblem, recoveryVerified } from '@/lib/operationalStatus'
+import { lastAttemptProblem } from '@/lib/operationalStatus'
 import { sleepStatusRefetchInterval, useSleepCountdown } from '@/lib/useSleepCountdown'
 
 /** How the state reads to a person, and how alarming it should look. */
@@ -45,7 +48,7 @@ function backupRunLabel(run: IngestRun) {
     case 'ignition_on': return 'Stopped for ignition'
     case 'unit_reboot': return 'Head unit restart detected'
     case 'radio_safety': return 'Radio safety stop'
-    case 'radio_recovery': return 'Recovery pending at finish'
+    case 'radio_recovery': return savedBeforeRecovery(run) ? 'Footage saved' : 'Recovery pending at finish'
     case 'failure': return run.state === 'partial' ? 'Partly saved before failure' : 'Failed'
   }
   if (run.state === 'ok' && (run.accounting?.footageRemainingFiles || run.accounting?.activeSkipped || run.accounting?.obdInventoryClear === false)) return 'Batch saved'
@@ -210,14 +213,14 @@ function radioSummary(status: IngestRadioStatus): {
       return {
         title: 'Bluetooth and the hotspot are back on',
         detail: transition.unitSleepReportedAt
-          ? 'The dashcam switched them back on and confirmed it from the car in the seconds before it went to sleep. Nothing is outstanding.'
-          : 'The dashcam switched them back on and confirmed it from the car. Nothing is outstanding.',
+          ? 'The dashcam confirmed radio restoration just before sleeping.'
+          : 'The dashcam confirmed radio restoration.',
         tone: 'ok',
       }
     }
     return {
       title: 'Bluetooth and the hotspot are back on',
-      detail: 'Everything the last backup switched off was switched back on and checked.',
+      detail: 'The latest radio check confirmed restoration.',
       tone: 'ok',
     }
   }
@@ -407,15 +410,22 @@ export default function Backup() {
   const stopping = running && (data?.cancellationRequested === true || cancel.isPending)
   const loggerFreshness = loggerEvidenceFreshness(obdStatus.data?.logger?.updatedAtUtc, status.isError ? undefined : data?.unitOnline)
   const transition = radioStatus.data?.transition
-  const restored = radioStatus.isSuccess && recoveryVerified(transition)
+  const latest = recent.data?.items[0]
+  const saved = recent.isSuccess && savedBeforeRecovery(latest) && data?.lastStopReason === 'radio_recovery' &&
+    data.lastRadioRecoveryPending && onlyRecoveryWarning(data.lastError) && !(data.backlogKnown && data.backlogFiles > 0)
+  const restored = !running && recent.isSuccess && radioStatus.isSuccess && verifiedAfterTransfer(latest, transition)
+  const recoveryNote = restored
+    ? `${transition?.obdLogger.resumeVerified ? 'Radios and OBD logger' : 'Radios'} verified after the transfer at ${formatDateTime(transition?.completedAt)}.`
+    : 'No later confirmation for this transfer.'
+  const recoveryAtFinish = 'Radio recovery was pending at finish.'
   const lastInventory = recent.data?.items.find(run => run.accounting?.lastInventoryAt && run.accounting.footageRemainingFiles != null)?.accounting
   const offlineInventory = data && !data.unitOnline && !data.backlogKnown && lastInventory?.lastInventoryAt ? lastInventory : null
   const lastSaved = recent.data?.items.find(run => run.finishedAt && (run.accounting?.footageSavedFiles ?? 0) > 0)
-  const lastComplete = recent.data?.items.find(run => run.finishedAt && run.state === 'ok' &&
+  const lastComplete = recent.data?.items.find(run => run.finishedAt &&
     run.accounting?.footageRemainingFiles === 0 && run.accounting.footageSavedFiles > 0 &&
     !run.accounting.activeSkipped && run.accounting.obdInventoryClear !== false &&
-    !run.accounting.stopReason && !run.accounting.radioRecoveryPending && !run.accounting.obdFailed)
-  const latest = recent.data?.items[0]
+    (savedBeforeRecovery(run) || (run.state === 'ok' && !run.accounting.stopReason &&
+      !run.accounting.radioRecoveryPending && !run.accounting.obdFailed)))
   const recovery = backupRecoveryNotice(transition)
   const restoreOriginalState = transition && unverifiedRadioRestores(transition).some((name) =>
     !transition[name].disableAttempted || transition[name].baseline !== 'on')
@@ -455,7 +465,9 @@ export default function Backup() {
             ? { label: idleLabel, tone: idleLabel === 'Up to date' ? 'ok' as const : 'default' as const }
             : running
               ? { label: data.phase === 'idle' ? 'Preparing backup' : PHASES[data.phase], tone: 'busy' as const }
-              : STATES[data.state] ?? STATES.idle
+              : data.state === 'partial' && saved
+                ? { label: 'Footage saved', tone: restored ? 'ok' as const : 'warn' as const }
+                : STATES[data.state] ?? STATES.idle
           : { label: 'Checking', tone: 'busy' as const }
   const analysisDeadline = data?.analysisWaitUntilUtc && Number.isFinite(Date.parse(data.analysisWaitUntilUtc))
     ? formatDateTime(data.analysisWaitUntilUtc) : null
@@ -484,7 +496,7 @@ export default function Backup() {
         ? data.phase === 'analysing'
           ? `${analysisHint}${analysisDeadline ? ` Analysis cutoff: ${analysisDeadline}.` : ''}`
           : PHASES[data.phase]
-        : undefined)
+        : data?.state === 'partial' && saved ? recoveryNote : undefined)
   const backlogKnown = data?.backlogKnown === true
   const freeHint = data?.destinationFreeBytes != null ? ` · ${formatBytes(data.destinationFreeBytes)} free on the server` : ''
   const backlogHint = backlogKnown && data
@@ -862,7 +874,7 @@ export default function Backup() {
             </div>
           )}
           {latest.accounting?.radioRecoveryPending && (
-            <div>Radio recovery was pending when this transfer ended. {restored && 'The latest radio status confirms restoration.'}</div>
+            <div>{recoveryAtFinish} {recoveryNote}</div>
           )}
           <div className="text-xs text-content-muted">
             Last successful footage transfer with no eligible files remaining · {lastComplete
@@ -943,7 +955,10 @@ export default function Backup() {
         </div>
       )}
 
-      {data?.lastError && !running && !data.wifiBandHold && !(data.spaceHold && hold) && lastAttemptProblem(data, restored) && (
+      {data?.lastError && !running && !data.wifiBandHold && !(data.spaceHold && hold) &&
+        !(saved && (data.state === 'partial' || data.state === 'offline')) &&
+        lastAttemptProblem(data, restored && data.lastStopReason === latest?.accounting?.stopReason &&
+          (data.lastStopReason !== 'radio_recovery' || onlyRecoveryWarning(data.lastError))) && (
         <div className="card mb-6 px-5 py-4 text-sm">
           <div className="font-medium text-state-warn">Last attempt reported a problem</div>
           <div className="mt-1 break-words text-content-muted">{data.lastError}</div>
@@ -1319,16 +1334,15 @@ export default function Backup() {
                     <div className="text-xs text-content-muted">Finished {formatDateTime(run.finishedAt)}</div>
                   </td>
                   <td className="px-4 py-3">
-                    <span className={run.state === 'ok' ? 'text-state-ok' : 'text-state-warn'}>
+                    <span className={run.state === 'ok' || savedBeforeRecovery(run) ? 'text-state-ok' : 'text-state-warn'}>
                       {backupRunLabel(run)}
                     </span>
                     {run.accounting?.radioRecoveryPending && (
                       <div className="text-xs text-content-muted">
-                        Radio restoration was pending at finish.
-                        {restored && run.id === latest?.id && ' Latest status confirms restoration.'}
+                        {recoveryAtFinish} {run.id === latest?.id && recoveryNote}
                       </div>
                     )}
-                    {run.error && (
+                    {run.error && !savedBeforeRecovery(run) && (
                       <div className="mt-0.5 max-w-md text-xs text-content-faint">At finish · {run.error}</div>
                     )}
                   </td>

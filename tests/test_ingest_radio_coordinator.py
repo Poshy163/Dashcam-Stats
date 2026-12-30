@@ -388,6 +388,7 @@ class FakeController:
         restore_mode=None,
         *,
         expected_interface=None,
+        can_wait=None,
     ) -> bool:
         self.calls.append(f"hotspot:{baseline}")
         if baseline == "on":
@@ -495,6 +496,48 @@ async def test_fresh_controller_visit_still_refuses_explicit_cancellation(
             await transition.capture_and_quiet()
         transition.controller.capture.assert_not_called()
         assert not any("disable" in call for call in transition.controller.calls)
+    finally:
+        await transition.close()
+
+
+async def test_optional_hotspot_verification_respects_all_reserves(
+    db_session, fake_controller, monkeypatch
+):
+    from app.ingest.status import IngestStatus
+
+    transition = await radio_coordinator.begin(
+        trigger="manual",
+        address="unit:5555",
+        logger_status=None,
+        logger_status_path="/safe/status.json",
+        watchdog_deadline_s=120,
+    )
+    now = asyncio.get_running_loop().time()
+    transition._logger_valid_until = now + 180
+    remaining = None
+    monkeypatch.setattr(IngestStatus, "radio_recovery_remaining_s", lambda _: remaining)
+
+    def allowed(deadline=120):
+        return transition._can_wait_for_hotspot(
+            10.0, restore_deadline=now + deadline, logger_pending=True
+        )
+
+    try:
+        assert not allowed()
+        remaining = 85
+        assert not allowed()
+        remaining = 180
+        assert allowed()
+        assert not allowed(deadline=40)
+        transition._logger_valid_until = now + 40
+        assert not allowed()
+        transition._logger_valid_until = now + 180
+        transition._lease_valid_until = now + 20
+        assert not allowed()
+        transition._lease_valid_until = now + 45
+        assert allowed()
+        transition._signal_lease_loss("lost")
+        assert not allowed()
     finally:
         await transition.close()
 

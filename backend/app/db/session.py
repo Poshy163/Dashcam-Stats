@@ -21,6 +21,7 @@ import threading
 import time
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import IO, Any
 
@@ -37,7 +38,9 @@ from sqlalchemy.ext.asyncio import (
 from sqlalchemy.pool import StaticPool
 
 from app.config import get_config
+from app.core import roles
 from app.core.logging import get_logger
+from app.core.metrics import get_metrics
 from app.db.seed import seed_defaults
 
 logger = get_logger(__name__)
@@ -100,6 +103,65 @@ def _apply_sqlite_pragmas(dbapi_connection: Any, _record: Any) -> None:
     # single atomic UPDATE rather than a SELECT followed by an UPDATE.
 
 
+_writer_context: ContextVar[tuple[str, int | None] | None] = ContextVar(
+    "writer_context", default=None
+)
+
+
+@contextmanager
+def writer_context(operation: str, scan_id: int | None = None) -> Iterator[None]:
+    """Provide a bounded task label, never a file name, path or SQL parameter."""
+    token = _writer_context.set((operation, scan_id))
+    try:
+        yield
+    finally:
+        _writer_context.reset(token)
+
+
+def _writer_started(conn, cursor, statement, parameters, context, executemany) -> None:
+    """Observe successful writes only. Never attribute busy wait to a writer."""
+    if getattr(conn, "_dashcam_writer", None) is not None:
+        return
+    if not (context.isinsert or context.isupdate or context.isdelete):
+        prefix = statement[:64].lstrip().upper()
+        if not prefix.startswith(
+            ("INSERT ", "UPDATE ", "DELETE ", "REPLACE ", "BEGIN IMMEDIATE", "BEGIN EXCLUSIVE")
+        ):
+            return
+    # Store on this SQLAlchemy Connection, never the pooled DBAPI connection.
+    # A rollback or disconnect must not taint the next checkout.
+    source = _writer_context.get()
+    if source is None:
+        task = asyncio.current_task()
+        code = getattr(task.get_coro(), "cr_code", None) if task else None
+        source = (getattr(code, "co_qualname", "other"), None)
+    conn._dashcam_writer = (time.perf_counter(), *source)
+
+
+def _writer_finished(conn) -> None:
+    """Lower bound from first successful write to start of commit or rollback."""
+    started = getattr(conn, "_dashcam_writer", None)
+    if started is None:
+        return
+    conn._dashcam_writer = None
+    elapsed = time.perf_counter() - started[0]
+    get_metrics().record_duration("sqlite_writer", elapsed)
+    if elapsed >= 2.0:
+        logger.warning(
+            "slow SQLite write transaction",
+            role=roles.role(),
+            task=started[1],
+            scan_id=started[2],
+            elapsed_ms=round(elapsed * 1000),
+        )
+
+
+def _instrument_sqlite_writers(engine) -> None:
+    event.listen(engine, "after_cursor_execute", _writer_started)
+    event.listen(engine, "commit", _writer_finished)
+    event.listen(engine, "rollback", _writer_finished)
+
+
 def _build_engine() -> AsyncEngine:
     url = make_url(get_config().sqlalchemy_url)
     kwargs: dict[str, Any] = {"echo": False}
@@ -132,6 +194,7 @@ def _build_engine() -> AsyncEngine:
     engine = create_async_engine(url, **kwargs)
     if url.get_backend_name() == "sqlite":
         event.listen(engine.sync_engine, "connect", _apply_sqlite_pragmas)
+        _instrument_sqlite_writers(engine.sync_engine)
     return engine
 
 

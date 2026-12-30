@@ -70,6 +70,19 @@ def test_property_rewrite_cannot_invent_or_extend_quieting_budget(power):
     assert not radios.new_quieting_allowed()
 
 
+def test_optional_recovery_budget_is_fresh_and_does_not_change_admission(power):
+    status, now = power
+    status.set_radio_quieting_hold("existing hold")
+    assert status.radio_recovery_remaining_s() is None
+    edge(status, window=120)
+    assert (
+        status.radio_recovery_remaining_s() == 120 - status_module.RADIO_QUIET_OBSERVATION_MARGIN_S
+    )
+    now[0] += status_module.UNIT_OBSERVATION_TTL_S + 1
+    assert status.radio_recovery_remaining_s() is None
+    assert status.radio_quieting_hold_reason == "existing hold"
+
+
 def test_quieting_note_is_only_shown_for_active_online_run_and_clears_next_run(power):
     status, _now = power
     status.observe_unit_runtime(adb.RuntimeObservation(BOOT, 100, "off", 1200))

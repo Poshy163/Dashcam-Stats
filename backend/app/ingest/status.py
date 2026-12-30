@@ -717,6 +717,11 @@ class IngestStatus:
         countdown = self._countdown()
         return countdown.remaining_s, countdown.source, countdown.reason
 
+    def radio_recovery_remaining_s(self) -> float | None:
+        """Fresh awake budget for optional verification, without changing admission."""
+        with self._lock:
+            return self._credible_countdown_remaining()
+
     def radio_quieting_allowed(self) -> bool:
         """Require a fresh, conservatively long-enough estimate before NEW quieting.
 

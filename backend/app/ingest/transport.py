@@ -51,6 +51,8 @@ CONNECT_RETRY_INTERVAL_S = 0.05
 SOCKET_TIMEOUT_S = 30.0
 
 _READ_SIZE = 1 << 20
+# A local tar parsing buffer, independent of the camera's optional RAM relay.
+_TAR_READ_SIZE = 64 * 1024
 
 # Legacy/test callers that do not provide authoritative remote sizes are still bounded.
 # Production footage and OBD callers pass a name -> size mapping, which makes the effective
@@ -101,6 +103,11 @@ class _CountingReader:
         maximum: int,
     ) -> None:
         self._source = source
+        # A full-size buffered read waits for the *next* member when the sender
+        # stalls at a boundary. Consume available bytes right away instead, so a
+        # completely received clip can be published before a timeout. Simple file
+        # adapters without read1 still support the regular read protocol.
+        self._read = getattr(source, "read1", source.read)
         self._on_bytes = on_bytes
         self._cancel = cancel
         self._maximum = maximum
@@ -111,7 +118,7 @@ class _CountingReader:
         if self._cancel is not None and self._cancel.is_set():
             raise TransferCancelled("the transfer was cancelled")
         try:
-            chunk = self._source.read(_READ_SIZE if size is None or size < 0 else size)
+            chunk = self._read(_READ_SIZE if size is None or size < 0 else size)
         except OSError:
             # Record the failing side. A timeout writing an NFS destination must not
             # be mistaken for a timeout receiving bytes from the head unit.
@@ -207,7 +214,7 @@ def receive(
             reader = _CountingReader(stream, on_bytes, cancel, raw_stream_limit)
             # ``r|`` is the streaming reader: it never seeks, which is the only thing that
             # works over a socket.
-            with tarfile.open(fileobj=reader, mode="r|") as archive:
+            with tarfile.open(fileobj=reader, mode="r|", bufsize=_TAR_READ_SIZE) as archive:
                 seen: set[str] = set()
                 copied_bytes = 0
                 for member in archive:
