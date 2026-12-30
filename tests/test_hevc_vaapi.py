@@ -1,5 +1,6 @@
 """Exercise the archive's GPU boundary without requiring a GPU in CI."""
 
+import hashlib
 from dataclasses import replace
 from pathlib import Path
 from typing import BinaryIO
@@ -31,6 +32,7 @@ def files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     return source, tmp_path / "candidate.partial"
 
 
+@pytest.mark.parametrize("low_power", [False, True])
 @pytest.mark.parametrize("high_effort", [False, True])
 @pytest.mark.parametrize(
     ("video", "levels"),
@@ -41,7 +43,7 @@ def files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     ],
 )
 def test_gpu_preserves_range_stream_order_and_timing(
-    files, monkeypatch, video, levels, high_effort
+    files, monkeypatch, video, levels, high_effort, low_power
 ):
     source, target = files
     calls = []
@@ -56,6 +58,10 @@ def test_gpu_preserves_range_stream_order_and_timing(
         assert args.index("-vaapi_device") < args.index("-i")
         assert "-copyts" in args and "-hwaccel" not in args and "-crf" not in args
         assert args[-1] == "pipe:1"
+        if low_power:
+            assert args[args.index("-low_power") + 1] == "1"
+        else:
+            assert "-low_power" not in args
         retry = ["-compression_level", "1", "-bf", "3", "-b_depth", "2"]
         if high_effort:
             gop = args.index("-g")
@@ -88,10 +94,17 @@ def test_gpu_preserves_range_stream_order_and_timing(
     monkeypatch.setattr(codec, "_inspect", inspect)
     monkeypatch.setattr(codec, "_quality", verify)
     report = codec.transcode(
-        source, target, vaapi_device=DEVICE, qp=26, run_gpu=encode, high_effort=high_effort
+        source,
+        target,
+        vaapi_device=DEVICE,
+        qp=26,
+        run_gpu=encode,
+        high_effort=high_effort,
+        low_power=low_power,
     )
     assert calls == ["source", "encode", "candidate", "verify"]
     assert report.ssim == 0.98 and report.savings == 0.5
+    assert report.verified_digest == (hashlib.sha256(b"h" * 940).hexdigest() if low_power else None)
     assert source.read_bytes() == ORIGINAL
     assert target.read_bytes() == b"h" * 940
 
@@ -100,6 +113,27 @@ def test_device_cannot_bypass_gpu_gate(files):
     with pytest.raises(ValueError, match="gated runner"):
         codec.transcode(*files, vaapi_device=DEVICE)
     assert not files[1].exists()
+
+
+def test_low_power_verification_rejects_changes_under_the_open_descriptor(files, monkeypatch):
+    source, target = files
+    before = _probe(pix_fmt="yuv420p")
+    monkeypatch.setattr(codec, "_inspect", lambda *args, **kwargs: before)
+
+    def changed(*args):
+        with target.open("ab") as other:
+            other.write(b"changed")
+        return 0.99
+
+    monkeypatch.setattr(codec, "_quality", changed)
+    with pytest.raises(RuntimeError, match="source_or_target_changed"):
+        codec.transcode(
+            *files,
+            vaapi_device=DEVICE,
+            low_power=True,
+            run_gpu=lambda args, stream: stream.write(b"h" * 940),
+        )
+    assert source.read_bytes() == ORIGINAL and not target.exists()
 
 
 @pytest.mark.parametrize(

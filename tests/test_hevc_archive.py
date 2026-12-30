@@ -2,6 +2,7 @@
 
 import asyncio
 import threading
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -447,3 +448,234 @@ async def test_intel_yields_and_retries_original(source, intel_worker, monkeypat
     monkeypatch.setattr(archive, "transcode", original)
     assert await tick()
     assert src.read_bytes() == AFTER
+
+
+@pytest.fixture
+async def pair(source, intel_worker, monkeypatch):
+    first, rid = source
+    second = first.with_name(first.name.replace("camera_0.ts", "camera_1.ts"))
+    second.write_bytes(BEFORE)
+    size, mtime = store.identity(second)
+    async with session_scope() as session:
+        rear = Recording(
+            filename=second.name,
+            rel_path=second.name,
+            state=RecordingState.COMPLETED,
+            metadata_state=StageState.DONE,
+            telemetry_state=StageState.DONE,
+            detection_state=StageState.DONE,
+            plate_state=StageState.DONE,
+            video_codec="h264",
+            processed_at=utcnow(),
+            fingerprint=await fingerprint_file(second),
+            size_bytes=size,
+            mtime_ns=mtime,
+            fingerprint_size_bytes=size,
+            fingerprint_mtime_ns=mtime,
+        )
+        session.add(rear)
+        await session.flush()
+        second_id = rear.id
+    monkeypatch.setattr(archive, "_pair_retry_at", 0)
+    return [(first, rid), (second, second_id)]
+
+
+async def test_parallel_archive_has_two_distinct_intents_and_one_shared_timer(pair, monkeypatch):
+    original = archive.transcode
+    ready = threading.Barrier(2, timeout=10)
+    release = threading.Event()
+    calls = {}
+
+    def encode(path, target, **kwargs):
+        calls[path] = (target, kwargs["qp"])
+        assert kwargs["low_power"] and kwargs["high_effort"]
+        ready.wait()
+        assert release.wait(timeout=10)
+        return original(path, target, **kwargs)
+
+    monkeypatch.setattr(archive, "transcode", encode)
+    task = asyncio.create_task(tick())
+    try:
+        async with asyncio.timeout(12):
+            while len(calls) != 2 and not task.done():
+                await asyncio.sleep(0.02)
+        assert len(calls) == 2
+        status = await get_status()
+        assert status["running"] == 2 and status["eligible"] == 0 and status["parallel_active"]
+        assert status["eta_parallel"] and status["eta_seconds"] is None
+        assert len({v[0] for v in calls.values()}) == 2
+        assert [calls[path][1] for path, _ in pair] == [28, 27]
+    finally:
+        release.set()
+        await task
+    status = await get_status()
+    assert status["parallel_completed"] == 2 and status["parallel_fallbacks"] == 0
+    assert status["eta_batches"] == 1 and status["eta_samples"] == 2
+    assert status["intel_completed"] == 2 and not status["parallel_active"]
+    assert all(path.read_bytes() == AFTER for path, _ in pair)
+    async with session_scope() as session:
+        jobs = [await session.get(HevcArchive, rid) for _, rid in pair]
+        for key in ("batch_id", "started_unix_s"):
+            assert jobs[0].evidence[key] == jobs[1].evidence[key]
+        assert jobs[0].evidence["token"] != jobs[1].evidence["token"]
+
+
+@pytest.mark.parametrize(
+    "failure", ["quality", "size_savings", "ffmpeg_failed", "verification_failed", "cpu", "never"]
+)
+async def test_fallback_is_bounded_to_the_failed_clip(pair, monkeypatch, failure):
+    original = archive.transcode
+    front, rear = pair[0][0], pair[1][0]
+    calls = []
+
+    def encode(path, target, **kwargs):
+        calls.append((path, kwargs.get("low_power", False), kwargs.get("vaapi_device")))
+        if path == rear:
+            if failure == "never":
+                raise CodecRejected("size_savings")
+            if failure == "cpu" and kwargs.get("vaapi_device"):
+                raise RuntimeError("ffmpeg_failed")
+            if kwargs.get("low_power"):
+                if failure in ("quality", "size_savings"):
+                    raise CodecRejected(failure)
+                raise RuntimeError(failure)
+            assert front.read_bytes() == AFTER
+        return original(path, target, **kwargs)
+
+    monkeypatch.setattr(archive, "transcode", encode)
+    assert await tick()
+    status = await get_status()
+    assert status["parallel_completed"] == 1 and status["parallel_fallbacks"] == 1
+    assert status["errors"] == 0 and status["eta_batches"] == 1
+    assert front.read_bytes() == AFTER
+    assert rear.read_bytes() == (BEFORE if failure == "never" else AFTER)
+    assert sum(entry[0] == front for entry in calls) == 1
+    assert len(calls) == (4 if failure in ("never", "cpu") else 3)
+    if failure == "cpu":
+        assert status["intel_completed"] == 1 and calls[-1][2] is None
+    if failure == "ffmpeg_failed":
+        assert archive._pair_retry_at > 0 and archive._intel_device()
+    assert not await tick()
+
+
+@pytest.mark.parametrize("cause", ["backup", "analysis", "pause", "shutdown", "off"])
+async def test_parallel_preemption_drains_both_threads(pair, monkeypatch, cause):
+    began, ended = set(), set()
+    ready = threading.Barrier(2, timeout=10)
+
+    def encode(path, target, **kwargs):
+        target.write_bytes(AFTER)
+        began.add(path)
+        ready.wait()
+        try:
+            for _ in range(500):
+                if kwargs["cancel"]():
+                    raise RuntimeError("cancelled")
+                threading.Event().wait(0.01)
+            raise AssertionError("encoder did not yield")
+        finally:
+            ended.add(path)
+
+    monkeypatch.setattr(archive, "transcode", encode)
+    task = asyncio.create_task(tick())
+    try:
+        async with asyncio.timeout(10):
+            while len(began) < 2 and not task.done():
+                await asyncio.sleep(0.02)
+        assert len(began) == 2
+        if cause == "analysis":
+            async with session_scope() as session:
+                session.add(ProcessingJob(recording_id=pair[0][1]))
+        elif cause == "backup":
+            monkeypatch.setattr(archive, "_transfers_active", lambda: True)
+        elif cause == "pause":
+            monkeypatch.setattr(archive.queue, "is_paused", lambda: True)
+        elif cause == "off":
+            await get_settings_service().set("storage.hevc_parallel", False)
+        if cause == "shutdown":
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert await tick()
+            assert await tick()
+        else:
+            assert not await asyncio.wait_for(task, timeout=8)
+        assert ended == began
+        assert not archive.intel_media_lock().locked()
+        assert all(path.read_bytes() == BEFORE for path, _ in pair)
+        assert not list(pair[0][0].parent.glob("*.partial"))
+        status = await get_status()
+        assert status["running"] == status["completed"] == status["errors"] == 0
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_opt_out_runs_only_one_intel_clip(pair):
+    await get_settings_service().set("storage.hevc_parallel", False)
+    assert await tick()
+    status = await get_status()
+    assert status["intel_completed"] == status["eligible"] == 1
+    assert not status["parallel_completed"] and not status["eta_parallel"]
+
+
+async def test_modified_verified_candidate_never_replaces_original(pair, monkeypatch):
+    original = archive.transcode
+    first = pair[0][0]
+
+    def encode(path, target, **kwargs):
+        report = original(path, target, **kwargs)
+        verified = store.digest(target)
+        if path == first:
+            target.write_bytes(b"x" * len(AFTER))
+        return replace(report, verified_digest=verified)
+
+    monkeypatch.setattr(archive, "transcode", encode)
+    assert await tick()
+    assert first.read_bytes() == BEFORE and pair[1][0].read_bytes() == AFTER
+    assert (await get_status())["eligible"] == 1
+    assert not list(first.parent.glob("*.partial"))
+
+
+async def test_temporary_gpu_contention_does_not_promote_pair_to_cpu(pair, monkeypatch):
+    calls = []
+
+    def encode(path, target, **kwargs):
+        calls.append(kwargs.get("low_power"))
+        raise RuntimeError("gpu_unavailable")
+
+    monkeypatch.setattr(archive, "transcode", encode)
+    assert not await tick()
+    assert calls == [True, True]
+    assert (await get_status())["eligible"] == 2
+    assert all(path.read_bytes() == BEFORE for path, _ in pair)
+
+
+async def test_cpu_retry_yields_to_queued_analysis(pair, monkeypatch):
+    entered = threading.Event()
+
+    def encode(path, target, **kwargs):
+        if kwargs.get("vaapi_device"):
+            raise RuntimeError("ffmpeg_failed")
+        entered.set()
+        for _ in range(400):
+            if kwargs["cancel"]():
+                raise RuntimeError("cancelled")
+            threading.Event().wait(0.02)
+        raise AssertionError("CPU fallback blocked analysis")
+
+    monkeypatch.setattr(archive, "transcode", encode)
+    task = asyncio.create_task(tick())
+    try:
+        assert await asyncio.to_thread(entered.wait, 8)
+        async with session_scope() as session:
+            session.add(ProcessingJob(recording_id=pair[0][1]))
+        assert not await asyncio.wait_for(task, timeout=5)
+        status = await get_status()
+        assert status["running"] == status["errors"] == 0
+        assert all(path.read_bytes() == BEFORE for path, _ in pair)
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)

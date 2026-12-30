@@ -903,12 +903,19 @@ export interface HevcArchiveStatus {
   analysisActive: boolean
   eligible: number
   running: number
-  encoder?: 'hevc_vaapi' | 'libx265' | null
+  encoder?: 'hevc_vaapi' | 'libx265' | 'mixed' | null
+  parallelActive?: boolean
+  fallbackActive?: number
   completed: number
   intelCompleted?: number
+  parallelCompleted?: number
+  parallelFallbacks?: number
   etaSeconds?: number | null
   etaSamples?: number
-  etaEncoder?: 'hevc_vaapi' | 'libx265' | null
+  etaBatches?: number
+  etaParallel?: boolean
+  clipsPerHour?: number | null
+  etaEncoder?: 'hevc_vaapi' | 'libx265' | 'mixed' | null
   skipped: number
   errors: number
   savedBytes: number

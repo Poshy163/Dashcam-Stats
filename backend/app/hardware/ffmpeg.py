@@ -23,10 +23,11 @@ import math
 import os
 import shutil
 import tempfile
+import threading
 import time
 import weakref
 from collections import deque
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -392,10 +393,49 @@ def _media_launch_lock() -> asyncio.Lock:
 #: holds it for well under a second; a holder that dies releases it with its descriptor.
 _SHARED_LAUNCH_WAIT_S = 15.0
 _SHARED_LAUNCH_POLL_S = 0.02
+# Unified mode has no separate worker process, but the two synchronous archive
+# threads still need the same startup slot as event-loop media launches.
+_local_launch_lock = threading.Lock()
+_last_launch = 0.0
+
+
+def _try_launch_slot():
+    from app.core import roles
+
+    if not roles.is_split():
+        return _local_launch_lock if _local_launch_lock.acquire(blocking=False) else None
+    from app.core.process_lock import try_acquire
+    from app.core.shared_state import run_dir
+
+    return try_acquire(run_dir() / "media-launch.lock")
+
+
+@contextlib.contextmanager
+def archive_launch_slot(cancel: Callable[[], bool] | None) -> Iterator[None]:
+    """Stagger synchronous probes, SSIM and CPU encoding with async media starts."""
+    deadline = time.monotonic() + _SHARED_LAUNCH_WAIT_S
+    while (held := _try_launch_slot()) is None:
+        if cancel is not None and cancel():
+            raise RuntimeError("cancelled")
+        if time.monotonic() >= deadline:
+            raise RuntimeError("ffmpeg_timeout")
+        time.sleep(_SHARED_LAUNCH_POLL_S)
+    try:
+        # A preceding software decode may have skipped the post-spawn wait.
+        while (remaining := _last_launch + MEDIA_LAUNCH_SETTLE_S - time.monotonic()) > 0:
+            if cancel is not None and cancel():
+                raise RuntimeError("cancelled")
+            time.sleep(min(remaining, _SHARED_LAUNCH_POLL_S))
+        if cancel is not None and cancel():
+            raise RuntimeError("cancelled")
+        yield
+        time.sleep(MEDIA_LAUNCH_SETTLE_S)
+    finally:
+        held.release()
 
 
 @contextlib.asynccontextmanager
-async def _shared_launch_slot():
+async def _shared_launch_slot(cancel: Callable[[], bool] | None = None):
     """The launch slot across processes, when web and worker are separate processes.
 
     The abort is between any two Intel media initialisations on the machine, not within a
@@ -405,20 +445,20 @@ async def _shared_launch_slot():
     """
     from app.core import roles
 
-    if not roles.is_split():
-        yield
-        return
-    from app.core.process_lock import try_acquire
-    from app.core.shared_state import run_dir
-
-    path = run_dir() / "media-launch.lock"
+    split = roles.is_split()
     deadline = time.monotonic() + _SHARED_LAUNCH_WAIT_S
-    held = await asyncio.to_thread(try_acquire, path)
-    while held is None and time.monotonic() < deadline:
+    while True:
+        held = await asyncio.to_thread(_try_launch_slot) if split else _try_launch_slot()
+        if held is not None:
+            break
+        if cancel is not None and cancel():
+            raise RuntimeError("cancelled")
+        if time.monotonic() >= deadline:
+            if cancel is not None:
+                raise RuntimeError("gpu_unavailable")
+            log.warning("launching a media process without the shared launch slot")
+            break
         await asyncio.sleep(_SHARED_LAUNCH_POLL_S)
-        held = await asyncio.to_thread(try_acquire, path)
-    if held is None:
-        log.warning("launching a media process without the shared launch slot")
     try:
         yield
     finally:
@@ -444,11 +484,20 @@ async def _spawn_media(
     Software decode does not touch the driver that aborts, so it pays the spawn ordering
     and skips the wait.
     """
-    async with _media_launch_lock(), _shared_launch_slot():
+    global _last_launch
+    lock = _media_launch_lock()
+    # Let the archive yield even when another launch is still waiting on a
+    # different process. Analysis should never wait for the archive's turn.
+    while cancel is not None and lock.locked():
+        if cancel():
+            raise RuntimeError("cancelled")
+        await asyncio.sleep(_SHARED_LAUNCH_POLL_S)
+    async with lock, _shared_launch_slot(cancel):
         # A backup or analysis request can arrive while waiting for the launch slot.
         if cancel is not None and cancel():
             raise RuntimeError("cancelled")
         proc = await asyncio.create_subprocess_exec(*cmd, **kwargs)
+        _last_launch = time.monotonic()
         if settle:
             # Held past the spawn on purpose: `create_subprocess_exec` returns at exec, and
             # every part that can abort happens after that.
@@ -703,22 +752,81 @@ async def _run_process(
     return proc.returncode or 0, out, err
 
 
+@contextlib.asynccontextmanager
+async def archive_pair_slot():
+    """Exclusively loan Intel media to at most two concurrent archive encoders.
+
+    Hold the gate only from the first encoder launch to the last encoder exit.
+    NAS reads and software verification outside the runner do not own Intel.
+    """
+    gate = intel_media_lock()
+    if (
+        gate.locked()
+        or not gate.gpu_safe()
+        or any(child["gated"] for child in gate.live_children())
+    ):
+        raise RuntimeError("gpu_unavailable")
+    async with contextlib.AsyncExitStack() as lease:
+        opened = True
+        active: set[asyncio.Task[None]] = set()
+
+        async def run_pair(
+            cmd: list[str], stream: BinaryIO, preempt: Callable[[], bool], timeout: float = 1800
+        ) -> None:
+            if preempt():
+                raise RuntimeError("cancelled")
+            if not opened or len(active) >= 2 or not gate.gpu_safe():
+                raise RuntimeError("gpu_unavailable")
+            # A killed child in uninterruptible I/O can outlive its run. Do
+            # not give its place to another encoder until it is actually gone.
+            if sum(bool(c["gated"]) for c in gate.live_children()) > len(active):
+                raise RuntimeError("gpu_unavailable")
+            if not active:
+                if gate.locked():
+                    raise RuntimeError("gpu_unavailable")
+                await lease.enter_async_context(gate)
+            try:
+                if not opened or not gate.gpu_safe():
+                    raise RuntimeError("gpu_unavailable")
+                task = asyncio.create_task(_archive_child(cmd, stream, preempt, timeout))
+                active.add(task)
+                try:
+                    await task
+                finally:
+                    active.discard(task)
+            finally:
+                if not active:
+                    await lease.aclose()
+
+        try:
+            yield run_pair
+        finally:
+            opened = False
+            # A sibling may have raised while gather() still has live work.
+            pending = tuple(active)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+
+
 async def run_archive_encoder(
     cmd: list[str], output: BinaryIO, cancel: Callable[[], bool], timeout: float = 1800
 ) -> None:
     """Borrow the idle Intel media slot and stream directly to the caller's private file."""
     if cancel():
         raise RuntimeError("cancelled")
-    gate = intel_media_lock()
-    # The archive has no reason to queue behind inference or a stuck child.
-    if gate.locked() or any(child["gated"] for child in gate.live_children()):
-        raise RuntimeError("gpu_unavailable")
+    async with archive_pair_slot() as run:
+        await run(cmd, output, cancel, timeout)
+
+
+async def _archive_child(
+    cmd: list[str], output: BinaryIO, cancel: Callable[[], bool], timeout: float
+) -> None:
     try:
-        async with asyncio.timeout(timeout), gate:
+        async with asyncio.timeout(timeout):
             if cancel():
                 raise RuntimeError("cancelled")
-            if not gate.gpu_safe():
-                raise RuntimeError("gpu_unavailable")
             # Error-only logging. Never buffer or disclose diagnostics from the recording.
             with tempfile.TemporaryFile() as errors:
                 proc = await _spawn_media(

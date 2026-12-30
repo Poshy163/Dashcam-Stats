@@ -6,6 +6,7 @@ candidate at the requested path. The source is always opened read-only.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -15,11 +16,12 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from app.hardware.ffmpeg import ffmpeg_path, ffprobe_path
+from app.hardware.ffmpeg import archive_launch_slot, ffmpeg_path, ffprobe_path
 
 Cancel = Callable[[], bool] | None
 _MAX_LOG = 16 * 1024 * 1024
@@ -60,6 +62,7 @@ class CodecReport:
     output_duration_s: float
     width: int
     height: int
+    verified_digest: str | None = None
 
 
 @dataclass(slots=True)
@@ -84,7 +87,8 @@ def _run(argv: list[str], timeout: float, cancel: Cancel, output: BinaryIO | Non
         flags = subprocess.BELOW_NORMAL_PRIORITY_CLASS
     elif nice := shutil.which("nice"):
         argv = [nice, "-n", "10", *argv]
-    with tempfile.TemporaryFile() as log, tempfile.TemporaryFile() as data:
+    with tempfile.TemporaryFile() as log, tempfile.TemporaryFile() as data, ExitStack() as startup:
+        startup.enter_context(archive_launch_slot(cancel))
         with subprocess.Popen(
             argv,
             stdin=subprocess.DEVNULL,
@@ -93,6 +97,9 @@ def _run(argv: list[str], timeout: float, cancel: Cancel, output: BinaryIO | Non
             creationflags=flags,
         ) as process:
             try:
+                # Release the shared startup slot after driver initialisation.
+                # The process cleanup below also covers a cancelled startup.
+                startup.close()
                 deadline = time.monotonic() + timeout
                 while True:
                     _check_cancel(cancel)
@@ -281,6 +288,7 @@ def transcode(
     vaapi_device: str | None = None,
     qp: int = 28,
     high_effort: bool = False,
+    low_power: bool = False,
     run_gpu: Callable[[list[str], BinaryIO], None] | None = None,
 ) -> CodecReport:
     """Write a new HEVC candidate. The caller owns GPU arbitration and child reaping.
@@ -321,6 +329,8 @@ def transcode(
             "-qp",
             str(qp),
         ]
+        if low_power:
+            encoder.extend(["-low_power", "1"])
         if high_effort:
             encoder.extend(["-compression_level", "1", "-bf", "3", "-b_depth", "2"])
         encoder.extend(["-g", "25"])
@@ -378,7 +388,8 @@ def transcode(
     ]
     # Create exclusively and stream to this descriptor so ffmpeg can never overwrite
     # an existing path, including the source or a symlink to it.
-    with target.open("xb") as stream:
+    verify_digest = vaapi_device is not None and low_power
+    with target.open("x+b" if verify_digest else "xb") as stream:
         created = os.fstat(stream.fileno())
         try:
             if vaapi_device is not None and run_gpu is not None:
@@ -389,7 +400,8 @@ def transcode(
                 _run(args, 1800, cancel, stream)
             stream.flush()
             os.fsync(stream.fileno())
-            size = os.fstat(stream.fileno()).st_size
+            written = os.fstat(stream.fileno())
+            size = written.st_size
             savings = (initial.st_size - size) / initial.st_size
             if not size or size >= initial.st_size or savings < min_savings:
                 raise CodecRejected("size_savings")
@@ -398,12 +410,22 @@ def transcode(
             ssim = _quality(source, target, len(before.video_pts), cancel)
             if ssim < min_ssim:
                 raise CodecRejected("quality")
+            verified_digest = None
+            if verify_digest:
+                # Hash the same descriptor the encoder wrote, before staging
+                # can hand the candidate to a different filesystem.
+                stream.seek(0)
+                verified_digest = hashlib.file_digest(stream, "sha256").hexdigest()
             final = source.stat()
+            current = os.fstat(stream.fileno())
             if (
                 not os.path.samestat(initial, final)
                 or initial.st_size != final.st_size
                 or initial.st_mtime_ns != final.st_mtime_ns
-                or not os.path.samestat(created, target.lstat())
+                or not os.path.samestat(current, target.lstat())
+                or current.st_size != written.st_size
+                or current.st_mtime_ns != written.st_mtime_ns
+                or current.st_ctime_ns != written.st_ctime_ns
             ):
                 raise RuntimeError("source_or_target_changed")
             _check_cancel(cancel)
@@ -417,6 +439,7 @@ def transcode(
                 after.duration_s,
                 before.video["width"],
                 before.video["height"],
+                verified_digest=verified_digest,
             )
         except BaseException:
             stream.close()

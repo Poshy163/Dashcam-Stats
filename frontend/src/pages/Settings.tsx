@@ -55,7 +55,9 @@ export default function Settings() {
       setSaved(true)
       setTimeout(() => setSaved(false), 3000)
       client.setQueryData(['settings'], categories)
-      if ('storage.hevc_enabled' in submitted) void client.invalidateQueries({ queryKey: ['retention', 'hevc'] })
+      if (Object.keys(submitted).some(key => key.startsWith('storage.hevc_'))) {
+        void client.invalidateQueries({ queryKey: ['retention', 'hevc'] })
+      }
       void client.invalidateQueries({ queryKey: DISPLAY_SETTINGS_KEY })
       client.invalidateQueries({ queryKey: ['status'] })
       client.invalidateQueries({ queryKey: ['system-hardware'] })
@@ -71,7 +73,7 @@ export default function Settings() {
     mutationFn: (key: string) => api.settings.reset([key]),
     onSuccess: (categories, key) => {
       client.setQueryData(['settings'], categories)
-      if (key === 'storage.hevc_enabled') void client.invalidateQueries({ queryKey: ['retention', 'hevc'] })
+      if (key.startsWith('storage.hevc_')) void client.invalidateQueries({ queryKey: ['retention', 'hevc'] })
       void client.invalidateQueries({ queryKey: DISPLAY_SETTINGS_KEY })
       // A saved default must also replace this field's unsaved draft. Otherwise the
       // draft hides the reset and the next Save silently writes the old value back.
@@ -156,13 +158,17 @@ export default function Settings() {
 
   // A setting gated by an unticked boolean is shown but disabled, so the dependency is
   // visible rather than the control just silently doing nothing.
-  const valueOf = (key: string): unknown => {
-    if (key in dirty) return dirty[key]
-    for (const c of categories) {
-      const found = c.settings.find((s) => s.key === key)
-      if (found) return found.value
+  const settings = new Map(categories.flatMap(c => c.settings.map(s => [s.key, s] as const)))
+  const valueOf = (key: string): unknown => key in dirty ? dirty[key] : settings.get(key)?.value
+  // A selected Intel encoder still depends on the archive itself being enabled.
+  const unmetRequirement = (setting: SettingDef): string | undefined => {
+    const seen = new Set<string>()
+    let key = setting.requires
+    while (key) {
+      if (!valueOf(key) || seen.has(key)) return settings.get(key)?.label ?? key
+      seen.add(key)
+      key = settings.get(key)?.requires ?? null
     }
-    return undefined
   }
 
   return (
@@ -253,9 +259,8 @@ export default function Settings() {
                   // Read-only settings are ones the app derives and writes for itself, so
                   // the box is shown but not typed into — the API refuses the write anyway,
                   // and an editable field that always fails to save is worse than none.
-                  disabled={
-                    reset.isPending || setting.read_only || (setting.requires ? !valueOf(setting.requires) : false)
-                  }
+                  disabled={reset.isPending || setting.read_only}
+                  requirement={unmetRequirement(setting)}
                   error={errors[setting.key]}
                   resetDisabled={save.isPending}
                   onChange={(v) => {
@@ -515,7 +520,8 @@ export default function Settings() {
 function Field({
   setting,
   value,
-  disabled,
+  disabled: unavailable,
+  requirement,
   resetDisabled,
   error,
   onChange,
@@ -524,11 +530,13 @@ function Field({
   setting: SettingDef
   value: unknown
   disabled: boolean
+  requirement?: string
   resetDisabled: boolean
   error?: string
   onChange: (value: unknown) => void
   onReset: () => void
 }) {
+  const disabled = unavailable || requirement !== undefined
   const [pendingDangerous, setPendingDangerous] = useState<unknown>(undefined)
   const controlId = settingControlId(setting.key)
   const labelId = `${controlId}-label`
@@ -675,8 +683,8 @@ function Field({
           </div>
         </div>
       )}
-      {disabled && setting.requires && (
-        <p className="text-2xs text-content-faint">Requires “{setting.requires}” to be enabled.</p>
+      {requirement && (
+        <p className="text-2xs text-content-faint">Requires “{requirement}” to be enabled.</p>
       )}
       {error && <p className="text-xs text-state-error" id={errorId}>{error}</p>}
     </div>
@@ -989,9 +997,13 @@ function archiveActivity(status: HevcArchiveStatus) {
   if (status.backupActive) return 'Waiting for backup'
   if (status.analysisActive) return 'Waiting for analysis'
   if (status.running) {
-    if (status.encoder === 'hevc_vaapi') return 'Converting with Intel VAAPI'
-    if (status.encoder === 'libx265') return 'Converting with CPU x265'
-    return 'Converting'
+    const encoder = status.encoder === 'mixed' ? 'Intel VAAPI and CPU x265'
+      : status.encoder === 'hevc_vaapi' ? 'Intel VAAPI'
+      : status.encoder === 'libx265' ? 'CPU x265' : ''
+    const activity = encoder ? `Converting with ${encoder}` : 'Converting'
+    const batch = status.parallelActive ? ` · Parallel batch · ${status.running} active` : ''
+    const fallback = status.fallbackActive ? ` · ${status.fallbackActive} retrying` : ''
+    return activity + batch + fallback
   }
   return status.eligible ? 'Ready' : 'Idle'
 }
@@ -1016,19 +1028,29 @@ function archiveDuration(seconds: number) {
 
 function ArchiveEstimate({ status, updatedAt }: { status: HevcArchiveStatus; updatedAt: number }) {
   const { data: display } = useDisplaySettings(false)
-  const { etaSeconds, etaSamples, etaEncoder } = status
+  const { etaSeconds, etaSamples, etaEncoder, etaParallel, etaBatches = 0, clipsPerHour } = status
   if (!status.enabled || etaSamples == null) return null
   if (!status.eligible && !status.running) return <p className="hint">No eligible clips left.</p>
-  if (etaSeconds == null || etaSamples < 3) {
-    return <p className="hint">Estimating time remaining · {etaSamples} of 3 clips timed</p>
+  const timed = etaParallel ? etaBatches : etaSamples
+  if (timed < 3) {
+    return (
+      <p className="hint">
+        Estimating time remaining · {timed} of 3 {etaParallel ? 'parallel batches' : 'clips'} timed
+      </p>
+    )
   }
+  if (etaSeconds == null) return <p className="hint">Estimating time remaining…</p>
   const active = status.running > 0 && !status.paused && !status.backupActive && !status.analysisActive
   const finish = new Date(updatedAt + etaSeconds * 1000)
   const encoder = etaEncoder === 'hevc_vaapi' ? 'Intel VAAPI ' : etaEncoder === 'libx265' ? 'CPU x265 ' : ''
+  const sample = etaParallel
+    ? `${etaSamples.toLocaleString()} clips in ${etaBatches.toLocaleString()} recent parallel batches`
+    : `${etaSamples.toLocaleString()} recent ${encoder}clips`
   return (
     <div className="space-y-1">
       <p className="text-sm font-medium">
         Estimated processing time left · {archiveDuration(etaSeconds)}
+        {clipsPerHour != null && ` · ${clipsPerHour.toLocaleString(undefined, { maximumFractionDigits: 1 })} clips/hour`}
       </p>
       {active && (
         <p className="text-sm">
@@ -1039,7 +1061,7 @@ function ArchiveEstimate({ status, updatedAt }: { status: HevcArchiveStatus; upd
         </p>
       )}
       <p className="hint">
-        Based on {etaSamples.toLocaleString()} recent {encoder}clips, including skips.
+        Based on {sample}, including skips.
         Assumes uninterrupted processing. Analysis, backups and new clips can delay completion.
       </p>
     </div>
@@ -1090,6 +1112,11 @@ function HevcArchivePanel() {
           {status.intelCompleted != null && (
             <p className="hint tabular">
               Converted by encoder · Intel VAAPI {status.intelCompleted.toLocaleString()} · CPU x265 {(status.completed - status.intelCompleted).toLocaleString()}
+            </p>
+          )}
+          {status.parallelCompleted != null && status.parallelFallbacks != null && (
+            <p className="hint tabular">
+              Low-power Intel · {status.parallelCompleted.toLocaleString()} converted · {status.parallelFallbacks.toLocaleString()} retried with the standard encoder
             </p>
           )}
           <ArchiveEstimate status={status} updatedAt={query.dataUpdatedAt} />

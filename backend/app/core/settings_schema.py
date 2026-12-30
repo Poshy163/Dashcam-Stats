@@ -744,6 +744,17 @@ SETTINGS: tuple[SettingDef, ...] = (
         requires="storage.hevc_enabled",
     ),
     SettingDef(
+        "storage.hevc_parallel",
+        "Convert two clips at a time with Intel",
+        "bool",
+        True,
+        "storage",
+        "While analysis and backups are idle, try up to two clips at once with Intel’s "
+        "low-power encoder. Clips that miss the quality or size target get a second try "
+        "with the standard encoder. Turn off to process one clip at a time.",
+        requires="storage.hevc_intel",
+    ),
+    SettingDef(
         "storage.max_footage_gb",
         "Maximum dashcam footage",
         "int",

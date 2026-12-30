@@ -9,14 +9,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import math
 import os
 import shutil
 import threading
 import time
 import uuid
-from collections.abc import Callable
-from dataclasses import asdict
+from collections.abc import Awaitable, Callable
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import BinaryIO
 
@@ -39,9 +38,11 @@ from app.db.models import (
     utcnow,
 )
 from app.db.session import session_scope
-from app.hardware.ffmpeg import intel_media_lock, probe, run_archive_encoder
+from app.hardware.ffmpeg import archive_pair_slot, intel_media_lock, probe, run_archive_encoder
 from app.media import hevc_store as store
 from app.media.hevc_codec import CodecRejected, CodecReport, transcode
+from app.media.hevc_eta import BETWEEN_CLIPS_S, ETA_WINDOW
+from app.media.hevc_eta import eta as _eta
 from app.retention.idle import spared_condition
 from app.retention.safety import evaluate_safety
 from app.scanner.fingerprint import fingerprint_file
@@ -53,8 +54,8 @@ CRF = 27
 MIN_SAVINGS = 0.10
 MIN_SSIM = 0.97
 _gpu_retry_at = 0.0
-BETWEEN_CLIPS_S = 1
-ETA_WINDOW = 64
+_pair_retry_at = 0.0
+EncoderRunner = Callable[[list[str], BinaryIO, Callable[[], bool]], Awaitable[None]]
 
 
 def _enabled() -> bool:
@@ -120,34 +121,6 @@ def _eligible():
     )
 
 
-def _eta(recent: list[dict], active: dict | None, remaining: int, now_s: float) -> dict:
-    """Estimate uninterrupted work, including verification, skips and normal pacing."""
-    encoder = (active or {}).get("encoder")
-    timings = []
-    for row in recent:
-        elapsed = row.get("elapsed_s")
-        method = row.get("encoder")
-        if method not in ("hevc_vaapi", "libx265"):
-            continue
-        if not isinstance(elapsed, (int, float)) or not 0 < elapsed <= 7200:
-            continue
-        encoder = encoder or method
-        if method == encoder:
-            timings.append(elapsed)
-    seconds = None
-    if not remaining and active is None:
-        seconds = 0
-    elif len(timings) >= 3:
-        mean = sum(timings) / len(timings)
-        pending = remaining * (mean + BETWEEN_CLIPS_S)
-        if active is not None:
-            started = active.get("started_unix_s")
-            spent = max(0, now_s - started) if isinstance(started, (float, int)) else 0
-            pending += max(1, mean - spent)
-        seconds = math.ceil(pending)
-    return {"eta_seconds": seconds, "eta_samples": len(timings), "eta_encoder": encoder}
-
-
 async def status(session: AsyncSession) -> dict:
     rows = (
         await session.execute(
@@ -161,9 +134,21 @@ async def status(session: AsyncSession) -> dict:
     counts = {state: count for state, count, _ in rows}
     encoder = HevcArchive.evidence["encoder"].as_string()
     remaining = await session.scalar(select(func.count(Recording.id)).where(_eligible()))
-    active = await session.scalar(
-        select(HevcArchive.evidence).where(HevcArchive.state.in_(ACTIVE)).limit(1)
+    active = list(
+        await session.scalars(select(HevcArchive.evidence).where(HevcArchive.state.in_(ACTIVE)))
     )
+    methods = {job["encoder"] for job in active if job.get("encoder")}
+    fast, fallback = (
+        await session.execute(
+            select(
+                func.count().filter(
+                    HevcArchive.state == "completed",
+                    HevcArchive.evidence["low_power"].as_boolean().is_(True),
+                ),
+                func.count().filter(HevcArchive.evidence["fallback"].as_string().is_not(None)),
+            ).select_from(HevcArchive)
+        )
+    ).one()
     recent = await session.scalars(
         select(HevcArchive.evidence)
         .where(HevcArchive.state.in_(("completed", "skipped")))
@@ -178,7 +163,11 @@ async def status(session: AsyncSession) -> dict:
         "analysis_active": bool(await session.scalar(_analysis_pending())),
         "eligible": remaining,
         "running": sum(counts.get(s, 0) for s in ACTIVE),
-        "encoder": (active or {}).get("encoder"),
+        "encoder": "mixed" if len(methods) > 1 else next(iter(methods), None),
+        "parallel_active": any(job.get("batch_id") for job in active),
+        "fallback_active": sum(bool(job.get("fallback")) for job in active),
+        "parallel_completed": fast,
+        "parallel_fallbacks": fallback,
         "intel_completed": await session.scalar(
             select(func.count(HevcArchive.recording_id)).where(
                 HevcArchive.state == "completed", encoder == "hevc_vaapi"
@@ -352,7 +341,13 @@ def _intel_device() -> str | None:
 
 
 async def _intel_attempt(
-    swap: store.Swap, device: str, qp: int, interrupted: Callable[[], bool], *, high_effort: bool
+    swap: store.Swap,
+    device: str,
+    qp: int,
+    interrupted: Callable[[], bool],
+    *,
+    high_effort: bool,
+    pair_runner: EncoderRunner | None = None,
 ) -> CodecReport:
     from app.workers.worker import get_worker_pool
 
@@ -371,7 +366,7 @@ async def _intel_attempt(
             raise RuntimeError("cancelled")
         if nice := shutil.which("nice"):
             cmd = [nice, "-n", "10", *cmd]
-        await run_archive_encoder(cmd, stream, preempt)
+        await (pair_runner or run_archive_encoder)(cmd, stream, preempt)
 
     def run_gpu(cmd: list[str], stream: BinaryIO) -> None:
         # The codec owns the exclusive output descriptor on its thread. Keep it
@@ -386,12 +381,20 @@ async def _intel_attempt(
             vaapi_device=device,
             qp=qp,
             high_effort=high_effort,
+            low_power=pair_runner is not None,
             run_gpu=run_gpu,
             min_ssim=MIN_SSIM,
             min_savings=MIN_SAVINGS,
             cancel=cancelled,
         )
     )
+    return await _watch_encoder(task, stop, preempt)
+
+
+async def _watch_encoder(
+    task: asyncio.Task[CodecReport], stop: threading.Event, preempt: Callable[[], bool]
+) -> CodecReport:
+    """Prioritize new analysis even while a software fallback is running."""
     try:
         while not task.done():
             await asyncio.wait({task}, timeout=0.5)
@@ -453,35 +456,170 @@ async def _encode(
         job.evidence.pop("high_effort", None)
         job.evidence = {**job.evidence, "encoder": "libx265", "crf": CRF}
         await _set_state(job, "encoding")
-    return await asyncio.to_thread(
-        transcode,
-        swap.path,
-        swap.target,
-        crf=CRF,
-        min_ssim=MIN_SSIM,
-        min_savings=MIN_SAVINGS,
-        cancel=interrupted,
+    stop = threading.Event()
+
+    def cancelled() -> bool:
+        return stop.is_set() or interrupted()
+
+    task = asyncio.create_task(
+        asyncio.to_thread(
+            transcode,
+            swap.path,
+            swap.target,
+            crf=CRF,
+            min_ssim=MIN_SSIM,
+            min_savings=MIN_SAVINGS,
+            cancel=cancelled,
+        )
     )
+    return await _watch_encoder(task, stop, cancelled)
 
 
-async def _convert(
-    rec: Recording, job: HevcArchive, swap: store.Swap, cancel: threading.Event
-) -> None:
-    src = swap.path
-    device = _intel_device()
-    policy = {"encoder": "hevc_vaapi", "qp": 28} if device else {"encoder": "libx265", "crf": CRF}
-    job.evidence = {**job.evidence, **policy}
-    await _set_state(job, "encoding")
-    sample = int(get_settings_service().get_nowait("scanner.fingerprint_bytes"))
-    original = (rec.size_bytes, rec.mtime_ns)
-    source_hash = await asyncio.to_thread(_check_source, src, original)
+@dataclass
+class _Clip:
+    rec: Recording
+    job: HevcArchive
+    swap: store.Swap
+    device: str | None
+    source_hash: str = ""
+    report: CodecReport | None = None
+    failure: BaseException | None = None
+
+
+def _parallel_enabled() -> bool:
+    return bool(get_settings_service().get_nowait("storage.hevc_parallel", True))
+
+
+def _codec_policy(device: str | None) -> dict:
+    if device:
+        return {"encoder": "hevc_vaapi", "qp": 28}
+    return {"encoder": "libx265", "crf": CRF}
+
+
+async def _prepare(clip: _Clip, sample: int) -> None:
+    src, rec = clip.swap.path, clip.rec
+    clip.source_hash = await asyncio.to_thread(_check_source, src, (rec.size_bytes, rec.mtime_ns))
     if await fingerprint_file(src, sample) != rec.fingerprint:
         raise CodecRejected("source_fingerprint_changed")
 
-    def interrupted() -> bool:
-        return cancel.is_set() or _busy()
 
-    report = await _encode(job, swap, interrupted, device)
+async def _try_pair(clips: list[_Clip], device: str, cancel: threading.Event) -> None:
+    """Share one reservation. Neither child owns DB state or publishes anything."""
+    global _pair_retry_at
+
+    def interrupted() -> bool:
+        return cancel.is_set() or _busy() or not _parallel_enabled()
+
+    if interrupted() or await _analysis_active():
+        for clip in clips:
+            clip.failure = Changed()
+        return
+    try:
+        async with archive_pair_slot() as runner:
+            # Both codec threads and both registered children must have exited
+            # before any retry, metadata probe, recovery or publication.
+            attempts = [
+                asyncio.create_task(
+                    _intel_attempt(
+                        clip.swap,
+                        device,
+                        clip.job.evidence["qp"],
+                        interrupted,
+                        high_effort=True,
+                        pair_runner=runner,
+                    )
+                )
+                for clip in clips
+            ]
+            try:
+                results = await asyncio.gather(*attempts, return_exceptions=True)
+            finally:
+                for task in attempts:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*attempts, return_exceptions=True)
+    except RuntimeError as error:
+        if str(error) != "gpu_unavailable":
+            raise
+        for clip in clips:
+            clip.failure = Changed()
+        return
+    for clip, result in zip(clips, results, strict=True):
+        if isinstance(result, BaseException):
+            if isinstance(result, RuntimeError) and str(result) == "gpu_unavailable":
+                clip.failure = Changed()
+                continue
+            clip.failure = result
+            if isinstance(result, RuntimeError) and str(result) in (
+                "ffmpeg_failed",
+                "ffmpeg_timeout",
+            ):
+                # Unsupported low-power mode must not disable regular VAAPI.
+                _pair_retry_at = time.monotonic() + 600
+                log.warning("HEVC pair mode cooling down", reason=str(result))
+        else:
+            clip.report = result
+
+
+def _retryable(error: BaseException) -> bool:
+    if isinstance(error, CodecRejected):
+        return error.reason in {
+            "size_savings",
+            "quality",
+            "video_layout",
+            "video_timing",
+            "audio_mismatch",
+            "frame_count",
+            "invalid_output",
+        }
+    return isinstance(error, RuntimeError) and str(error) in {
+        "ffmpeg_failed",
+        "ffmpeg_timeout",
+        "verification_failed",
+    }
+
+
+async def _convert(clip: _Clip, sample: int, cancel: threading.Event) -> None:
+    rec, job, swap = clip.rec, clip.job, clip.swap
+    src = swap.path
+    original = (rec.size_bytes, rec.mtime_ns)
+    source_hash = clip.source_hash
+    paired = bool(job.evidence.get("batch_id"))
+
+    def interrupted() -> bool:
+        return (
+            cancel.is_set()
+            or _busy()
+            or (paired and (not _parallel_enabled() or not _hardware_enabled()))
+        )
+
+    if interrupted() or await _analysis_active():
+        raise Changed
+    report = clip.report
+    if report is None:
+        if clip.failure is not None and not (paired and source_hash and _retryable(clip.failure)):
+            raise clip.failure
+        device = clip.device
+        if paired:
+            device = _intel_device()
+            if not _hardware_enabled() or not await _permitted(rec):
+                raise Changed
+            # Recheck the original before giving this clip the normal serial
+            # encoder ladder. A failed peer never invalidates a verified result.
+            if await asyncio.to_thread(_check_source, src, original) != source_hash:
+                raise Changed
+            await asyncio.to_thread(swap.discard)
+            job.evidence = {
+                **job.evidence,
+                "low_power": False,
+                "high_effort": False,
+                "fallback": str(clip.failure) if clip.failure else "single_candidate",
+                **_codec_policy(device),
+            }
+            if not device:
+                job.evidence.pop("qp", None)
+            await _set_state(job, "encoding")
+        report = await _encode(job, swap, interrupted, device)
     meta = await probe(swap.target)
     if (
         meta.video_codec != "hevc"
@@ -492,11 +630,15 @@ async def _convert(
         raise CodecRejected("probe_mismatch")
 
     def evidence():
-        if store.digest(src) != source_hash:
+        if store.digest(src) != source_hash or store.locked(src):
+            raise Changed
+        encoded = store.identity(swap.target)
+        output_hash = store.digest(swap.target)
+        if report.verified_digest is not None and output_hash != report.verified_digest:
             raise Changed
         # The archive must not become more readable than its original.
         os.chmod(swap.target, src.stat().st_mode & 0o777)
-        return store.identity(swap.target), store.digest(swap.target)
+        return encoded, output_hash
 
     encoded, output_hash = await asyncio.to_thread(evidence)
     fp = await fingerprint_file(swap.target, sample)
@@ -520,7 +662,7 @@ async def _convert(
 
     def publish():
         with store.publication_lock(src):
-            if interrupted():
+            if interrupted() or store.locked(src):
                 raise Changed
             swap.publish(original, encoded)
 
@@ -554,59 +696,10 @@ async def _convert(
     await _finish(swap, job)
 
 
-async def process_one(cancel: threading.Event) -> bool:
-    """Handle at most one recording. A blocked mount never consumes the queue."""
-    started = time.time()
-    async with session_scope() as session:
-        pending = await session.scalar(
-            select(HevcArchive).where(HevcArchive.state.in_(ACTIVE)).limit(1)
-        )
-        if pending:
-            rec = await session.get(Recording, pending.recording_id)
-        elif _busy() or await session.scalar(_analysis_pending()):
-            return False
-        else:
-            rec = await session.scalar(
-                select(Recording).where(_eligible()).order_by(Recording.id.desc()).limit(1)
-            )
-    if rec is None or cancel.is_set():
-        return False
-    root = Path(await get_settings_service().footage_dir())
-    async with session_scope() as session:
-        report = await evaluate_safety(session, root, measure_max_age_s=60)
-    if not report.ok or not report.writable:
-        log.warning("archive blocked by footage safety", reason=report.blocked_reason)
-        return False
-    if pending:
-        if pending.state == "finalizing" and _busy():
-            return False
-        try:
-            await _recover(pending, root, rec)
-        except OSError as error:
-            if error.errno is not None or isinstance(error, TimeoutError):
-                raise
-            await _set_state(pending, "error", "original_retained")
-            log.error("manual review required for HEVC recovery", recording_id=rec.id)
-        return True
-    token = uuid.uuid4().hex
-    job = HevcArchive(
-        recording_id=rec.id,
-        source_fingerprint=rec.fingerprint,
-        source_bytes=rec.size_bytes,
-        evidence={
-            "path": rec.rel_path,
-            "token": token,
-            "root": str(root),
-            "started_unix_s": started,
-        },
-    )
+async def _complete(clip: _Clip, root: Path, sample: int, cancel: threading.Event) -> bool:
+    job, rec, swap = clip.job, clip.rec, clip.swap
     try:
-        swap = store.Swap(await asyncio.to_thread(_resolve, root, rec), token)
-    except (OSError, PathTraversalError):
-        await _set_state(job, "error", "unsafe_path")
-        return True
-    try:
-        await _convert(rec, job, swap, cancel)
+        await _convert(clip, sample, cancel)
     except CodecRejected as exc:
         await asyncio.to_thread(swap.discard)
         await _set_state(job, "skipped", exc.reason)
@@ -639,6 +732,112 @@ async def process_one(cancel: threading.Event) -> bool:
     return True
 
 
+async def process_one(cancel: threading.Event) -> bool:
+    """Run one recovery or one batch under the caller's singleton lock."""
+    started = time.time()
+    device = _intel_device()
+    pair = device is not None and _parallel_enabled() and time.monotonic() >= _pair_retry_at
+    async with session_scope() as session:
+        pending = await session.scalar(
+            select(HevcArchive).where(HevcArchive.state.in_(ACTIVE)).limit(1)
+        )
+        if pending:
+            saved = await session.get(Recording, pending.recording_id)
+            records = [saved] if saved else []
+        elif _busy() or await session.scalar(_analysis_pending()):
+            return False
+        else:
+            records = list(
+                await session.scalars(
+                    select(Recording)
+                    .where(_eligible())
+                    .order_by(Recording.id.desc())
+                    .limit(2 if pair else 1)
+                )
+            )
+    if not records or cancel.is_set():
+        return False
+    root = Path(await get_settings_service().footage_dir())
+    async with session_scope() as session:
+        report = await evaluate_safety(session, root, measure_max_age_s=60)
+    if not report.ok or not report.writable:
+        log.warning("archive blocked by footage safety", reason=report.blocked_reason)
+        return False
+    if pending:
+        rec = records[0]
+        if pending.state == "finalizing" and _busy():
+            return False
+        try:
+            await _recover(pending, root, rec)
+        except OSError as error:
+            if error.errno is not None or isinstance(error, TimeoutError):
+                raise
+            await _set_state(pending, "error", "original_retained")
+            log.error("manual review required for HEVC recovery", recording_id=rec.id)
+        return True
+
+    if len(records) == 2:
+        # Leave room for both temporary outputs plus the normal safety reserve.
+        available = (await asyncio.to_thread(shutil.disk_usage, root)).free
+        if available < sum(rec.size_bytes for rec in records) + 1024**3:
+            records = records[:1]
+    batch_id = uuid.uuid4().hex if len(records) == 2 else None
+    sample = int(get_settings_service().get_nowait("scanner.fingerprint_bytes"))
+    clips = []
+    for rec in records:
+        token = uuid.uuid4().hex
+        policy = _codec_policy(device)
+        if batch_id:
+            policy.update(
+                batch_id=batch_id,
+                batch_size=2,
+                low_power=True,
+                high_effort=True,
+                qp=27 if rec.filename.lower().endswith("camera_1.ts") else 28,
+            )
+        job = HevcArchive(
+            recording_id=rec.id,
+            source_fingerprint=rec.fingerprint,
+            source_bytes=rec.size_bytes,
+            evidence={
+                **policy,
+                "path": rec.rel_path,
+                "token": token,
+                "root": str(root),
+                "started_unix_s": started,
+            },
+        )
+        try:
+            swap = store.Swap(await asyncio.to_thread(_resolve, root, rec), token)
+        except (OSError, PathTraversalError):
+            await _set_state(job, "error", "unsafe_path")
+            continue
+        clips.append(_Clip(rec, job, swap, device))
+
+    # No transaction spans a hash, subprocess, or filesystem operation. Both
+    # intents are durable before an encoder can create either temporary file.
+    async with session_scope() as session:
+        for clip in clips:
+            clip.job.state = "encoding"
+            await session.merge(clip.job)
+    for clip in clips:
+        try:
+            await _prepare(clip, sample)
+        except Exception as error:
+            clip.failure = error
+
+    if device and len(clips) == 2 and all(c.failure is None for c in clips):
+        await _try_pair(clips, device, cancel)
+
+    # No independent process_one calls. Finish successful candidates before
+    # spending time on retries. The next tick recovers any uncertain commit.
+    worked = not clips
+    for clip in sorted(clips, key=lambda c: c.report is None):
+        done = await _complete(clip, root, sample, cancel)
+        worked = worked or done
+    return worked
+
+
 async def run(stop: threading.Event, startup: tuple[asyncio.Task, ...] = ()) -> None:
     """Only the primary worker starts this loop. Never occupy a queue worker."""
     if startup:
@@ -648,7 +847,15 @@ async def run(stop: threading.Event, startup: tuple[asyncio.Task, ...] = ()) -> 
     while not stop.is_set():
         try:
             with store.publication_lock():
-                worked = await process_one(stop)
+                # A task cancellation cannot stop an in-flight filesystem thread.
+                # Signal cancellation first, then drain before releasing ownership.
+                batch = asyncio.create_task(process_one(stop))
+                try:
+                    worked = await asyncio.shield(batch)
+                except asyncio.CancelledError:
+                    stop.set()
+                    await asyncio.gather(batch, return_exceptions=True)
+                    raise
         except Exception:
             log.exception("HEVC archive deferred, will check recovery before another encode")
             worked = False

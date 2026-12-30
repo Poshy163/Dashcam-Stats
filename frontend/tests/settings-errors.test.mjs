@@ -65,8 +65,12 @@ async function mount(t, initial = 'scanner') {
 test('Storage shows saved HEVC status and confirms lossy replacement before editing', async t => {
   const view = await mount(t, 'storage')
   const key = 'storage.hevc_enabled'
+  const intel = 'storage.hevc_intel'
+  const parallel = 'storage.hevc_parallel'
   const storage = { key: 'storage', label: 'Storage', description: '', settings: [
     { ...field(key, 'Archive', 'bool', false), dangerous: true },
+    { ...field(intel, 'Intel encoding', 'bool', true), requires: key },
+    { ...field(parallel, 'Parallel encoding', 'bool', true), requires: intel },
   ] }
   const oldFetch = globalThis.fetch
   t.after(() => { globalThis.fetch = oldFetch })
@@ -97,11 +101,19 @@ test('Storage shows saved HEVC status and confirms lossy replacement before edit
   assert.match(panel(), /permanently replaces/)
   assert.match(panel(), /Eligible31Active0Converted18Skipped1Errors0Saved1.0 MB/)
   assert.match(panel(), /saved too little space/)
+  assert.equal(view.input(intel).props.disabled, true)
+  assert.equal(view.input(parallel).props.disabled, true, 'the archive is off even though Intel is selected')
   await act(async () => view.input(key).props.onChange({ target: { checked: true } }))
   assert.equal(view.input(key).props.checked, false)
   assert.match(text(view.root.root), /cannot restore the H.264 originals/)
   await view.click('I understand, apply it')
   assert.equal(view.input(key).props.checked, true)
+  assert.equal(view.input(parallel).props.disabled, false)
+  await act(async () => view.input(intel).props.onChange({ target: { checked: false } }))
+  assert.equal(view.input(parallel).props.disabled, true)
+  assert.match(text(view.root.root), /Requires “Intel encoding” to be enabled/)
+  await act(async () => view.input(intel).props.onChange({ target: { checked: true } }))
+  assert.equal(view.input(parallel).props.disabled, false)
   assert.match(panel(), /Off/, 'an unsaved draft must not claim the server is converting')
   await show({ enabled: true, backupActive: true })
   assert.match(panel(), /Waiting for backup/)
@@ -144,6 +156,35 @@ test('Storage shows saved HEVC status and confirms lossy replacement before edit
   await show({ ...active, eligible: 0, running: 0, etaSeconds: 0 })
   assert.match(panel(), /No eligible clips left/)
   assert.doesNotMatch(panel(), /Estimated finish/)
+
+  encoderFields = {
+    ...encoderFields, running: 2, parallel_active: true, fallback_active: 0,
+    parallel_completed: 8, parallel_fallbacks: 2, eta_parallel: true,
+    eta_batches: 2, eta_samples: 4, eta_seconds: null, clips_per_hour: null,
+  }
+  await show(await api.retention.hevc())
+  assert.match(panel(), /Converting with Intel VAAPI · Parallel batch · 2 active/)
+  assert.match(panel(), /Low-power Intel · 8 converted · 2 retried with the standard encoder/)
+  assert.match(panel(), /Estimating time remaining · 2 of 3 parallel batches timed/)
+  assert.doesNotMatch(panel(), /retrying|Estimated finish|clips\/hour/)
+  encoderFields = {
+    ...encoderFields, encoder: 'mixed', fallback_active: 1, eta_batches: 3,
+    eta_samples: 6, eta_seconds: 7200, clips_per_hour: 168,
+  }
+  const pair = await api.retention.hevc()
+  await show(pair)
+  assert.match(panel(), /Intel VAAPI and CPU x265 · Parallel batch · 2 active · 1 retrying/)
+  assert.match(panel(), /Based on 6 clips in 3 recent parallel batches, including skips/)
+  assert.match(panel(), /168 clips\/hour/)
+  assert.match(panel(), /Estimated finish/)
+  await show({ ...pair, running: 1, encoder: 'libx265' })
+  assert.match(panel(), /CPU x265 · Parallel batch · 1 active · 1 retrying/)
+  await show({ ...pair, backupActive: true })
+  assert.match(panel(), /Waiting for backup/)
+  assert.doesNotMatch(panel(), /Parallel batch · 2 active|Estimated finish/)
+  await show({ ...active, etaParallel: false, etaBatches: 0, clipsPerHour: 81 })
+  assert.match(panel(), /81 clips\/hour/)
+  assert.doesNotMatch(panel(), /parallel batches|Parallel batch|retrying/)
 })
 
 test('a failed save on another category keeps both drafts and exposes navigation to its invalid field', async t => {
