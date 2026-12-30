@@ -508,10 +508,11 @@ def test_expiry_between_launch_gate_and_child_identity_cannot_leave_a_capture_ru
     # Keep the fixture in one owned PID. A bare shell waiting on sleep would leave
     # an unrelated fake grandchild holding pytest's stdout after TERM; production
     # codec workers have their own explicit descendant cleanup.
-    codec.write_text("exec sleep 30\n", encoding="utf-8", newline="\n")
+    codec.write_text(": > capture-ready\nexec sleep 30\n", encoding="utf-8", newline="\n")
     source = timing.script()
     start = source.index("  # Independent five-second codec windows")
     launch = source[start : source.index('  if ! child_alive "$frame_pid"', start)]
+    launch = launch.replace("      codec_pid=$!", "      codec_pid=$!; launched_pid=$codec_pid")
     if race == "before_launch":
         launch = launch.replace(
             '      sh "$CODEC_SCRIPT"', '      kill -USR1 "$$"\n      sh "$CODEC_SCRIPT"'
@@ -531,13 +532,22 @@ CODEC_SCRIPT='{codec.as_posix()}'
 active=1; zpid=fixture; now=1000
 date() {{ echo 1000; }}
 clock_ms() {{ echo 500000; }}
-process_start() {{ echo fixture; }}
+process_start() {{
+  # Publish this fake identity only after the child has started. In mksh an
+  # instant fake can deliver TERM during fork/exec setup before the script runs.
+  # USR1 still lands on the original side of the launch or identity boundary.
+  n=0
+  while [ ! -f capture-ready ] && [ "$n" -lt 200 ]; do sleep 0.01; n=$((n+1)); done
+  [ -f capture-ready ] && echo fixture
+}}
 child_alive() {{ [ -n "$1" ] && [ "$2" = fixture ] && kill -0 "$1" 2>/dev/null; }}
 {policy_functions()}
 initialize_codec_trace
 trap expire_codec_trace USR1
 {launch}
 [ "$CODEC_TRACE_ACTIVE" = 0 ] && [ -z "$codec_pid" ] && [ -z "$codec_start" ] || exit 74
+[ -f capture-ready ] && [ -n "$launched_pid" ] || exit 75
+if kill -0 "$launched_pid" 2>/dev/null; then exit 76; fi
 printf 'expired_owned_capture_reaped\\n'
 """,
     )
