@@ -317,8 +317,20 @@ async def test_intel_fallback_without_touching_gpu(source, intel_worker, monkeyp
     elif blocked == "cpu_assist":
         monkeypatch.setattr(archive.roles, "is_cpu_assist", lambda: True)
     else:
-        await get_settings_service().set("processing.hardware_acceleration", False)
+        await get_settings_service().set("storage.hevc_intel", False)
     assert archive._intel_device() is None
+
+
+async def test_archive_intel_is_independent_of_analysis_decode(source, intel_worker):
+    settings = get_settings_service()
+    await settings.set_many(
+        {"processing.hardware_acceleration": False, "processing.decoder_preference": "cpu"}
+    )
+    assert archive._intel_device() == "/dev/dri/renderD128"
+    assert await tick()
+    assert (await get_status())["intel_completed"] == 1
+    assert settings.get_nowait("processing.hardware_acceleration") is False
+    assert settings.get_nowait("processing.decoder_preference") == "cpu"
 
 
 @pytest.mark.parametrize("reason,second", [("quality", 27), ("size_savings", 28)])

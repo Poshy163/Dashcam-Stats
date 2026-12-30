@@ -733,6 +733,17 @@ SETTINGS: tuple[SettingDef, ...] = (
         dangerous=True,
     ),
     SettingDef(
+        "storage.hevc_intel",
+        "Use the idle Intel GPU for H.265 encoding",
+        "bool",
+        True,
+        "storage",
+        "Use Intel VAAPI while analysis is idle. Turn off to use CPU x265. "
+        "The archive always decodes the camera video on the CPU. "
+        "This option does not change analysis or playback settings.",
+        requires="storage.hevc_enabled",
+    ),
+    SettingDef(
         "storage.max_footage_gb",
         "Maximum dashcam footage",
         "int",

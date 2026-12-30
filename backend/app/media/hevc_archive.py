@@ -326,7 +326,9 @@ def _hardware_enabled() -> bool:
     return (
         roles.runs_analysis()
         and not roles.is_cpu_assist()
-        and bool(get_settings_service().get_nowait("processing.hardware_acceleration"))
+        # The analysis preference governs decoding only. A Q30 can require
+        # software decode and still use the idle Intel video encoder.
+        and bool(get_settings_service().get_nowait("storage.hevc_intel"))
         and not gpu_context_failed()
         and gpu_backend_disabled() is None
     )
