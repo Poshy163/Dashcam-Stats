@@ -906,6 +906,9 @@ export interface HevcArchiveStatus {
   encoder?: 'hevc_vaapi' | 'libx265' | null
   completed: number
   intelCompleted?: number
+  etaSeconds?: number | null
+  etaSamples?: number
+  etaEncoder?: 'hevc_vaapi' | 'libx265' | null
   skipped: number
   errors: number
   savedBytes: number

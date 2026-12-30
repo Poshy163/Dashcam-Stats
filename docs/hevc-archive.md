@@ -8,7 +8,7 @@ The primary worker runs one low-priority encode at a time. It automatically pick
 
 After hardware discovery and model warm-up, the primary analysis worker can borrow the Intel VAAPI encoder while the analysis queue is idle. This uses the detected render device and the existing hardware acceleration setting. OpenVINO and the encoder share the same media lock. New analysis work interrupts the hardware attempt and leaves the original eligible for another try. The encoder releases the lock after the child exits, before the CPU verification pass. A stuck child remains tracked by the media gate.
 
-Q30 decoding stays on the CPU. The encoder uploads NV12 at the original colour range and starts at constant QP 28. If the candidate misses the size target it tries QP 29 once. If it misses the quality target it tries QP 27 once. The first candidate that passes every check replaces the source. If neither qualifies, the original stays. A disabled or unavailable accelerator uses libx265 at CRF 27. Driver encode failures or timeouts trigger a ten-minute CPU fallback before another hardware attempt. This does not change the OpenVINO failure state.
+Q30 decoding stays on the CPU. The encoder uploads NV12 at the original colour range and starts at constant QP 28. A size or quality miss triggers one higher-effort Intel attempt using deeper frame prediction. It keeps QP 28 for a size miss and uses QP 27 for a quality miss. The first candidate that passes every check replaces the source. If neither qualifies, the original stays. A disabled or unavailable accelerator uses libx265 at CRF 27. Driver encode failures or timeouts trigger a ten-minute CPU fallback before another hardware attempt. This does not change the OpenVINO failure state.
 
 ## Eligibility and checks
 
@@ -19,6 +19,8 @@ Q30 decoding stays on the CPU. The encoder uploads NV12 at the original colour r
 * Keep the hidden receipt next to the converted clip. It matches the old camera size to the new local size and modification time. An archived derivative never authorises deleting the SD-card original. Conflicting names or receipts block overwrite and reclamation. Download and lossless export may contain HEVC. Browsers without HEVC support use the H.264 compatibility stream.
 
 ## Monitoring and recovery
+
+After three timed clips the panel estimates processing time left and shows a local finish time while converting. It averages the current encoder's timings among the last 64 conversions and skips. Each timing includes the safety checks, any retry and verification. The estimate accounts for the normal gap between clips and the active clip's elapsed time. It excludes errors, interrupted attempts and older untimed work. Queued analysis, backups, new recordings and a changing mix of footage can move the finish time.
 
 The Storage panel and authenticated `GET /api/retention/hevc` report the active encoder, completed counts by encoder and cumulative bytes saved. Earlier conversions count as CPU jobs. The existing processing pause stops conversion too. A skip means the original was kept. A different source fingerprint allows a fresh decision. Inspect the `hevc_archives` row and worker logs before retrying an error.
 

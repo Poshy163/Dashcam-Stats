@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import math
 import os
 import shutil
 import threading
@@ -52,6 +53,8 @@ CRF = 27
 MIN_SAVINGS = 0.10
 MIN_SSIM = 0.97
 _gpu_retry_at = 0.0
+BETWEEN_CLIPS_S = 1
+ETA_WINDOW = 64
 
 
 def _enabled() -> bool:
@@ -117,6 +120,34 @@ def _eligible():
     )
 
 
+def _eta(recent: list[dict], active: dict | None, remaining: int, now_s: float) -> dict:
+    """Estimate uninterrupted work, including verification, skips and normal pacing."""
+    encoder = (active or {}).get("encoder")
+    timings = []
+    for row in recent:
+        elapsed = row.get("elapsed_s")
+        method = row.get("encoder")
+        if method not in ("hevc_vaapi", "libx265"):
+            continue
+        if not isinstance(elapsed, (int, float)) or not 0 < elapsed <= 7200:
+            continue
+        encoder = encoder or method
+        if method == encoder:
+            timings.append(elapsed)
+    seconds = None
+    if not remaining and active is None:
+        seconds = 0
+    elif len(timings) >= 3:
+        mean = sum(timings) / len(timings)
+        pending = remaining * (mean + BETWEEN_CLIPS_S)
+        if active is not None:
+            started = active.get("started_unix_s")
+            spent = max(0, now_s - started) if isinstance(started, (float, int)) else 0
+            pending += max(1, mean - spent)
+        seconds = math.ceil(pending)
+    return {"eta_seconds": seconds, "eta_samples": len(timings), "eta_encoder": encoder}
+
+
 async def status(session: AsyncSession) -> dict:
     rows = (
         await session.execute(
@@ -129,16 +160,25 @@ async def status(session: AsyncSession) -> dict:
     ).all()
     counts = {state: count for state, count, _ in rows}
     encoder = HevcArchive.evidence["encoder"].as_string()
+    remaining = await session.scalar(select(func.count(Recording.id)).where(_eligible()))
+    active = await session.scalar(
+        select(HevcArchive.evidence).where(HevcArchive.state.in_(ACTIVE)).limit(1)
+    )
+    recent = await session.scalars(
+        select(HevcArchive.evidence)
+        .where(HevcArchive.state.in_(("completed", "skipped")))
+        .order_by(HevcArchive.updated_at.desc())
+        .limit(ETA_WINDOW)
+    )
     return {
+        **_eta(list(recent), active, remaining, time.time()),
         "enabled": _enabled(),
         "paused": queue.is_paused(),
         "backup_active": _transfers_active(),
         "analysis_active": bool(await session.scalar(_analysis_pending())),
-        "eligible": await session.scalar(select(func.count(Recording.id)).where(_eligible())),
+        "eligible": remaining,
         "running": sum(counts.get(s, 0) for s in ACTIVE),
-        "encoder": await session.scalar(
-            select(encoder).where(HevcArchive.state.in_(ACTIVE)).limit(1)
-        ),
+        "encoder": (active or {}).get("encoder"),
         "intel_completed": await session.scalar(
             select(func.count(HevcArchive.recording_id)).where(
                 HevcArchive.state == "completed", encoder == "hevc_vaapi"
@@ -185,6 +225,8 @@ async def _set_state(job: HevcArchive, state: str, detail: str | None = None) ->
     job.state = state
     job.updated_at = utcnow()
     job.detail = detail
+    if state in ("completed", "skipped") and (started := job.evidence.get("started_unix_s")):
+        job.evidence = {**job.evidence, "elapsed_s": job.updated_at.timestamp() - started}
     async with session_scope() as session:
         await session.merge(job)
 
@@ -263,6 +305,8 @@ async def _recover(job: HevcArchive, root: Path, rec: Recording) -> None:
         raise OSError("archive location changed")
     swap = store.Swap(await asyncio.to_thread(_resolve, root, rec), job.evidence["token"])
     if job.state == "finalizing":
+        # Time spent offline is not encoder time.
+        job.evidence.pop("started_unix_s", None)
         await _finish(swap, job)
         return
 
@@ -306,7 +350,7 @@ def _intel_device() -> str | None:
 
 
 async def _intel_attempt(
-    swap: store.Swap, device: str, qp: int, interrupted: Callable[[], bool]
+    swap: store.Swap, device: str, qp: int, interrupted: Callable[[], bool], *, high_effort: bool
 ) -> CodecReport:
     from app.workers.worker import get_worker_pool
 
@@ -339,6 +383,7 @@ async def _intel_attempt(
             swap.target,
             vaapi_device=device,
             qp=qp,
+            high_effort=high_effort,
             run_gpu=run_gpu,
             min_ssim=MIN_SSIM,
             min_savings=MIN_SAVINGS,
@@ -365,18 +410,21 @@ async def _encode(
 ) -> CodecReport:
     global _gpu_retry_at
     if device:
-        # One adjacent QP retry: a smaller number preserves more detail,
-        # a larger one saves more space. Neither changes the acceptance tests.
+        # A second, slower prediction mode fits some high-motion fronts without
+        # sacrificing detail. A smaller QP also helps if quality was the issue.
         qp = job.evidence["qp"]
         for attempt in range(2):
             try:
-                return await _intel_attempt(swap, device, qp, interrupted)
+                return await _intel_attempt(
+                    swap, device, qp, interrupted, high_effort=bool(attempt)
+                )
             except CodecRejected as exc:
                 if exc.reason in ("size_savings", "quality"):
                     if attempt:
                         raise
-                    qp += 1 if exc.reason == "size_savings" else -1
-                    job.evidence = {**job.evidence, "qp": qp}
+                    if exc.reason == "quality":
+                        qp -= 1
+                    job.evidence = {**job.evidence, "qp": qp, "high_effort": True}
                     await _set_state(job, "encoding")
                     continue
                 if exc.reason not in (
@@ -400,6 +448,7 @@ async def _encode(
         if interrupted() or await _analysis_active():
             raise Changed
         job.evidence.pop("qp", None)
+        job.evidence.pop("high_effort", None)
         job.evidence = {**job.evidence, "encoder": "libx265", "crf": CRF}
         await _set_state(job, "encoding")
     return await asyncio.to_thread(
@@ -505,6 +554,7 @@ async def _convert(
 
 async def process_one(cancel: threading.Event) -> bool:
     """Handle at most one recording. A blocked mount never consumes the queue."""
+    started = time.time()
     async with session_scope() as session:
         pending = await session.scalar(
             select(HevcArchive).where(HevcArchive.state.in_(ACTIVE)).limit(1)
@@ -541,7 +591,12 @@ async def process_one(cancel: threading.Event) -> bool:
         recording_id=rec.id,
         source_fingerprint=rec.fingerprint,
         source_bytes=rec.size_bytes,
-        evidence={"path": rec.rel_path, "token": token, "root": str(root)},
+        evidence={
+            "path": rec.rel_path,
+            "token": token,
+            "root": str(root),
+            "started_unix_s": started,
+        },
     )
     try:
         swap = store.Swap(await asyncio.to_thread(_resolve, root, rec), token)
@@ -595,7 +650,7 @@ async def run(stop: threading.Event, startup: tuple[asyncio.Task, ...] = ()) -> 
         except Exception:
             log.exception("HEVC archive deferred, will check recovery before another encode")
             worked = False
-        await asyncio.sleep(1 if worked else 30)
+        await asyncio.sleep(BETWEEN_CLIPS_S if worked else 30)
 
 
 @contextlib.asynccontextmanager

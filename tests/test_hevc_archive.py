@@ -98,6 +98,7 @@ async def test_archive_replaces_once_and_keeps_recording_identity(source):
         assert rec.fingerprint == await fingerprint_file(src)
         assert (rec.fingerprint_size_bytes, rec.fingerprint_mtime_ns) == store.identity(src)
     assert (await get_status())["saved_bytes"] == len(BEFORE) - len(AFTER)
+    assert (await get_status())["eta_samples"] == 1
 
 
 @pytest.mark.parametrize(
@@ -252,6 +253,40 @@ async def test_archive_status_route(client):
     assert result.status_code == 200
     assert result.json()["enabled"] is False
     assert result.json()["completed"] == 0
+    assert result.json()["eta_seconds"] == 0
+    assert result.json()["eta_samples"] == 0
+
+
+def test_eta_includes_current_clip_and_pacing_but_never_blends_encoders():
+    active = {"encoder": "hevc_vaapi", "started_unix_s": 96.0}
+    recent = [
+        {"encoder": "libx265", "elapsed_s": 138},
+        {"encoder": "hevc_vaapi", "elapsed_s": 15},
+        {},
+        {"encoder": "hevc_vaapi", "elapsed_s": 25},
+        {"encoder": "hevc_vaapi", "elapsed_s": -1},
+    ]
+    estimate = archive._eta(recent, active, 4, 100)
+    assert estimate == {"eta_samples": 2, "eta_encoder": "hevc_vaapi", "eta_seconds": None}
+    recent.insert(0, {"encoder": "hevc_vaapi", "elapsed_s": 20})
+    assert archive._eta(recent, active, 4, 100)["eta_seconds"] == 4 * 21 + 16
+    assert archive._eta(recent, active, 0, 150)["eta_seconds"] == 1
+    assert archive._eta(recent, None, 4, 100)["eta_seconds"] == 84
+    assert archive._eta(recent, None, 0, 100)["eta_seconds"] == 0
+
+
+async def test_eta_uses_skips_and_ignores_untimed_legacy_rows(source, monkeypatch):
+    def reject(*args, **kwargs):
+        raise CodecRejected("quality")
+
+    monkeypatch.setattr(archive, "transcode", reject)
+    assert await tick()
+    result = await get_status()
+    assert result["eta_samples"] == 1 and result["eta_encoder"] == "libx265"
+    async with session_scope() as session:
+        row = await session.get(HevcArchive, source[1])
+        row.evidence = {"path": source[0].name}
+    assert (await get_status())["eta_samples"] == 0
 
 
 @pytest.fixture
@@ -286,7 +321,7 @@ async def test_intel_fallback_without_touching_gpu(source, intel_worker, monkeyp
     assert archive._intel_device() is None
 
 
-@pytest.mark.parametrize("reason,second", [("quality", 27), ("size_savings", 29)])
+@pytest.mark.parametrize("reason,second", [("quality", 27), ("size_savings", 28)])
 async def test_intel_retry_and_verified_accounting(
     source, intel_worker, monkeypatch, reason, second
 ):
@@ -297,25 +332,26 @@ async def test_intel_retry_and_verified_accounting(
     def encode(path, target, **kwargs):
         assert kwargs["min_ssim"] == 0.97 and kwargs["min_savings"] == 0.10
         assert kwargs["vaapi_device"] == "/dev/dri/renderD128"
-        attempts.append(kwargs["qp"])
+        attempts.append((kwargs["qp"], kwargs["high_effort"]))
         if len(attempts) == 1:
             raise CodecRejected(reason)
         return original(path, target, **kwargs)
 
     monkeypatch.setattr(archive, "transcode", encode)
     assert await tick()
-    assert attempts == [28, second]
+    assert attempts == [(28, False), (second, True)]
     assert src.read_bytes() == AFTER
     assert (await get_status())["intel_completed"] == 1
     async with session_scope() as session:
         proof = (await session.get(HevcArchive, rid)).evidence
         assert proof["encoder"] == "hevc_vaapi" and proof["qp"] == second
+        assert proof["elapsed_s"] > 0 and proof["high_effort"]
         assert "crf" not in proof
 
 
 async def test_intel_repeated_rejection_keeps_original(source, intel_worker, monkeypatch):
     def reject(*args, **kwargs):
-        raise CodecRejected("quality" if kwargs["qp"] == 28 else "size_savings")
+        raise CodecRejected("size_savings" if kwargs["high_effort"] else "quality")
 
     monkeypatch.setattr(archive, "transcode", reject)
     assert await tick()

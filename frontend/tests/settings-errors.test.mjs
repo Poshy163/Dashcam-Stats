@@ -122,6 +122,28 @@ test('Storage shows saved HEVC status and confirms lossy replacement before edit
   await show({ enabled: true, running: 1, encoder: 'hevc_vaapi', analysisActive: true })
   assert.match(panel(), /Waiting for analysis/)
   assert.doesNotMatch(panel(), /Converting/)
+  assert.doesNotMatch(panel(), /Estimating|Estimated finish/, 'older servers omit the timing fields')
+  await show({ enabled: true, running: 1, etaSamples: 2, etaSeconds: null })
+  assert.match(panel(), /Estimating time remaining · 2 of 3 clips timed/)
+  encoderFields = { ...encoderFields, eta_samples: 12, eta_encoder: 'hevc_vaapi', eta_seconds: 180000 }
+  const active = await api.retention.hevc()
+  await show(active)
+  assert.match(panel(), /Estimated processing time left · 2 days 2h/)
+  assert.match(panel(), /Based on 12 recent Intel VAAPI clips, including skips/)
+  assert.match(panel(), /Estimated finish/)
+  const updatedAt = view.client.getQueryState(['retention', 'hevc']).dataUpdatedAt
+  const time = view.root.root.findByProps({ 'aria-label': 'H.265 archive' }).findByType('time')
+  assert.equal(time.props.dateTime, new Date(updatedAt + 180000000).toISOString())
+  for (const hold of [{ paused: true }, { backupActive: true }, { analysisActive: true }, { running: 0 }]) {
+    await show({ ...active, ...hold })
+    assert.match(panel(), /Estimated processing time left/)
+    assert.doesNotMatch(panel(), /Estimated finish/)
+  }
+  await show({ ...active, enabled: false })
+  assert.doesNotMatch(panel(), /Estimated finish|Estimated processing time left/)
+  await show({ ...active, eligible: 0, running: 0, etaSeconds: 0 })
+  assert.match(panel(), /No eligible clips left/)
+  assert.doesNotMatch(panel(), /Estimated finish/)
 })
 
 test('a failed save on another category keeps both drafts and exposes navigation to its invalid field', async t => {

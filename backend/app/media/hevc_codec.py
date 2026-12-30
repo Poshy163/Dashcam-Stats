@@ -280,6 +280,7 @@ def transcode(
     cancel: Cancel = None,
     vaapi_device: str | None = None,
     qp: int = 28,
+    high_effort: bool = False,
     run_gpu: Callable[[list[str], BinaryIO], None] | None = None,
 ) -> CodecReport:
     """Write a new HEVC candidate. The caller owns GPU arbitration and child reaping.
@@ -319,9 +320,10 @@ def transcode(
             "CQP",
             "-qp",
             str(qp),
-            "-g",
-            "25",
         ]
+        if high_effort:
+            encoder.extend(["-compression_level", "1", "-bf", "3", "-b_depth", "2"])
+        encoder.extend(["-g", "25"])
     else:
         encoder = [
             "-c:v",

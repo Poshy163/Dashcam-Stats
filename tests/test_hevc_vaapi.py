@@ -31,6 +31,7 @@ def files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     return source, tmp_path / "candidate.partial"
 
 
+@pytest.mark.parametrize("high_effort", [False, True])
 @pytest.mark.parametrize(
     ("video", "levels"),
     [
@@ -39,7 +40,9 @@ def files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         ({"pix_fmt": "yuv420p", "color_range": "tv"}, "tv"),
     ],
 )
-def test_gpu_preserves_range_stream_order_and_timing(files, monkeypatch, video, levels):
+def test_gpu_preserves_range_stream_order_and_timing(
+    files, monkeypatch, video, levels, high_effort
+):
     source, target = files
     calls = []
 
@@ -53,6 +56,12 @@ def test_gpu_preserves_range_stream_order_and_timing(files, monkeypatch, video, 
         assert args.index("-vaapi_device") < args.index("-i")
         assert "-copyts" in args and "-hwaccel" not in args and "-crf" not in args
         assert args[-1] == "pipe:1"
+        retry = ["-compression_level", "1", "-bf", "3", "-b_depth", "2"]
+        if high_effort:
+            gop = args.index("-g")
+            assert args[gop - len(retry) : gop] == retry
+        else:
+            assert not set(retry[::2]).intersection(args)
         for name, value in {
             "-vaapi_device": DEVICE,
             "-vf": f"scale=in_range={levels}:out_range={levels},format=nv12,hwupload",
@@ -78,7 +87,9 @@ def test_gpu_preserves_range_stream_order_and_timing(files, monkeypatch, video, 
 
     monkeypatch.setattr(codec, "_inspect", inspect)
     monkeypatch.setattr(codec, "_quality", verify)
-    report = codec.transcode(source, target, vaapi_device=DEVICE, qp=26, run_gpu=encode)
+    report = codec.transcode(
+        source, target, vaapi_device=DEVICE, qp=26, run_gpu=encode, high_effort=high_effort
+    )
     assert calls == ["source", "encode", "candidate", "verify"]
     assert report.ssim == 0.98 and report.savings == 0.5
     assert source.read_bytes() == ORIGINAL

@@ -4,10 +4,10 @@ import { useSearchParams } from 'react-router-dom'
 
 import Spinner from '@/components/Spinner'
 import { ErrorState, PageHeader } from '@/components/ui'
-import { DISPLAY_SETTINGS_KEY } from '@/lib/useDisplaySettings'
+import { DISPLAY_SETTINGS_KEY, useDisplaySettings } from '@/lib/useDisplaySettings'
 import { api, type HevcArchiveStatus } from '@/lib/api'
 import { cn } from '@/lib/cn'
-import { formatBytes, formatDate, formatRelative } from '@/lib/format'
+import { formatBytes, formatDate, formatDuration, formatRelative } from '@/lib/format'
 import { invalidateAnalysisQueries } from '@/lib/queryInvalidation'
 import type { RetentionPlan, SettingDef } from '@/lib/types'
 import { removeSavedDraft } from '@/lib/settingsDraft'
@@ -1006,6 +1006,46 @@ function archiveNote(reason: string) {
   }
 }
 
+function archiveDuration(seconds: number) {
+  if (seconds < 60) return 'under a minute'
+  if (seconds < 86_400) return formatDuration(seconds)
+  const hours = Math.round(seconds / 3600)
+  const days = Math.floor(hours / 24)
+  return `${days} day${days === 1 ? '' : 's'}${hours % 24 ? ` ${hours % 24}h` : ''}`
+}
+
+function ArchiveEstimate({ status, updatedAt }: { status: HevcArchiveStatus; updatedAt: number }) {
+  const { data: display } = useDisplaySettings(false)
+  const { etaSeconds, etaSamples, etaEncoder } = status
+  if (!status.enabled || etaSamples == null) return null
+  if (!status.eligible && !status.running) return <p className="hint">No eligible clips left.</p>
+  if (etaSeconds == null || etaSamples < 3) {
+    return <p className="hint">Estimating time remaining · {etaSamples} of 3 clips timed</p>
+  }
+  const active = status.running > 0 && !status.paused && !status.backupActive && !status.analysisActive
+  const finish = new Date(updatedAt + etaSeconds * 1000)
+  const encoder = etaEncoder === 'hevc_vaapi' ? 'Intel VAAPI ' : etaEncoder === 'libx265' ? 'CPU x265 ' : ''
+  return (
+    <div className="space-y-1">
+      <p className="text-sm font-medium">
+        Estimated processing time left · {archiveDuration(etaSeconds)}
+      </p>
+      {active && (
+        <p className="text-sm">
+          Estimated finish · <time dateTime={finish.toISOString()}>{finish.toLocaleString(undefined, {
+            timeZone: display?.timezone, weekday: 'short', day: 'numeric', month: 'short',
+            hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
+          })}</time>
+        </p>
+      )}
+      <p className="hint">
+        Based on {etaSamples.toLocaleString()} recent {encoder}clips, including skips.
+        Assumes uninterrupted processing. Analysis, backups and new clips can delay completion.
+      </p>
+    </div>
+  )
+}
+
 function HevcArchivePanel() {
   const query = useQuery({
     queryKey: ['retention', 'hevc'],
@@ -1052,6 +1092,7 @@ function HevcArchivePanel() {
               Converted by encoder · Intel VAAPI {status.intelCompleted.toLocaleString()} · CPU x265 {(status.completed - status.intelCompleted).toLocaleString()}
             </p>
           )}
+          <ArchiveEstimate status={status} updatedAt={query.dataUpdatedAt} />
           {status.lastReason && (
             <p className="hint break-words">Latest note · {archiveNote(status.lastReason)}</p>
           )}
