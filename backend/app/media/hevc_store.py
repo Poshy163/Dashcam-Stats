@@ -22,10 +22,10 @@ from app.db.session import _acquire_file_lock, _release_file_lock
 
 
 @contextmanager
-def publication_lock(path: Path | None = None) -> Iterator[None]:
+def publication_lock(path: Path | None = None, *, cpu_slot: int | None = None) -> Iterator[None]:
     """Short, non-blocking cross-process lock for the web and worker containers."""
     key = (
-        "encoder"
+        ("encoder" if cpu_slot is None else f"cpu-retry-{cpu_slot}")
         if path is None
         else hashlib.sha256(os.fsencode(str(path.absolute()))).hexdigest()[:2]
     )

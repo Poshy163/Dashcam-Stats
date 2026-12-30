@@ -755,6 +755,18 @@ SETTINGS: tuple[SettingDef, ...] = (
         requires="storage.hevc_intel",
     ),
     SettingDef(
+        "storage.hevc_cpu_retry",
+        "Retry skipped front clips with CPU x265",
+        "bool",
+        False,
+        "storage",
+        "Give unchanged front-camera clips that missed the 10% savings target one more "
+        "try while analysis and backups are idle. The CPU can work alongside Intel. "
+        "Passing the same size and quality checks permanently replaces the original "
+        "with a lossy H.265 copy. Protected and event clips remain excluded.",
+        requires="storage.hevc_enabled",
+    ),
+    SettingDef(
         "storage.max_footage_gb",
         "Maximum dashcam footage",
         "int",

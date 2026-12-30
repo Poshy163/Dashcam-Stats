@@ -67,10 +67,12 @@ test('Storage shows saved HEVC status and confirms lossy replacement before edit
   const key = 'storage.hevc_enabled'
   const intel = 'storage.hevc_intel'
   const parallel = 'storage.hevc_parallel'
+  const cpu = 'storage.hevc_cpu_retry'
   const storage = { key: 'storage', label: 'Storage', description: '', settings: [
     { ...field(key, 'Archive', 'bool', false), dangerous: true },
     { ...field(intel, 'Intel encoding', 'bool', true), requires: key },
     { ...field(parallel, 'Parallel encoding', 'bool', true), requires: intel },
+    { ...field(cpu, 'Retry skipped front clips with CPU x265', 'bool', false), requires: key },
   ] }
   const oldFetch = globalThis.fetch
   t.after(() => { globalThis.fetch = oldFetch })
@@ -102,6 +104,7 @@ test('Storage shows saved HEVC status and confirms lossy replacement before edit
   assert.match(panel(), /Eligible31Active0Converted18Skipped1Errors0Saved1.0 MB/)
   assert.match(panel(), /saved too little space/)
   assert.equal(view.input(intel).props.disabled, true)
+  assert.equal(view.input(cpu).props.disabled, true)
   assert.equal(view.input(parallel).props.disabled, true, 'the archive is off even though Intel is selected')
   await act(async () => view.input(key).props.onChange({ target: { checked: true } }))
   assert.equal(view.input(key).props.checked, false)
@@ -111,6 +114,7 @@ test('Storage shows saved HEVC status and confirms lossy replacement before edit
   assert.equal(view.input(parallel).props.disabled, false)
   await act(async () => view.input(intel).props.onChange({ target: { checked: false } }))
   assert.equal(view.input(parallel).props.disabled, true)
+  assert.equal(view.input(cpu).props.disabled, false, 'CPU retries depend only on the archive')
   assert.match(text(view.root.root), /Requires “Intel encoding” to be enabled/)
   await act(async () => view.input(intel).props.onChange({ target: { checked: true } }))
   assert.equal(view.input(parallel).props.disabled, false)
@@ -185,6 +189,78 @@ test('Storage shows saved HEVC status and confirms lossy replacement before edit
   await show({ ...active, etaParallel: false, etaBatches: 0, clipsPerHour: 81 })
   assert.match(panel(), /81 clips\/hour/)
   assert.doesNotMatch(panel(), /parallel batches|Parallel batch|retrying/)
+  assert.doesNotMatch(panel(), /CPU retry queue/, 'older servers have no second queue')
+})
+
+test('Storage shows a separate CPU retry ETA with independent samples, saves and activity', async t => {
+  const view = await mount(t, 'storage')
+  const key = 'storage.hevc_enabled'
+  const cpu = 'storage.hevc_cpu_retry'
+  const storage = { key: 'storage', label: 'Storage', description: '', settings: [
+    field(key, 'Archive', 'bool', true),
+    { ...field(cpu, 'Retry skipped front clips with CPU x265', 'bool', false), requires: key },
+  ] }
+  const oldFetch = globalThis.fetch
+  t.after(() => { globalThis.fetch = oldFetch })
+  globalThis.fetch = async () => new Response(JSON.stringify({
+    enabled: true, paused: false, backup_active: false, analysis_active: false,
+    eligible: 31, running: 2, completed: 18, skipped: 3, errors: 0,
+    saved_bytes: 10485760, last_reason: null, encoder: 'hevc_vaapi',
+    parallel_active: true, fallback_active: 1, eta_batches: 5, eta_parallel: true,
+    eta_samples: 10, eta_seconds: 180000, clips_per_hour: 155,
+    cpu_retry: {
+      enabled: true, eligible: 3, running: 1, completed: 2, skipped: 1, errors: 0,
+      saved_bytes: 1048576, last_reason: 'quality', eta_samples: 3, eta_seconds: 7200,
+      clips_per_hour: 2,
+    },
+  }))
+  const active = await api.retention.hevc()
+  const show = async (changes = {}, retry = {}) => {
+    await act(async () => {
+      view.client.setQueryData(['retention', 'hevc'], {
+        ...active, ...changes, cpuRetry: { ...active.cpuRetry, ...retry },
+      })
+      await new Promise(resolve => setTimeout(resolve, 0))
+    })
+  }
+  await show({}, { enabled: false, running: 0 })
+  await act(async () => {
+    view.client.setQueryData(['settings'], [...categories(), storage])
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  const archive = () => text(view.root.root.findByProps({ 'aria-label': 'H.265 archive' }))
+  const queue = () => view.root.root.findByProps({ 'aria-label': 'CPU retry queue' })
+  const panel = () => text(queue())
+  await act(async () => view.input(cpu).props.onChange({ target: { checked: true } }))
+  assert.match(panel(), /Off/, 'a draft does not start the retry queue')
+  assert.doesNotMatch(panel(), /Estimated finish|Estimated processing time left/)
+  await show({}, { etaSamples: 2, etaSeconds: null, clipsPerHour: null })
+  assert.match(panel(), /Estimating time remaining · 2 of 3 clips timed/)
+  assert.match(archive(), /155 clips\/hour/)
+  await show()
+  assert.match(archive(), /Main queue · Converting with Intel VAAPI/)
+  assert.match(archive(), /Main waiting31Main active2Converted18Skipped3Errors0Saved10\.0 MB/)
+  assert.match(panel(), /Converting with CPU x265/)
+  assert.match(panel(), /Eligible3Active1Converted2Skipped1Errors0Saved1\.0 MB/)
+  assert.match(panel(), /2 clips\/hour/)
+  assert.match(panel(), /Based on 3 recent CPU x265 clips/)
+  assert.match(panel(), /lost too much detail/)
+  assert.doesNotMatch(panel(), /parallel|Intel|retrying|155 clips\/hour/i)
+  const updatedAt = view.client.getQueryState(['retention', 'hevc']).dataUpdatedAt
+  assert.equal(queue().findByType('time').props.dateTime, new Date(updatedAt + 7200000).toISOString())
+  await show({ running: 0, eligible: 0 })
+  assert.match(panel(), /Estimated finish/, 'CPU work can outlast the primary queue')
+  for (const hold of [{ paused: true }, { backupActive: true }, { analysisActive: true }]) {
+    await show(hold)
+    assert.match(panel(), /Queue paused|Waiting for backup|Waiting for analysis/)
+    assert.doesNotMatch(panel(), /Estimated finish|Converting/)
+  }
+  await show({ enabled: false })
+  assert.match(panel(), /Stopping/)
+  assert.doesNotMatch(panel(), /Estimated finish|Estimated processing time left/)
+  await show({}, { eligible: 0, running: 0, etaSeconds: 0 })
+  assert.match(panel(), /No eligible clips left/)
+  assert.doesNotMatch(panel(), /Estimated finish/)
 })
 
 test('a failed save on another category keeps both drafts and exposes navigation to its invalid field', async t => {

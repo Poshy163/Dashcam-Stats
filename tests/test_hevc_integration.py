@@ -74,7 +74,9 @@ def _front_clip(executable: str, path: Path) -> None:
     )
 
 
+@pytest.mark.parametrize("retry", [False, True])
 async def test_real_hevc_backfill_preserves_analysis_and_skips_protected_clips(
+    retry,
     db_session,
     app_config,
     ffmpeg_path: str,
@@ -121,7 +123,19 @@ async def test_real_hevc_backfill_preserves_analysis_and_skips_protected_clips(
     assert not await hevc_archive.process_one(cancel)
     assert hevc_store.digest(clip) == original_hash
     await settings.set("storage.hevc_enabled", True)
-    assert await hevc_archive.process_one(cancel)
+    if retry:
+        # Force the first decision, then run the actual CPU retry end to end.
+        def size_miss(*args, **kwargs):
+            raise hevc_archive.CodecRejected("size_savings")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(hevc_archive, "transcode", size_miss)
+            assert await hevc_archive.process_one(cancel)
+        assert hevc_store.digest(clip) == original_hash
+        await settings.set("storage.hevc_cpu_retry", True)
+        assert await hevc_archive.process_one(cancel, cpu_slot=0)
+    else:
+        assert await hevc_archive.process_one(cancel)
     job = await db_session.get(HevcArchive, regular.id)
     assert job and job.state == "completed", job.detail if job else None
     assert job.evidence["source_hash"] == original_hash
@@ -159,3 +173,7 @@ async def test_real_hevc_backfill_preserves_analysis_and_skips_protected_clips(
     stats = await hevc_archive.status(db_session)
     assert stats["completed"] == 1 and stats["eligible"] == 0
     assert stats["saved_bytes"] == original_size - regular.size_bytes
+    if retry:
+        assert stats["cpu_retry"]["completed"] == 1
+        assert stats["cpu_retry"]["eligible"] == 0
+        assert job.evidence["verified_digest"] == hevc_store.digest(clip)

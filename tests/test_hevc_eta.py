@@ -2,7 +2,7 @@
 
 import pytest
 
-from app.media.hevc_eta import eta
+from app.media.hevc_eta import CPU_SLOTS, cpu_eta, eta
 
 
 def _pair(key, end=19, start=0):
@@ -102,3 +102,60 @@ def test_window_cuts_off_incomplete_oldest_pair_and_handles_empty_queue():
     assert eta(history, [], 0, 100)["eta_seconds"] == 0
     assert eta([], None, 1, 100)["clips_per_hour"] is None
     assert eta([], None, 0, 100)["eta_seconds"] == 0
+
+
+def _retries():
+    return [{"encoder": "libx265", "elapsed_s": elapsed} for elapsed in (89, 99, 109)]
+
+
+@pytest.mark.parametrize(
+    ("starts", "queued", "seconds"),
+    [
+        ([], 0, 0),
+        ([], 1, 100),
+        ([], 4, 200),
+        ([], 5, 300),
+        ([90], 0, 89),
+        ([90], 1, 100),  # The free slot can start without waiting for its peer.
+        ([90], 2, 189),
+        ([90, 25], 0, 89),
+        ([90, 25], 1, 124),  # Remaining durations are 89 and 24 seconds.
+        ([25, 90], 3, 224),
+        ([25, 90], 4, 289),
+        ([0, 0], 0, 1),
+        ([101], 0, 99),
+        ([None], 0, 99),
+        ([True], 0, 99),
+        ([float("-inf")], 0, 99),
+    ],
+)
+def test_cpu_eta_distributes_current_backlog_across_independent_slots(starts, queued, seconds):
+    assert CPU_SLOTS == 2
+    active = [{"encoder": "libx265", "started_unix_s": start} for start in starts]
+    assert cpu_eta(_retries(), active, queued, 100) == {
+        "eta_seconds": seconds,
+        "eta_samples": 3,
+        "clips_per_hour": 72,
+    }
+
+
+def test_cpu_eta_requires_three_valid_recent_retries_unless_drained():
+    pair = _pair("retry")
+    pair[0]["encoder"] = "libx265"
+    recent = (
+        _retries()[:2]
+        + pair
+        + [{"encoder": "hevc_vaapi", "elapsed_s": 27}]
+        + [{"encoder": "libx265", "elapsed_s": t} for t in (0, True, -1, 7201, None)]
+        + [{}] * 54
+        + _retries()
+    )
+    pending = {"eta_seconds": None, "eta_samples": 2, "clips_per_hour": None}
+    assert cpu_eta(recent, [], 1, 100) == pending
+    assert cpu_eta(recent, [{"encoder": "libx265"}], 0, 100) == pending
+    assert cpu_eta(recent, [], 0, 100) == {**pending, "eta_seconds": 0}
+
+
+def test_cpu_eta_rounds_once_after_scheduling_all_retries():
+    recent = [{"encoder": "libx265", "elapsed_s": 10.25}] * 3
+    assert cpu_eta(recent, [], 7, 100)["eta_seconds"] == 45

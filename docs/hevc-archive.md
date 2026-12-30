@@ -14,6 +14,18 @@ A low-power size, quality or output verification miss sends only that clip throu
 
 The regular Intel encoder uploads NV12 at the original colour range and starts at constant QP 28. A size or quality miss triggers one higher-effort Intel attempt using deeper frame prediction. It keeps QP 28 for a size miss and uses QP 27 for a quality miss. The first candidate that passes every check replaces the source. If neither qualifies, the original stays. A disabled or unavailable accelerator uses libx265 at CRF 27. Driver encode failures or timeouts trigger a ten-minute CPU fallback before another hardware attempt. This does not change the OpenVINO failure state.
 
+## CPU retries for skipped front clips
+
+**Settings → Storage → Retry skipped front clips with CPU x265** is off by default. Enable it with the main archive switch on to give each eligible front clip one extra attempt. This includes older skips. Two low-priority CPU slots work independently of Intel and yield to analysis, backups and processing pauses. Each slot takes the oldest eligible size skip first. A retry can permanently replace the original only after passing every normal check.
+
+The retry requires a completed front recording ending in `_camera_0.ts`, the same location, source size and fingerprint, and a prior `size_savings` skip. The worker rechecks protection, camera locks and the original file. New skips include a full source digest for comparison on retry. A failed size or quality check leaves the H.264 original in place and ends retries for that source. Errors, other skip reasons, rear recordings and already converted clips do not enter this queue.
+
+The CPU uses x265 fast at CRF 26.7 with three frame threads per clip. Its keyframe interval can reach 100 frames, about four seconds at 25 fps. Seeking may need extra decoding. Stream-copy exports can retain packets from before the requested start even when playback hides them. Re-encode an excerpt and check the resulting file if the precise boundaries matter before sharing.
+
+The CPU panel shows its own waiting, active, converted, skipped, error and saved-byte totals. Its ETA appears after three timed CPU decisions. It uses the latest 64 successful or skipped retries, allows for partly completed jobs in both slots and estimates the current backlog only. New skips can extend that estimate. The main ETA retains the original decision timings, including Intel fallbacks. Overall totals count each recording once, so a successful retry moves a previously skipped clip to converted.
+
+Disable the CPU switch to stop new attempts and interrupt encodes without switching off Intel. A pre-commit interruption restores the original skip for later. Each slot recovers its own pending publication at startup, including when the CPU switch is off. Before downgrading to a version without CPU retries, disable the retry switch and wait for its active count to reach zero.
+
 ## Eligibility and checks
 
 * Require completed, present, settled H.264 MPEG-TS recordings with matching scanner metadata and no active job. Ignore protected, event, ignored, deleted, pending and ambiguous clips. Newly seen LockVideo names are recorded before camera folders are combined. Older clips whose lock provenance was lost cannot be distinguished from ordinary footage without a retained flag.
@@ -24,7 +36,7 @@ The regular Intel encoder uploads NV12 at the original colour range and starts a
 
 ## Monitoring and recovery
 
-The panel reports clips per hour, estimated time remaining and a local finish time after three complete batches or three single-clip timings. A pair contributes the elapsed time from its shared start until the later completion, plus one pacing delay. A retry is part of that time. The estimate uses matching timings from the latest 64 conversions and skips, subtracts time already spent on the current batch, and budgets a full batch for an odd last clip until it starts. Interrupted, incomplete and failed batches do not count. The rate includes skips and estimates queue processing, not the number of verified replacements. Future backups, queued analysis, new files and the mix of footage can move the finish time.
+The panel reports clips per hour, estimated time remaining and a local finish time after three complete batches or three single-clip timings. A pair contributes the elapsed time from its shared start until the later completion, plus one pacing delay. A regular Intel fallback is part of that time. The estimate uses matching timings from the latest 64 conversions and skips, subtracts time already spent on the current batch, and budgets a full batch for an odd last clip until it starts. Interrupted, incomplete and failed batches do not count. The rate counts both skips and verified replacements. Future backups, queued analysis, new files and the mix of footage can move the finish time.
 
 The Storage panel and authenticated `GET /api/retention/hevc` report the active encoder, batch activity, clips retried, low-power completions, total completions by encoder and cumulative bytes saved. Earlier conversions count as CPU jobs. The existing processing pause stops conversion too. A skip means the original was kept. A different source fingerprint allows a fresh decision. Inspect the `hevc_archives` row and worker logs before retrying an error.
 

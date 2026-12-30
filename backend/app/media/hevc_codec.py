@@ -281,7 +281,7 @@ def transcode(
     source: Path,
     target: Path,
     *,
-    crf: int = 21,
+    crf: float = 21,
     min_savings: float = 0.10,
     min_ssim: float = 0.97,
     cancel: Cancel = None,
@@ -289,6 +289,7 @@ def transcode(
     qp: int = 28,
     high_effort: bool = False,
     low_power: bool = False,
+    cpu_retry: bool = False,
     run_gpu: Callable[[list[str], BinaryIO], None] | None = None,
 ) -> CodecReport:
     """Write a new HEVC candidate. The caller owns GPU arbitration and child reaping.
@@ -298,6 +299,8 @@ def transcode(
     """
     if not (0 <= min_savings <= 1 and 0 <= min_ssim <= 1 and 0 <= crf <= 51):
         raise ValueError("Invalid archive quality policy")
+    if cpu_retry and (vaapi_device is not None or run_gpu is not None or low_power or high_effort):
+        raise ValueError("CPU retry cannot use VAAPI")
     if vaapi_device is not None:
         if not vaapi_device or run_gpu is None:
             raise ValueError("VAAPI requires a device and a gated runner")
@@ -335,6 +338,9 @@ def transcode(
             encoder.extend(["-compression_level", "1", "-bf", "3", "-b_depth", "2"])
         encoder.extend(["-g", "25"])
     else:
+        # Only the independent retry queue trades longer seek intervals for
+        # improved compression. Keep the ordinary CPU fallback unchanged.
+        threads, keyint = (3, 100) if cpu_retry else (2, 25)
         encoder = [
             "-c:v",
             "libx265",
@@ -343,11 +349,11 @@ def transcode(
             "-crf",
             str(crf),
             "-threads:v",
-            "2",
+            str(threads),
             "-x265-params",
             # Dedicated frame threads avoid x265's per-NUMA worker pools. The latter
             # try to set affinity inside restricted Docker guests even with -threads.
-            "pools=none:frame-threads=2:log-level=error:keyint=25",
+            f"pools=none:frame-threads={threads}:log-level=error:keyint={keyint}",
         ]
     args = [
         ffmpeg_path(),
@@ -388,7 +394,7 @@ def transcode(
     ]
     # Create exclusively and stream to this descriptor so ffmpeg can never overwrite
     # an existing path, including the source or a symlink to it.
-    verify_digest = vaapi_device is not None and low_power
+    verify_digest = cpu_retry or (vaapi_device is not None and low_power)
     with target.open("x+b" if verify_digest else "xb") as stream:
         created = os.fstat(stream.fileno())
         try:

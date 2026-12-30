@@ -896,30 +896,34 @@ export interface OBDLoggerEvent {
   buildGitSha: string
 }
 
-export interface HevcArchiveStatus {
+interface HevcQueueStatus {
   enabled: boolean
-  paused: boolean
-  backupActive: boolean
-  analysisActive: boolean
   eligible: number
   running: number
-  encoder?: 'hevc_vaapi' | 'libx265' | 'mixed' | null
-  parallelActive?: boolean
-  fallbackActive?: number
   completed: number
-  intelCompleted?: number
-  parallelCompleted?: number
-  parallelFallbacks?: number
-  etaSeconds?: number | null
-  etaSamples?: number
-  etaBatches?: number
-  etaParallel?: boolean
-  clipsPerHour?: number | null
-  etaEncoder?: 'hevc_vaapi' | 'libx265' | 'mixed' | null
   skipped: number
   errors: number
   savedBytes: number
   lastReason: string | null
+  etaSeconds?: number | null
+  etaSamples?: number
+  clipsPerHour?: number | null
+}
+
+export interface HevcArchiveStatus extends HevcQueueStatus {
+  paused: boolean
+  backupActive: boolean
+  analysisActive: boolean
+  cpuRetry?: HevcQueueStatus
+  encoder?: 'hevc_vaapi' | 'libx265' | 'mixed' | null
+  parallelActive?: boolean
+  fallbackActive?: number
+  intelCompleted?: number
+  parallelCompleted?: number
+  parallelFallbacks?: number
+  etaBatches?: number
+  etaParallel?: boolean
+  etaEncoder?: 'hevc_vaapi' | 'libx265' | 'mixed' | null
 }
 
 export interface RecordingFilters extends Query {

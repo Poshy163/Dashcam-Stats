@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 import subprocess
@@ -80,21 +81,28 @@ def _clip(ffmpeg_path: str, path: Path, *, front: bool) -> None:
     )
 
 
-@pytest.mark.parametrize("front", [True, False])
+@pytest.mark.parametrize(("front", "cpu_retry"), [(True, False), (False, False), (True, True)])
 def test_real_cpu_encode_preserves_q30_timeline_and_streams(
-    ffmpeg_path: str, tmp_path: Path, front: bool
+    ffmpeg_path: str, tmp_path: Path, front: bool, cpu_retry: bool
 ) -> None:
     source = tmp_path / "recorded clip.ts"
     target = tmp_path / "candidate.tmp"
     _clip(ffmpeg_path, source, front=front)
     original = source.read_bytes()
-    report = codec.transcode(source, target)
+    report = (
+        codec.transcode(source, target, cpu_retry=True, crf=26.7)
+        if cpu_retry
+        else codec.transcode(source, target)
+    )
     assert source.read_bytes() == original
     assert report.source_bytes == len(original)
     assert report.output_bytes == target.stat().st_size
     assert report.frames == (45 if front else 60)
     assert (report.width, report.height) == (320, 180)
     assert report.savings >= 0.10 and report.ssim >= 0.97
+    assert report.verified_digest == (
+        hashlib.sha256(target.read_bytes()).hexdigest() if cpu_retry else None
+    )
     assert abs(report.duration_s - report.output_duration_s) <= 0.05
     before, after = codec._inspect(source, None), codec._inspect(target, None, encoded=True)
     assert before.video["codec_name"] == "h264" and after.video["codec_name"] == "hevc"
@@ -166,8 +174,9 @@ def test_rejects_unknown_private_streams(monkeypatch: pytest.MonkeyPatch, tmp_pa
 @pytest.mark.parametrize(
     "scenario", ["size_savings", "quality", "existing", "cancelled", "changed"]
 )
+@pytest.mark.parametrize("cpu_retry", [False, True])
 def test_no_publish_or_overwrite_on_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str, cpu_retry: bool
 ) -> None:
     source, target = tmp_path / "source.ts", tmp_path / "candidate.tmp"
     original = b"video" * 188
@@ -175,7 +184,14 @@ def test_no_publish_or_overwrite_on_failure(
 
     def encode(argv, timeout, cancel, output):
         assert "libx265" in argv and "-copyts" in argv and "passthrough" in argv
-        assert "-hwaccel" not in argv
+        assert "-hwaccel" not in argv and "-vaapi_device" not in argv
+        threads, keyint = (3, 100) if cpu_retry else (2, 25)
+        assert argv[argv.index("-preset") + 1] == "fast"
+        assert argv[argv.index("-threads:v") + 1] == str(threads)
+        assert argv[argv.index("-x265-params") + 1] == (
+            f"pools=none:frame-threads={threads}:log-level=error:keyint={keyint}"
+        )
+        assert argv[argv.index("-crf") + 1] == ("26.7" if cpu_retry else "21")
         output.write(original if scenario == "size_savings" else b"output")
         if scenario == "cancelled":
             raise RuntimeError("cancelled")
@@ -186,17 +202,29 @@ def test_no_publish_or_overwrite_on_failure(
     monkeypatch.setattr(codec, "_inspect", lambda *args, **kwargs: _probe())
     monkeypatch.setattr(codec, "_quality", lambda *args: 0.9 if scenario == "quality" else 1.0)
     monkeypatch.setattr(codec, "_run", encode)
+    kwargs = {"cpu_retry": True, "crf": 26.7} if cpu_retry else {}
     if scenario == "existing":
         target.write_bytes(b"preexisting")
         with pytest.raises(FileExistsError):
-            codec.transcode(source, target)
+            codec.transcode(source, target, **kwargs)
         assert target.read_bytes() == b"preexisting"
     else:
         error = RuntimeError if scenario in ("cancelled", "changed") else codec.CodecRejected
         with pytest.raises(error, match=scenario):
-            codec.transcode(source, target)
+            codec.transcode(source, target, **kwargs)
         assert not target.exists()
     assert source.read_bytes() == (b"new input" if scenario == "changed" else original)
+
+
+def test_cpu_retry_cannot_use_intel(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="CPU retry"):
+        codec.transcode(
+            tmp_path / "source.ts",
+            tmp_path / "candidate.tmp",
+            cpu_retry=True,
+            vaapi_device="/dev/dri/renderD128",
+            run_gpu=lambda *_: pytest.fail("CPU retry invoked Intel"),
+        )
 
 
 def test_cancellation_reaps_a_running_child() -> None:
@@ -212,3 +240,14 @@ def test_partial_decode_is_not_a_quality_score(
     monkeypatch.setattr(codec, "_run", lambda *args: b"n:1 All:0.999999 (60.0)\n")
     with pytest.raises(codec.CodecRejected, match="frame_count"):
         codec._quality(tmp_path / "a", tmp_path / "b", 2, None)
+
+
+def test_a_single_bad_frame_fails_even_when_the_mean_passes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scores = [0.999] * 9 + [0.879999]
+    stats = "".join(f"n:{n} All:{value:.6f}\n" for n, value in enumerate(scores, 1))
+    monkeypatch.setattr(codec, "ffmpeg_path", lambda: "unused")
+    monkeypatch.setattr(codec, "_run", lambda *args: stats.encode())
+    with pytest.raises(codec.CodecRejected, match="quality"):
+        codec._quality(tmp_path / "a", tmp_path / "b", len(scores), None)

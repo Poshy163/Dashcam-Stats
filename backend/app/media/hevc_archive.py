@@ -1,4 +1,4 @@
-"""One idle-only archive worker for new and historical completed recordings.
+"""Idle-only archive queues for new and historical completed recordings.
 
 The decision is made on the untouched original. No SQL transaction spans a
 transcode or a media read. A persistent intent row and the pinned original bridge
@@ -16,6 +16,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import BinaryIO
 
@@ -41,7 +42,7 @@ from app.db.session import session_scope
 from app.hardware.ffmpeg import archive_pair_slot, intel_media_lock, probe, run_archive_encoder
 from app.media import hevc_store as store
 from app.media.hevc_codec import CodecRejected, CodecReport, transcode
-from app.media.hevc_eta import BETWEEN_CLIPS_S, ETA_WINDOW
+from app.media.hevc_eta import BETWEEN_CLIPS_S, CPU_SLOTS, ETA_WINDOW, cpu_eta
 from app.media.hevc_eta import eta as _eta
 from app.retention.idle import spared_condition
 from app.retention.safety import evaluate_safety
@@ -51,6 +52,7 @@ from app.workers import queue
 log = get_logger(__name__)
 ACTIVE = ("encoding", "publishing", "finalizing")
 CRF = 27
+RETRY_CRF = 26.7
 MIN_SAVINGS = 0.10
 MIN_SSIM = 0.97
 _gpu_retry_at = 0.0
@@ -121,6 +123,98 @@ def _eligible():
     )
 
 
+def _retry_enabled() -> bool:
+    return bool(get_settings_service().get_nowait("storage.hevc_cpu_retry", False))
+
+
+def _slot():
+    # Missing on all original jobs, including archives from older builds.
+    return HevcArchive.evidence["cpu_slot"].as_integer()
+
+
+def _retry_candidates(root: Path):
+    return (
+        select(Recording, HevcArchive)
+        .join(HevcArchive, HevcArchive.recording_id == Recording.id)
+        .where(
+            _source(),
+            func.lower(Recording.filename).endswith("_camera_0.ts", autoescape=True),
+            HevcArchive.state == "skipped",
+            HevcArchive.detail == "size_savings",
+            _slot().is_(None),
+            HevcArchive.source_fingerprint == Recording.fingerprint,
+            HevcArchive.source_bytes == Recording.size_bytes,
+            HevcArchive.evidence["path"].as_string() == Recording.rel_path,
+            HevcArchive.evidence["root"].as_string() == str(root),
+        )
+    )
+
+
+async def _retry_status(session: AsyncSession, active: list[dict]) -> dict:
+    root = await get_settings_service().footage_dir()
+    remaining = await session.scalar(
+        _retry_candidates(root).with_only_columns(func.count(Recording.id))
+    )
+    rows = (
+        await session.execute(
+            select(
+                HevcArchive.state,
+                func.count(),
+                func.sum(HevcArchive.source_bytes - HevcArchive.output_bytes),
+            )
+            .where(_slot().is_not(None))
+            .group_by(HevcArchive.state)
+        )
+    ).all()
+    counts = {state: count for state, count, _ in rows}
+    recent = await session.scalars(
+        select(HevcArchive.evidence)
+        .where(_slot().is_not(None), HevcArchive.state.in_(("completed", "skipped")))
+        .order_by(HevcArchive.updated_at.desc())
+        .limit(ETA_WINDOW)
+    )
+    return {
+        **cpu_eta(list(recent), active, remaining, time.time()),
+        "enabled": _retry_enabled(),
+        "eligible": remaining,
+        "running": len(active),
+        "completed": counts.get("completed", 0),
+        "skipped": counts.get("skipped", 0),
+        "errors": counts.get("error", 0),
+        "saved_bytes": sum(int(saved or 0) for state, _, saved in rows if state == "completed"),
+        "last_reason": await session.scalar(
+            select(HevcArchive.detail)
+            .where(_slot().is_not(None), HevcArchive.detail.is_not(None))
+            .order_by(HevcArchive.updated_at.desc())
+            .limit(1)
+        ),
+    }
+
+
+async def _primary_history(session: AsyncSession) -> list[dict]:
+    # A retry owns the same durable row. Preserve the original completion time
+    # and pair membership, even while the retry is running or being recovered.
+    fresh = await session.execute(
+        select(HevcArchive.recording_id, HevcArchive.updated_at, HevcArchive.evidence)
+        .where(_slot().is_(None), HevcArchive.state.in_(("completed", "skipped")))
+        .order_by(HevcArchive.updated_at.desc())
+        .limit(ETA_WINDOW)
+    )
+    history = {rid: (at.isoformat(), data) for rid, at, data in fresh}
+    prior_at = HevcArchive.evidence["primary_at"].as_string()
+    retries = await session.execute(
+        select(HevcArchive.recording_id, HevcArchive.evidence)
+        .where(_slot().is_not(None))
+        .order_by(prior_at.desc())
+        .limit(ETA_WINDOW)
+    )
+    # A concurrent claim between these reads can return the same recording twice.
+    for rid, job in retries:
+        history[rid] = (job["primary_at"], job["primary"])
+    ordered = sorted(history.values(), key=lambda item: item[0], reverse=True)
+    return [job for _, job in ordered[:ETA_WINDOW]]
+
+
 async def status(session: AsyncSession) -> dict:
     rows = (
         await session.execute(
@@ -137,6 +231,8 @@ async def status(session: AsyncSession) -> dict:
     active = list(
         await session.scalars(select(HevcArchive.evidence).where(HevcArchive.state.in_(ACTIVE)))
     )
+    retries = [job for job in active if "cpu_slot" in job]
+    active = [job for job in active if "cpu_slot" not in job]
     methods = {job["encoder"] for job in active if job.get("encoder")}
     fast, fallback = (
         await session.execute(
@@ -145,24 +241,22 @@ async def status(session: AsyncSession) -> dict:
                     HevcArchive.state == "completed",
                     HevcArchive.evidence["low_power"].as_boolean().is_(True),
                 ),
-                func.count().filter(HevcArchive.evidence["fallback"].as_string().is_not(None)),
+                func.count().filter(
+                    HevcArchive.evidence["fallback"].as_string().is_not(None)
+                    | HevcArchive.evidence["primary"]["fallback"].as_string().is_not(None)
+                ),
             ).select_from(HevcArchive)
         )
     ).one()
-    recent = await session.scalars(
-        select(HevcArchive.evidence)
-        .where(HevcArchive.state.in_(("completed", "skipped")))
-        .order_by(HevcArchive.updated_at.desc())
-        .limit(ETA_WINDOW)
-    )
     return {
-        **_eta(list(recent), active, remaining, time.time()),
+        **_eta(await _primary_history(session), active, remaining, time.time()),
+        "cpu_retry": await _retry_status(session, retries),
         "enabled": _enabled(),
         "paused": queue.is_paused(),
         "backup_active": _transfers_active(),
         "analysis_active": bool(await session.scalar(_analysis_pending())),
         "eligible": remaining,
-        "running": sum(counts.get(s, 0) for s in ACTIVE),
+        "running": len(active),
         "encoder": "mixed" if len(methods) > 1 else next(iter(methods), None),
         "parallel_active": any(job.get("batch_id") for job in active),
         "fallback_active": sum(bool(job.get("fallback")) for job in active),
@@ -289,7 +383,7 @@ async def _finish(swap: store.Swap, job: HevcArchive) -> None:
     forget_tree_measurements()
 
 
-async def _recover(job: HevcArchive, root: Path, rec: Recording) -> None:
+async def _recover(job: HevcArchive, root: Path, rec: Recording, *, failed: bool = False) -> None:
     if job.evidence["path"] != rec.rel_path or job.evidence["root"] != str(root):
         raise OSError("archive location changed")
     swap = store.Swap(await asyncio.to_thread(_resolve, root, rec), job.evidence["token"])
@@ -307,8 +401,31 @@ async def _recover(job: HevcArchive, root: Path, rec: Recording) -> None:
                 swap.discard()
 
     await asyncio.to_thread(restore)
+    if failed:
+        # A failed publication must never briefly expose an eligible
+        # skip to another slot before the terminal error is recorded.
+        await _set_state(job, "error", "publication_failed")
+        return
     async with session_scope() as session:
-        await session.delete(await session.merge(job))
+        if "cpu_slot" in job.evidence:
+            # A cancellation must leave the original size skip in the CPU
+            # backlog, never turn it into a new primary encode.
+            await session.execute(
+                update(HevcArchive)
+                .where(
+                    HevcArchive.recording_id == job.recording_id,
+                    HevcArchive.evidence["token"].as_string() == job.evidence["token"],
+                )
+                .values(
+                    state="skipped",
+                    detail="size_savings",
+                    output_bytes=None,
+                    updated_at=datetime.fromisoformat(job.evidence["primary_at"]),
+                    evidence=job.evidence["primary"],
+                )
+            )
+        else:
+            await session.delete(await session.merge(job))
 
 
 def _hardware_enabled() -> bool:
@@ -466,7 +583,8 @@ async def _encode(
             transcode,
             swap.path,
             swap.target,
-            crf=CRF,
+            crf=RETRY_CRF if "cpu_slot" in job.evidence else CRF,
+            cpu_retry="cpu_slot" in job.evidence,
             min_ssim=MIN_SSIM,
             min_savings=MIN_SAVINGS,
             cancel=cancelled,
@@ -498,7 +616,18 @@ def _codec_policy(device: str | None) -> dict:
 
 async def _prepare(clip: _Clip, sample: int) -> None:
     src, rec = clip.swap.path, clip.rec
+    # Every slot commits its intent before coming here. Even if two slots
+    # race, the last one to begin must budget for all earlier encodes.
+    async with session_scope() as session:
+        reserved = await session.scalar(
+            select(func.sum(HevcArchive.source_bytes)).where(HevcArchive.state == "encoding")
+        )
+    if (await asyncio.to_thread(shutil.disk_usage, src.parent)).free < (reserved or 0) + 1024**3:
+        raise Changed
     clip.source_hash = await asyncio.to_thread(_check_source, src, (rec.size_bytes, rec.mtime_ns))
+    previous_hash = clip.job.evidence.get("primary", {}).get("source_hash")
+    if previous_hash and previous_hash != clip.source_hash:
+        raise CodecRejected("source_hash_changed")
     if await fingerprint_file(src, sample) != rec.fingerprint:
         raise CodecRejected("source_fingerprint_changed")
 
@@ -590,6 +719,7 @@ async def _convert(clip: _Clip, sample: int, cancel: threading.Event) -> None:
         return (
             cancel.is_set()
             or _busy()
+            or ("cpu_slot" in job.evidence and not _retry_enabled())
             or (paired and (not _parallel_enabled() or not _hardware_enabled()))
         )
 
@@ -702,6 +832,8 @@ async def _complete(clip: _Clip, root: Path, sample: int, cancel: threading.Even
         await _convert(clip, sample, cancel)
     except CodecRejected as exc:
         await asyncio.to_thread(swap.discard)
+        if clip.source_hash:
+            job.evidence = {**job.evidence, "source_hash": clip.source_hash}
         await _set_state(job, "skipped", exc.reason)
     except Exception as exc:
         # Re-read durable state, including after an uncertain SQL COMMIT.
@@ -709,9 +841,9 @@ async def _complete(clip: _Clip, root: Path, sample: int, cancel: threading.Even
             saved = await session.get(HevcArchive, rec.id)
         if saved and saved.state in ("publishing", "finalizing"):
             if saved.state == "publishing":
-                await _recover(saved, root, rec)
-                if not isinstance(exc, Changed) and not isinstance(exc, TimeoutError):
-                    await _set_state(saved, "error", "publication_failed")
+                await _recover(
+                    saved, root, rec, failed=not isinstance(exc, (Changed, TimeoutError))
+                )
             if isinstance(exc, Changed):
                 return False
             raise
@@ -732,20 +864,87 @@ async def _complete(clip: _Clip, root: Path, sample: int, cancel: threading.Even
     return True
 
 
-async def process_one(cancel: threading.Event) -> bool:
-    """Run one recovery or one batch under the caller's singleton lock."""
+async def _claim_retry(
+    rec: Recording, prior: HevcArchive, root: Path, slot: int, started: float
+) -> HevcArchive | None:
+    """Only one CPU slot may replace a given skipped intent, even across processes."""
+    job = HevcArchive(
+        recording_id=rec.id,
+        source_fingerprint=rec.fingerprint,
+        source_bytes=rec.size_bytes,
+        state="encoding",
+        updated_at=utcnow(),
+        evidence={
+            "encoder": "libx265",
+            "crf": RETRY_CRF,
+            "cpu_slot": slot,
+            "primary": prior.evidence,
+            "primary_at": prior.updated_at.isoformat(),
+            "path": rec.rel_path,
+            "root": str(root),
+            "token": uuid.uuid4().hex,
+            "started_unix_s": started,
+        },
+    )
+    async with session_scope() as session:
+        claim = await session.execute(
+            update(HevcArchive)
+            .where(
+                HevcArchive.recording_id == rec.id,
+                HevcArchive.updated_at == prior.updated_at,
+                HevcArchive.source_fingerprint == rec.fingerprint,
+                HevcArchive.state == "skipped",
+                HevcArchive.detail == "size_savings",
+                _slot().is_(None),
+                exists().where(_same_source(rec)),
+            )
+            .values(
+                state=job.state,
+                updated_at=job.updated_at,
+                detail=None,
+                output_bytes=None,
+                evidence=job.evidence,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        return job if claim.rowcount == 1 else None
+
+
+async def process_one(cancel: threading.Event, *, cpu_slot: int | None = None) -> bool:
+    """Recover or encode only work owned by the caller's cross-process lock."""
     started = time.time()
-    device = _intel_device()
+    root = Path(await get_settings_service().footage_dir())
+    device = _intel_device() if cpu_slot is None else None
+    prior = None
     pair = device is not None and _parallel_enabled() and time.monotonic() >= _pair_retry_at
     async with session_scope() as session:
         pending = await session.scalar(
-            select(HevcArchive).where(HevcArchive.state.in_(ACTIVE)).limit(1)
+            select(HevcArchive)
+            .where(
+                HevcArchive.state.in_(ACTIVE),
+                _slot().is_(None) if cpu_slot is None else _slot() == cpu_slot,
+            )
+            .limit(1)
         )
         if pending:
             saved = await session.get(Recording, pending.recording_id)
             records = [saved] if saved else []
-        elif _busy() or await session.scalar(_analysis_pending()):
+        elif (
+            (cpu_slot is not None and not _retry_enabled())
+            or _busy()
+            or await session.scalar(_analysis_pending())
+        ):
             return False
+        elif cpu_slot is not None:
+            candidate = (
+                await session.execute(
+                    _retry_candidates(root).order_by(HevcArchive.updated_at, Recording.id).limit(1)
+                )
+            ).first()
+            if not candidate:
+                return False
+            rec, prior = candidate
+            records = [rec]
         else:
             records = list(
                 await session.scalars(
@@ -757,7 +956,6 @@ async def process_one(cancel: threading.Event) -> bool:
             )
     if not records or cancel.is_set():
         return False
-    root = Path(await get_settings_service().footage_dir())
     async with session_scope() as session:
         report = await evaluate_safety(session, root, measure_max_age_s=60)
     if not report.ok or not report.writable:
@@ -776,13 +974,33 @@ async def process_one(cancel: threading.Event) -> bool:
             log.error("manual review required for HEVC recovery", recording_id=rec.id)
         return True
 
+    sample = int(get_settings_service().get_nowait("scanner.fingerprint_bytes"))
+    if cpu_slot is not None:
+        if cancel.is_set() or _busy() or not _retry_enabled() or await _analysis_active():
+            return False
+        rec = records[0]
+        job = await _claim_retry(rec, prior, root, cpu_slot, started)
+        if job is None:
+            # The other slot won the race. Check the next clip after normal pacing.
+            return True
+        try:
+            swap = store.Swap(await asyncio.to_thread(_resolve, root, rec), job.evidence["token"])
+        except (OSError, PathTraversalError):
+            await _set_state(job, "error", "unsafe_path")
+            return True
+        clip = _Clip(rec, job, swap, None)
+        try:
+            await _prepare(clip, sample)
+        except Exception as error:
+            clip.failure = error
+        return await _complete(clip, root, sample, cancel)
+
     if len(records) == 2:
         # Leave room for both temporary outputs plus the normal safety reserve.
         available = (await asyncio.to_thread(shutil.disk_usage, root)).free
         if available < sum(rec.size_bytes for rec in records) + 1024**3:
             records = records[:1]
     batch_id = uuid.uuid4().hex if len(records) == 2 else None
-    sample = int(get_settings_service().get_nowait("scanner.fingerprint_bytes"))
     clips = []
     for rec in records:
         token = uuid.uuid4().hex
@@ -829,8 +1047,7 @@ async def process_one(cancel: threading.Event) -> bool:
     if device and len(clips) == 2 and all(c.failure is None for c in clips):
         await _try_pair(clips, device, cancel)
 
-    # No independent process_one calls. Finish successful candidates before
-    # spending time on retries. The next tick recovers any uncertain commit.
+    # Publish successful candidates first. Recover uncertain commits on the next tick.
     worked = not clips
     for clip in sorted(clips, key=lambda c: c.report is None):
         done = await _complete(clip, root, sample, cancel)
@@ -838,7 +1055,9 @@ async def process_one(cancel: threading.Event) -> bool:
     return worked
 
 
-async def run(stop: threading.Event, startup: tuple[asyncio.Task, ...] = ()) -> None:
+async def run(
+    stop: threading.Event, startup: tuple[asyncio.Task, ...] = (), *, cpu_slot: int | None = None
+) -> None:
     """Only the primary worker starts this loop. Never occupy a queue worker."""
     if startup:
         # Never launch VAAPI alongside render-node discovery or model compilation.
@@ -846,10 +1065,10 @@ async def run(stop: threading.Event, startup: tuple[asyncio.Task, ...] = ()) -> 
         await asyncio.wait(startup)
     while not stop.is_set():
         try:
-            with store.publication_lock():
+            with store.publication_lock(cpu_slot=cpu_slot):
                 # A task cancellation cannot stop an in-flight filesystem thread.
                 # Signal cancellation first, then drain before releasing ownership.
-                batch = asyncio.create_task(process_one(stop))
+                batch = asyncio.create_task(process_one(stop, cpu_slot=cpu_slot))
                 try:
                     worked = await asyncio.shield(batch)
                 except asyncio.CancelledError:
@@ -865,11 +1084,15 @@ async def run(stop: threading.Event, startup: tuple[asyncio.Task, ...] = ()) -> 
 @contextlib.asynccontextmanager
 async def lifespan(*startup: asyncio.Task):
     stop = threading.Event()
-    task = asyncio.create_task(run(stop, startup), name="hevc-archive")
+    tasks = [asyncio.create_task(run(stop, startup), name="hevc-archive")]
+    tasks.extend(
+        asyncio.create_task(run(stop, startup, cpu_slot=i), name=f"hevc-cpu-retry-{i}")
+        for i in range(CPU_SLOTS)
+    )
     try:
         yield
     finally:
         stop.set()
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)

@@ -1,9 +1,10 @@
-"""Wall-clock estimates for the single-worker HEVC archive schedule."""
+"""Wall-clock estimates for the primary HEVC archive and independent CPU retries."""
 
 import math
 from collections import defaultdict
 
 BETWEEN_CLIPS_S = 1
+CPU_SLOTS = 2
 ETA_WINDOW = 64
 
 
@@ -28,6 +29,47 @@ def _timed(row: dict) -> bool:
     return (
         isinstance(elapsed, (float, int)) and not isinstance(elapsed, bool) and 0 < elapsed <= 7200
     )
+
+
+def cpu_eta(recent: list[dict], active: list[dict], remaining: int, now_s: float) -> dict:
+    """Time to drain the current CPU backlog, excluding future skips from the primary queue.
+
+    The caller scopes evidence to retries and excludes active recordings from remaining.
+    Each slot starts its next job independently of the other slot's progress.
+    """
+    timings = [
+        row["elapsed_s"]
+        for row in recent[:ETA_WINDOW]
+        if isinstance(row, dict) and _mode(row) == ("libx265", False) and _timed(row)
+    ]
+    seconds = None
+    rate = None
+    if len(timings) >= 3:
+        mean = sum(timings) / len(timings)
+        pace = mean + BETWEEN_CLIPS_S
+        rate = 3600 * CPU_SLOTS / pace
+        slots = [0.0] * CPU_SLOTS
+        for i, job in enumerate(active[:CPU_SLOTS]):
+            start = job.get("started_unix_s")
+            spent = 0.0
+            if (
+                isinstance(start, (float, int))
+                and not isinstance(start, bool)
+                and math.isfinite(start)
+            ):
+                spent = max(0, now_s - start)
+            slots[i] = max(1, mean - spent)
+
+        # Slot finish times differ by less than one pace. Every full round
+        # adds a clip to each slot. Any tail goes to the earliest free slot.
+        rounds, tail = divmod(remaining, CPU_SLOTS)
+        slots.sort()
+        for i in range(tail):
+            slots[i] += pace
+        seconds = math.ceil(rounds * pace + max(slots))
+    elif not remaining and not active:
+        seconds = 0
+    return {"eta_seconds": seconds, "eta_samples": len(timings), "clips_per_hour": rate}
 
 
 def eta(recent: list[dict], active: list[dict] | dict | None, remaining: int, now_s: float) -> dict:

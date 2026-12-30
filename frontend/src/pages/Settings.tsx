@@ -1068,11 +1068,65 @@ function ArchiveEstimate({ status, updatedAt }: { status: HevcArchiveStatus; upd
   )
 }
 
+function ArchiveCounters({ status }: { status: HevcArchiveStatus }) {
+  return (
+    <dl className="grid grid-cols-3 gap-x-2 gap-y-3 pt-1 md:grid-cols-6">
+      {([
+        [status.cpuRetry ? 'Main waiting' : 'Eligible', status.eligible],
+        [status.cpuRetry ? 'Main active' : 'Active', status.running],
+        ['Converted', status.completed],
+        ['Skipped', status.skipped],
+        ['Errors', status.errors],
+        ['Saved', formatBytes(status.savedBytes)],
+      ] as const).map(([label, value]) => (
+        <div key={label}>
+          <dt className="text-xs text-content-muted">{label}</dt>
+          <dd className={cn('tabular text-sm font-semibold', label === 'Errors' && status.errors > 0 && 'text-state-error')}>
+            {typeof value === 'number' ? value.toLocaleString() : value}
+          </dd>
+        </div>
+      ))}
+    </dl>
+  )
+}
+
+function CpuRetryPanel({ status, updatedAt }: { status: HevcArchiveStatus; updatedAt: number }) {
+  if (!status.cpuRetry) return null
+  // Only the pause signals are shared. Intel batches and their timings belong to the main queue.
+  const retry: HevcArchiveStatus = {
+    ...status.cpuRetry,
+    enabled: status.enabled && status.cpuRetry.enabled,
+    paused: status.paused,
+    backupActive: status.backupActive,
+    analysisActive: status.analysisActive,
+    encoder: 'libx265',
+    etaEncoder: 'libx265',
+  }
+  return (
+    <section className="space-y-2 border-t border-border pt-3" aria-label="CPU retry queue">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h4 className="text-sm font-semibold">CPU retry queue</h4>
+        <span className="text-xs font-medium text-content-muted" role="status">{archiveActivity(retry)}</span>
+      </div>
+      <p className="hint">
+        Each eligible front clip that saved less than 10% gets one more attempt when enabled.
+        Archive totals include these results. The estimate covers only the current retry queue.
+      </p>
+      <ArchiveCounters status={retry} />
+      <ArchiveEstimate status={retry} updatedAt={updatedAt} />
+      {retry.lastReason && (
+        <p className="hint break-words">Latest retry note · {archiveNote(retry.lastReason)}</p>
+      )}
+    </section>
+  )
+}
+
 function HevcArchivePanel() {
   const query = useQuery({
     queryKey: ['retention', 'hevc'],
     queryFn: api.retention.hevc,
-    refetchInterval: ({ state }) => state.data?.enabled || state.data?.running ? 15_000 : 60_000,
+    refetchInterval: ({ state }) =>
+      state.data?.enabled || state.data?.running || state.data?.cpuRetry?.running ? 15_000 : 60_000,
   })
   const status = query.data
   return (
@@ -1080,7 +1134,9 @@ function HevcArchivePanel() {
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 className="text-sm font-semibold">H.265 archive</h3>
         {status && !query.isError && (
-          <span className="text-xs font-medium text-content-muted" role="status">{archiveActivity(status)}</span>
+          <span className="text-xs font-medium text-content-muted" role="status">
+            {status.cpuRetry && 'Main queue · '}{archiveActivity(status)}
+          </span>
         )}
       </div>
       <p className="text-xs text-state-warn">
@@ -1092,23 +1148,7 @@ function HevcArchivePanel() {
         <ErrorState title="Could not load archive progress" error={query.error} retry={() => query.refetch()} />
       ) : status && (
         <>
-          <dl className="grid grid-cols-3 gap-x-2 gap-y-3 pt-1 md:grid-cols-6">
-            {([
-              ['Eligible', status.eligible],
-              ['Active', status.running],
-              ['Converted', status.completed],
-              ['Skipped', status.skipped],
-              ['Errors', status.errors],
-              ['Saved', formatBytes(status.savedBytes)],
-            ] as const).map(([label, value]) => (
-              <div key={label}>
-                <dt className="text-xs text-content-muted">{label}</dt>
-                <dd className={cn('tabular text-sm font-semibold', label === 'Errors' && status.errors > 0 && 'text-state-error')}>
-                  {typeof value === 'number' ? value.toLocaleString() : value}
-                </dd>
-              </div>
-            ))}
-          </dl>
+          <ArchiveCounters status={status} />
           {status.intelCompleted != null && (
             <p className="hint tabular">
               Converted by encoder · Intel VAAPI {status.intelCompleted.toLocaleString()} · CPU x265 {(status.completed - status.intelCompleted).toLocaleString()}
@@ -1123,6 +1163,7 @@ function HevcArchivePanel() {
           {status.lastReason && (
             <p className="hint break-words">Latest note · {archiveNote(status.lastReason)}</p>
           )}
+          <CpuRetryPanel status={status} updatedAt={query.dataUpdatedAt} />
         </>
       )}
     </section>
