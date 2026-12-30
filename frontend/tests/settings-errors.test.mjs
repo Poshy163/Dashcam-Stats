@@ -70,12 +70,14 @@ test('Storage shows saved HEVC status and confirms lossy replacement before edit
   ] }
   const oldFetch = globalThis.fetch
   t.after(() => { globalThis.fetch = oldFetch })
+  let encoderFields = {}
   globalThis.fetch = async url => {
     assert.equal(url, '/api/retention/hevc')
     return new Response(JSON.stringify({
       enabled: false, paused: false, backup_active: false, analysis_active: false,
       eligible: 31, running: 0, completed: 18, skipped: 1, errors: 0,
       saved_bytes: 1048576, last_reason: 'size_savings',
+      ...encoderFields,
     }))
   }
   const status = await api.retention.hevc()
@@ -109,6 +111,17 @@ test('Storage shows saved HEVC status and confirms lossy replacement before edit
   assert.match(panel(), /Queue paused/)
   await show({ enabled: true, running: 1 })
   assert.match(panel(), /Converting/)
+  assert.doesNotMatch(panel(), /Intel VAAPI|CPU x265/, 'older servers do not report the encoder')
+  encoderFields = { enabled: true, running: 1, encoder: 'hevc_vaapi', intel_completed: 12 }
+  await show(await api.retention.hevc())
+  assert.match(panel(), /Converting with Intel VAAPI/)
+  assert.match(panel(), /Intel VAAPI 12 · CPU x265 6/)
+  await show({ enabled: true, running: 1, encoder: 'libx265', intelCompleted: 0 })
+  assert.match(panel(), /Converting with CPU x265/)
+  assert.match(panel(), /Intel VAAPI 0 · CPU x265 18/)
+  await show({ enabled: true, running: 1, encoder: 'hevc_vaapi', analysisActive: true })
+  assert.match(panel(), /Waiting for analysis/)
+  assert.doesNotMatch(panel(), /Converting/)
 })
 
 test('a failed save on another category keeps both drafts and exposes navigation to its invalid field', async t => {

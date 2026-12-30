@@ -79,7 +79,9 @@ async def analysis_runtime() -> AsyncIterator[None]:
     # waits on the same shared cache this fills.
     warm = asyncio.create_task(warm_models(), name="warm-models")
     try:
-        async with contextlib.nullcontext() if cpu_assist else hevc_archive.lifespan():
+        async with (
+            contextlib.nullcontext() if cpu_assist else hevc_archive.lifespan(_hardware, warm)
+        ):
             yield
     finally:
         for task in (_hardware, warm):

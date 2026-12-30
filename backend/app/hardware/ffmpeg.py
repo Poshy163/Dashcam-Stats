@@ -20,6 +20,7 @@ import asyncio
 import contextlib
 import json
 import math
+import os
 import shutil
 import tempfile
 import time
@@ -28,7 +29,7 @@ from collections import deque
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 import numpy as np
 
@@ -426,7 +427,11 @@ async def _shared_launch_slot():
 
 
 async def _spawn_media(
-    cmd: list[str], *, settle: bool = True, **kwargs: Any
+    cmd: list[str],
+    *,
+    settle: bool = True,
+    cancel: Callable[[], bool] | None = None,
+    **kwargs: Any,
 ) -> asyncio.subprocess.Process:
     """Start an ffmpeg/ffprobe process without another one initialising beside it.
 
@@ -440,6 +445,9 @@ async def _spawn_media(
     and skips the wait.
     """
     async with _media_launch_lock(), _shared_launch_slot():
+        # A backup or analysis request can arrive while waiting for the launch slot.
+        if cancel is not None and cancel():
+            raise RuntimeError("cancelled")
         proc = await asyncio.create_subprocess_exec(*cmd, **kwargs)
         if settle:
             # Held past the spawn on purpose: `create_subprocess_exec` returns at exec, and
@@ -693,6 +701,50 @@ async def _run_process(
         raise
     await _close_child(proc, child, graceful=True)
     return proc.returncode or 0, out, err
+
+
+async def run_archive_encoder(
+    cmd: list[str], output: BinaryIO, cancel: Callable[[], bool], timeout: float = 1800
+) -> None:
+    """Borrow the idle Intel media slot and stream directly to the caller's private file."""
+    if cancel():
+        raise RuntimeError("cancelled")
+    gate = intel_media_lock()
+    # The archive has no reason to queue behind inference or a stuck child.
+    if gate.locked() or any(child["gated"] for child in gate.live_children()):
+        raise RuntimeError("gpu_unavailable")
+    try:
+        async with asyncio.timeout(timeout), gate:
+            if cancel():
+                raise RuntimeError("cancelled")
+            if not gate.gpu_safe():
+                raise RuntimeError("gpu_unavailable")
+            # Error-only logging. Never buffer or disclose diagnostics from the recording.
+            with tempfile.TemporaryFile() as errors:
+                proc = await _spawn_media(
+                    cmd,
+                    settle=True,
+                    cancel=cancel,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=output,
+                    stderr=errors,
+                )
+                child = _register_child(proc, "HEVC archive", gated=True)
+                try:
+                    while True:
+                        if cancel():
+                            raise RuntimeError("cancelled")
+                        if proc.returncode or os.fstat(errors.fileno()).st_size:
+                            raise RuntimeError("ffmpeg_failed")
+                        if proc.returncode is not None:
+                            return
+                        await asyncio.sleep(0.1)
+                finally:
+                    await _close_child(proc, child, graceful=False)
+    except TimeoutError:
+        raise RuntimeError("ffmpeg_timeout") from None
+    except OSError:
+        raise RuntimeError("gpu_unavailable") from None
 
 
 async def _run(

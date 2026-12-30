@@ -1,4 +1,4 @@
-"""Low-priority, CPU-only HEVC encoding of closed Q30 MPEG-TS recordings.
+"""Low-priority HEVC encoding of closed Q30 MPEG-TS recordings.
 
 The caller owns scheduling and publication. A successful result leaves a new, verified
 candidate at the requested path. The source is always opened read-only.
@@ -278,10 +278,22 @@ def transcode(
     min_savings: float = 0.10,
     min_ssim: float = 0.97,
     cancel: Cancel = None,
+    vaapi_device: str | None = None,
+    qp: int = 28,
+    run_gpu: Callable[[list[str], BinaryIO], None] | None = None,
 ) -> CodecReport:
-    """Write a new HEVC candidate. Both savings and SSIM are fractions in [0, 1]."""
+    """Write a new HEVC candidate. The caller owns GPU arbitration and child reaping.
+
+    Only the encode runs under the GPU gate. Both paths decode the camera's H.264
+    Baseline stream on the CPU and share the same independent verification.
+    """
     if not (0 <= min_savings <= 1 and 0 <= min_ssim <= 1 and 0 <= crf <= 51):
         raise ValueError("Invalid archive quality policy")
+    if vaapi_device is not None:
+        if not vaapi_device or run_gpu is None:
+            raise ValueError("VAAPI requires a device and a gated runner")
+        if not 1 <= qp <= 51:
+            raise ValueError("Invalid VAAPI quantizer")
     if (
         source.is_symlink()
         or source.name.lower().startswith("pre_")
@@ -292,6 +304,39 @@ def transcode(
     if not initial.st_size or initial.st_size % 188:
         raise CodecRejected("invalid_source")
     before = _inspect(source, cancel)
+    if vaapi_device is not None:
+        # The Q30 can mark full range via either the pixel format or the VUI.
+        # Preserve sample values when converting planar 4:2:0 to NV12 for upload.
+        levels = "pc" if _full_range(before.video) else "tv"
+        encoder = [
+            "-vf",
+            f"scale=in_range={levels}:out_range={levels},format=nv12,hwupload",
+            "-color_range:v",
+            levels,
+            "-c:v",
+            "hevc_vaapi",
+            "-rc_mode",
+            "CQP",
+            "-qp",
+            str(qp),
+            "-g",
+            "25",
+        ]
+    else:
+        encoder = [
+            "-c:v",
+            "libx265",
+            "-preset",
+            "fast",
+            "-crf",
+            str(crf),
+            "-threads:v",
+            "2",
+            "-x265-params",
+            # Dedicated frame threads avoid x265's per-NUMA worker pools. The latter
+            # try to set affinity inside restricted Docker guests even with -threads.
+            "pools=none:frame-threads=2:log-level=error:keyint=25",
+        ]
     args = [
         ffmpeg_path(),
         "-nostdin",
@@ -299,6 +344,7 @@ def transcode(
         "error",
         "-xerror",
         "-copyts",
+        *(["-vaapi_device", vaapi_device] if vaapi_device is not None else []),
         "-threads",
         "2",
         "-protocol_whitelist",
@@ -311,18 +357,7 @@ def transcode(
         "0",
         "-c:a",
         "copy",
-        "-c:v",
-        "libx265",
-        "-preset",
-        "fast",
-        "-crf",
-        str(crf),
-        "-threads:v",
-        "2",
-        "-x265-params",
-        # Dedicated frame threads avoid x265's per-NUMA worker pools. The latter
-        # try to set affinity inside restricted Docker guests even with -threads.
-        "pools=none:frame-threads=2:log-level=error:keyint=25",
+        *encoder,
         "-fps_mode:v",
         "passthrough",
         "-enc_time_base:v",
@@ -344,7 +379,12 @@ def transcode(
     with target.open("xb") as stream:
         created = os.fstat(stream.fileno())
         try:
-            _run(args, 1800, cancel, stream)
+            if vaapi_device is not None and run_gpu is not None:
+                _check_cancel(cancel)
+                run_gpu(args, stream)
+                _check_cancel(cancel)
+            else:
+                _run(args, 1800, cancel, stream)
             stream.flush()
             os.fsync(stream.fileno())
             size = os.fstat(stream.fileno()).st_size

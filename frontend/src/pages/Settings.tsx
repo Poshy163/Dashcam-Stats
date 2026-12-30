@@ -988,7 +988,11 @@ function archiveActivity(status: HevcArchiveStatus) {
   if (status.paused) return 'Queue paused'
   if (status.backupActive) return 'Waiting for backup'
   if (status.analysisActive) return 'Waiting for analysis'
-  if (status.running) return 'Converting'
+  if (status.running) {
+    if (status.encoder === 'hevc_vaapi') return 'Converting with Intel VAAPI'
+    if (status.encoder === 'libx265') return 'Converting with CPU x265'
+    return 'Converting'
+  }
   return status.eligible ? 'Ready' : 'Idle'
 }
 
@@ -1043,6 +1047,11 @@ function HevcArchivePanel() {
               </div>
             ))}
           </dl>
+          {status.intelCompleted != null && (
+            <p className="hint tabular">
+              Converted by encoder · Intel VAAPI {status.intelCompleted.toLocaleString()} · CPU x265 {(status.completed - status.intelCompleted).toLocaleString()}
+            </p>
+          )}
           {status.lastReason && (
             <p className="hint break-words">Latest note · {archiveNote(status.lastReason)}</p>
           )}

@@ -12,13 +12,18 @@ import contextlib
 import os
 import shutil
 import threading
+import time
 import uuid
+from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
+from typing import BinaryIO
 
 from sqlalchemy import and_, exists, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.ai.openvino_session import gpu_backend_disabled, gpu_context_failed
+from app.core import roles
 from app.core.backup_priority import _transfers_active
 from app.core.logging import get_logger
 from app.core.paths import PathTraversalError, forget_tree_measurements, safe_join
@@ -33,9 +38,9 @@ from app.db.models import (
     utcnow,
 )
 from app.db.session import session_scope
-from app.hardware.ffmpeg import probe
+from app.hardware.ffmpeg import intel_media_lock, probe, run_archive_encoder
 from app.media import hevc_store as store
-from app.media.hevc_codec import CodecRejected, transcode
+from app.media.hevc_codec import CodecRejected, CodecReport, transcode
 from app.retention.idle import spared_condition
 from app.retention.safety import evaluate_safety
 from app.scanner.fingerprint import fingerprint_file
@@ -46,6 +51,7 @@ ACTIVE = ("encoding", "publishing", "finalizing")
 CRF = 27
 MIN_SAVINGS = 0.10
 MIN_SSIM = 0.97
+_gpu_retry_at = 0.0
 
 
 def _enabled() -> bool:
@@ -122,6 +128,7 @@ async def status(session: AsyncSession) -> dict:
         )
     ).all()
     counts = {state: count for state, count, _ in rows}
+    encoder = HevcArchive.evidence["encoder"].as_string()
     return {
         "enabled": _enabled(),
         "paused": queue.is_paused(),
@@ -129,6 +136,14 @@ async def status(session: AsyncSession) -> dict:
         "analysis_active": bool(await session.scalar(_analysis_pending())),
         "eligible": await session.scalar(select(func.count(Recording.id)).where(_eligible())),
         "running": sum(counts.get(s, 0) for s in ACTIVE),
+        "encoder": await session.scalar(
+            select(encoder).where(HevcArchive.state.in_(ACTIVE)).limit(1)
+        ),
+        "intel_completed": await session.scalar(
+            select(func.count(HevcArchive.recording_id)).where(
+                HevcArchive.state == "completed", encoder == "hevc_vaapi"
+            )
+        ),
         "completed": counts.get("completed", 0),
         "skipped": counts.get("skipped", 0),
         "errors": counts.get("error", 0),
@@ -263,10 +278,149 @@ async def _recover(job: HevcArchive, root: Path, rec: Recording) -> None:
         await session.delete(await session.merge(job))
 
 
+def _hardware_enabled() -> bool:
+    return (
+        roles.runs_analysis()
+        and not roles.is_cpu_assist()
+        and bool(get_settings_service().get_nowait("processing.hardware_acceleration"))
+        and not gpu_context_failed()
+        and gpu_backend_disabled() is None
+    )
+
+
+def _intel_device() -> str | None:
+    # Reuse the main worker's completed probe. VAAPI decode capability alone
+    # doesn't guarantee an HEVC encoder, so the first real encode can fall back.
+    from app.workers.runtime import hardware_snapshot
+
+    if time.monotonic() < _gpu_retry_at or not _hardware_enabled():
+        return None
+    hw = hardware_snapshot() or {}
+    decode = hw.get("decode", {})
+    if hw.get("gpu", {}).get("vendor") != "Intel" or not decode.get("vaapi_available"):
+        return None
+    device = decode.get("vaapi_device")
+    if not device or not intel_media_lock().gpu_safe():
+        return None
+    return device
+
+
+async def _intel_attempt(
+    swap: store.Swap, device: str, qp: int, interrupted: Callable[[], bool]
+) -> CodecReport:
+    from app.workers.worker import get_worker_pool
+
+    loop = asyncio.get_running_loop()
+    stop = threading.Event()
+
+    def cancelled() -> bool:
+        return stop.is_set() or interrupted()
+
+    def preempt() -> bool:
+        # Called on the worker event loop, including inside the child launch slot.
+        return cancelled() or bool(get_worker_pool().current_jobs()) or not _hardware_enabled()
+
+    async def launch(cmd: list[str], stream: BinaryIO) -> None:
+        if preempt() or await _analysis_active():
+            raise RuntimeError("cancelled")
+        if nice := shutil.which("nice"):
+            cmd = [nice, "-n", "10", *cmd]
+        await run_archive_encoder(cmd, stream, preempt)
+
+    def run_gpu(cmd: list[str], stream: BinaryIO) -> None:
+        # The codec owns the exclusive output descriptor on its thread. Keep it
+        # open until the shared media gate has stopped and reaped the child.
+        asyncio.run_coroutine_threadsafe(launch(cmd, stream), loop).result()
+
+    task = asyncio.create_task(
+        asyncio.to_thread(
+            transcode,
+            swap.path,
+            swap.target,
+            vaapi_device=device,
+            qp=qp,
+            run_gpu=run_gpu,
+            min_ssim=MIN_SSIM,
+            min_savings=MIN_SAVINGS,
+            cancel=cancelled,
+        )
+    )
+    try:
+        while not task.done():
+            await asyncio.wait({task}, timeout=0.5)
+            if not task.done() and (preempt() or await _analysis_active()):
+                stop.set()
+                break
+        return await asyncio.shield(task)
+    finally:
+        # A cancelled to_thread await cannot kill its thread. Drain it before
+        # another worker is allowed to recover this recording.
+        stop.set()
+        if not task.done():
+            await asyncio.gather(task, return_exceptions=True)
+
+
+async def _encode(
+    job: HevcArchive, swap: store.Swap, interrupted: Callable[[], bool], device: str | None
+) -> CodecReport:
+    global _gpu_retry_at
+    if device:
+        # One adjacent QP retry: a smaller number preserves more detail,
+        # a larger one saves more space. Neither changes the acceptance tests.
+        qp = job.evidence["qp"]
+        for attempt in range(2):
+            try:
+                return await _intel_attempt(swap, device, qp, interrupted)
+            except CodecRejected as exc:
+                if exc.reason in ("size_savings", "quality"):
+                    if attempt:
+                        raise
+                    qp += 1 if exc.reason == "size_savings" else -1
+                    job.evidence = {**job.evidence, "qp": qp}
+                    await _set_state(job, "encoding")
+                    continue
+                if exc.reason not in (
+                    "video_layout",
+                    "video_timing",
+                    "audio_mismatch",
+                    "frame_count",
+                    "invalid_output",
+                ):
+                    raise
+                # Unsupported stream layout on this driver. Try the same checks
+                # with the software encoder and the untouched source.
+                break
+            except RuntimeError as exc:
+                if str(exc) not in ("gpu_unavailable", "ffmpeg_failed", "ffmpeg_timeout"):
+                    raise
+                if str(exc) != "gpu_unavailable":
+                    _gpu_retry_at = time.monotonic() + 600
+                log.warning("HEVC hardware encode unavailable", reason=str(exc))
+                break
+        if interrupted() or await _analysis_active():
+            raise Changed
+        job.evidence.pop("qp", None)
+        job.evidence = {**job.evidence, "encoder": "libx265", "crf": CRF}
+        await _set_state(job, "encoding")
+    return await asyncio.to_thread(
+        transcode,
+        swap.path,
+        swap.target,
+        crf=CRF,
+        min_ssim=MIN_SSIM,
+        min_savings=MIN_SAVINGS,
+        cancel=interrupted,
+    )
+
+
 async def _convert(
     rec: Recording, job: HevcArchive, swap: store.Swap, cancel: threading.Event
 ) -> None:
     src = swap.path
+    device = _intel_device()
+    policy = {"encoder": "hevc_vaapi", "qp": 28} if device else {"encoder": "libx265", "crf": CRF}
+    job.evidence = {**job.evidence, **policy}
+    await _set_state(job, "encoding")
     sample = int(get_settings_service().get_nowait("scanner.fingerprint_bytes"))
     original = (rec.size_bytes, rec.mtime_ns)
     source_hash = await asyncio.to_thread(_check_source, src, original)
@@ -276,15 +430,7 @@ async def _convert(
     def interrupted() -> bool:
         return cancel.is_set() or _busy()
 
-    report = await asyncio.to_thread(
-        transcode,
-        src,
-        swap.target,
-        crf=CRF,
-        min_ssim=MIN_SSIM,
-        min_savings=MIN_SAVINGS,
-        cancel=interrupted,
-    )
+    report = await _encode(job, swap, interrupted, device)
     meta = await probe(swap.target)
     if (
         meta.video_codec != "hevc"
@@ -314,7 +460,6 @@ async def _convert(
     job.evidence = {
         **job.evidence,
         **asdict(report),
-        "crf": CRF,
         "source_hash": source_hash,
         "output_hash": output_hash,
         "output_fingerprint": fp,
@@ -403,7 +548,6 @@ async def process_one(cancel: threading.Event) -> bool:
     except (OSError, PathTraversalError):
         await _set_state(job, "error", "unsafe_path")
         return True
-    await _set_state(job, "encoding")
     try:
         await _convert(rec, job, swap, cancel)
     except CodecRejected as exc:
@@ -438,8 +582,12 @@ async def process_one(cancel: threading.Event) -> bool:
     return True
 
 
-async def run(stop: threading.Event) -> None:
+async def run(stop: threading.Event, startup: tuple[asyncio.Task, ...] = ()) -> None:
     """Only the primary worker starts this loop. Never occupy a queue worker."""
+    if startup:
+        # Never launch VAAPI alongside render-node discovery or model compilation.
+        # asyncio.wait leaves these runtime-owned tasks alone on shutdown.
+        await asyncio.wait(startup)
     while not stop.is_set():
         try:
             with store.publication_lock():
@@ -451,9 +599,9 @@ async def run(stop: threading.Event) -> None:
 
 
 @contextlib.asynccontextmanager
-async def lifespan():
+async def lifespan(*startup: asyncio.Task):
     stop = threading.Event()
-    task = asyncio.create_task(run(stop), name="hevc-archive")
+    task = asyncio.create_task(run(stop, startup), name="hevc-archive")
     try:
         yield
     finally:

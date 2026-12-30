@@ -1,9 +1,11 @@
 """Publication boundaries on a disposable library, including both crash windows."""
 
+import asyncio
 import threading
 from pathlib import Path
 
 import pytest
+from sqlalchemy import update
 
 from app.core.settings_service import get_settings_service
 from app.db.models import HevcArchive, ProcessingJob, Recording, RecordingState, StageState, utcnow
@@ -250,3 +252,150 @@ async def test_archive_status_route(client):
     assert result.status_code == 200
     assert result.json()["enabled"] is False
     assert result.json()["completed"] == 0
+
+
+@pytest.fixture
+async def intel_worker(source, monkeypatch):
+    from app.workers import runtime
+
+    device = "/dev/dri/renderD128"
+    hardware = {
+        "gpu": {"vendor": "Intel"},
+        "decode": {"vaapi_available": True, "vaapi_device": device},
+    }
+    monkeypatch.setattr(runtime, "hardware_snapshot", lambda: hardware)
+    monkeypatch.setattr(archive, "gpu_context_failed", lambda: False)
+    monkeypatch.setattr(archive, "gpu_backend_disabled", lambda: None)
+    monkeypatch.setattr(archive, "_gpu_retry_at", 0)
+    assert archive._intel_device() == device
+    return hardware
+
+
+@pytest.mark.parametrize("blocked", ["failed", "disabled", "other_vendor", "cpu_assist", "off"])
+async def test_intel_fallback_without_touching_gpu(source, intel_worker, monkeypatch, blocked):
+    if blocked == "failed":
+        monkeypatch.setattr(archive, "gpu_context_failed", lambda: True)
+    elif blocked == "disabled":
+        monkeypatch.setattr(archive, "gpu_backend_disabled", lambda: "failed")
+    elif blocked == "other_vendor":
+        intel_worker["gpu"]["vendor"] = "other"
+    elif blocked == "cpu_assist":
+        monkeypatch.setattr(archive.roles, "is_cpu_assist", lambda: True)
+    else:
+        await get_settings_service().set("processing.hardware_acceleration", False)
+    assert archive._intel_device() is None
+
+
+@pytest.mark.parametrize("reason,second", [("quality", 27), ("size_savings", 29)])
+async def test_intel_retry_and_verified_accounting(
+    source, intel_worker, monkeypatch, reason, second
+):
+    src, rid = source
+    original = archive.transcode
+    attempts = []
+
+    def encode(path, target, **kwargs):
+        assert kwargs["min_ssim"] == 0.97 and kwargs["min_savings"] == 0.10
+        assert kwargs["vaapi_device"] == "/dev/dri/renderD128"
+        attempts.append(kwargs["qp"])
+        if len(attempts) == 1:
+            raise CodecRejected(reason)
+        return original(path, target, **kwargs)
+
+    monkeypatch.setattr(archive, "transcode", encode)
+    assert await tick()
+    assert attempts == [28, second]
+    assert src.read_bytes() == AFTER
+    assert (await get_status())["intel_completed"] == 1
+    async with session_scope() as session:
+        proof = (await session.get(HevcArchive, rid)).evidence
+        assert proof["encoder"] == "hevc_vaapi" and proof["qp"] == second
+        assert "crf" not in proof
+
+
+async def test_intel_repeated_rejection_keeps_original(source, intel_worker, monkeypatch):
+    def reject(*args, **kwargs):
+        raise CodecRejected("quality" if kwargs["qp"] == 28 else "size_savings")
+
+    monkeypatch.setattr(archive, "transcode", reject)
+    assert await tick()
+    assert not await tick()
+    assert source[0].read_bytes() == BEFORE
+    status = await get_status()
+    assert status["skipped"] == 1 and status["intel_completed"] == 0
+
+
+async def test_intel_failure_falls_back_and_cools_down(source, intel_worker, monkeypatch):
+    original = archive.transcode
+
+    def encode(path, target, **kwargs):
+        if kwargs.get("vaapi_device"):
+            raise RuntimeError("ffmpeg_failed")
+        return original(path, target, **kwargs)
+
+    monkeypatch.setattr(archive, "transcode", encode)
+    assert await tick()
+    assert archive._intel_device() is None
+    async with session_scope() as session:
+        proof = (await session.get(HevcArchive, source[1])).evidence
+        assert proof["encoder"] == "libx265" and "qp" not in proof
+    status = await get_status()
+    assert status["completed"] == 1 and status["intel_completed"] == 0
+
+
+@pytest.mark.parametrize("interrupt", ["analysis", "backup", "shutdown"])
+async def test_intel_yields_and_retries_original(source, intel_worker, monkeypatch, interrupt):
+    src, rid = source
+    launched, stopped = asyncio.Event(), asyncio.Event()
+    original = archive.transcode
+
+    async def runner(cmd, output, cancel):
+        launched.set()
+        while not cancel():
+            await asyncio.sleep(0.01)
+        stopped.set()
+        raise RuntimeError("cancelled")
+
+    def encode(path, target, **kwargs):
+        with target.open("xb") as output:
+            kwargs["run_gpu"](["ffmpeg"], output)
+
+    monkeypatch.setattr(archive, "run_archive_encoder", runner)
+    monkeypatch.setattr(archive, "transcode", encode)
+    task = asyncio.create_task(tick())
+    await asyncio.wait_for(launched.wait(), timeout=10)
+    try:
+        assert (await get_status())["encoder"] == "hevc_vaapi"
+        if interrupt == "analysis":
+            async with session_scope() as session:
+                session.add(ProcessingJob(recording_id=rid))
+        elif interrupt == "backup":
+            monkeypatch.setattr(archive, "_transfers_active", lambda: True)
+        else:
+            task.cancel()
+        if interrupt == "shutdown":
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            assert not await asyncio.wait_for(task, timeout=5)
+        assert stopped.is_set() and src.read_bytes() == BEFORE
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    if interrupt == "analysis":
+        async with session_scope() as session:
+            await session.execute(
+                update(ProcessingJob)
+                .where(ProcessingJob.recording_id == rid)
+                .values(state="COMPLETED")
+            )
+    elif interrupt == "backup":
+        monkeypatch.setattr(archive, "_transfers_active", lambda: False)
+    else:
+        assert await tick()  # recover the interrupted intent before a retry
+    assert not list(src.parent.glob("*.partial"))
+    assert (await get_status())["eligible"] == 1
+    monkeypatch.setattr(archive, "transcode", original)
+    assert await tick()
+    assert src.read_bytes() == AFTER

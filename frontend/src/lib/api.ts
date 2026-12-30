@@ -903,7 +903,9 @@ export interface HevcArchiveStatus {
   analysisActive: boolean
   eligible: number
   running: number
+  encoder?: 'hevc_vaapi' | 'libx265' | null
   completed: number
+  intelCompleted?: number
   skipped: number
   errors: number
   savedBytes: number
