@@ -251,12 +251,13 @@ async def test_competing_claims_and_primary_history(pair, monkeypatch):
     assert status["cpu_retry"]["eligible"] == 0
 
 
-def test_cpu_locks_are_independent_and_exclusive(temp_dirs):
+def test_cpu_locks_are_independent_and_exclusive(app_config):
     with (
         store.publication_lock(),
         store.publication_lock(cpu_slot=0),
         store.publication_lock(cpu_slot=1),
     ):
+        assert (app_config.data_dir / "run/publication-locks/cpu-retry-0").is_file()
         for slot in [None, 0, 1]:
             with pytest.raises(TimeoutError), store.publication_lock(cpu_slot=slot):
                 pytest.fail("overlapping archive ownership")
