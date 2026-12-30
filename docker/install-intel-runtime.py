@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -15,9 +16,18 @@ from urllib.parse import urlsplit
 def download_package(package: dict[str, str], directory: Path) -> Path:
     url = package["url"]
     parsed = urlsplit(url)
-    if parsed.scheme != "https" or parsed.netloc != "github.com":
+    intel = parsed.netloc == "github.com" and re.fullmatch(
+        r"/intel/(?:compute-runtime|intel-graphics-compiler)/releases/download/[^/]+/[\w.+-]+\.deb",
+        parsed.path,
+    )
+    snapshot = parsed.netloc == "snapshot.debian.org" and re.fullmatch(
+        r"/file/[0-9a-f]{40}", parsed.path
+    )
+    if parsed.scheme != "https" or not (intel or snapshot) or parsed.query or parsed.fragment:
         raise ValueError(f"Unexpected package origin: {package['name']}")
-    destination = directory / Path(parsed.path).name
+    # Debian snapshot uses a content identifier rather than a filename. apt
+    # needs the .deb suffix. The authenticated index's SHA256 pins the bytes.
+    destination = directory / (Path(parsed.path).name + (".deb" if snapshot else ""))
     digest = hashlib.sha256()
     with urllib.request.urlopen(url, timeout=120) as response, destination.open("wb") as target:
         while chunk := response.read(1024 * 1024):

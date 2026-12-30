@@ -1,30 +1,61 @@
 {
   "architecture": "amd64",
-  "release": "https://github.com/intel/compute-runtime/releases/tag/25.13.33276.16",
+  "release": "https://github.com/intel/compute-runtime/releases/tag/26.44.40734.8",
+  "media": "https://github.com/intel/media-driver/releases/tag/intel-media-26.3.5",
   "packages": [
     {
       "name": "intel-igc-core-2",
-      "version": "2.10.8",
-      "url": "https://github.com/intel/intel-graphics-compiler/releases/download/v2.10.8/intel-igc-core-2_2.10.8+18926_amd64.deb",
-      "sha256": "85bb185f5c9f0700321c6ce9362a4aa85b6cdf02f74a7b8685424d0be024fb0e"
+      "version": "2.43.9",
+      "url": "https://github.com/intel/intel-graphics-compiler/releases/download/v2.43.9/intel-igc-core-2_2.43.9+23453_amd64.deb",
+      "sha256": "552916f771d8ec69a04e88f7c5a760f29c9cb2302dbf721ebde2144eae94817f"
     },
     {
       "name": "intel-igc-opencl-2",
-      "version": "2.10.8",
-      "url": "https://github.com/intel/intel-graphics-compiler/releases/download/v2.10.8/intel-igc-opencl-2_2.10.8+18926_amd64.deb",
-      "sha256": "21e5ee9f0b5798335d82a88f98e80bccd9539380782e60893d6d050eb801d322"
+      "version": "2.43.9",
+      "url": "https://github.com/intel/intel-graphics-compiler/releases/download/v2.43.9/intel-igc-opencl-2_2.43.9+23453_amd64.deb",
+      "sha256": "aec09bf2e1f30f6bfb79597a42b3f7d9935c5835c5cfbf863f28ceff48fc88d6"
     },
     {
-      "name": "libigdgmm12",
-      "version": "22.7.0",
-      "url": "https://github.com/intel/compute-runtime/releases/download/25.13.33276.16/libigdgmm12_22.7.0_amd64.deb",
-      "sha256": "1c20bcbfbc3cc293e3a2ef7f8876ae771e0b9458f95a13bc80d2d69cf0bbef23"
+      "name": "intel-media-va-driver-non-free",
+      "version": "26.3.5+ds1-1",
+      "url": "https://snapshot.debian.org/file/79c4dd233fb48befa874d268347fb97188da0a87",
+      "sha256": "e9ce84457701662b33c5fb343cfc306b66031d10af4346a6db7b033c7ee81910"
     },
     {
       "name": "intel-opencl-icd",
-      "version": "25.13.33276.16",
-      "url": "https://github.com/intel/compute-runtime/releases/download/25.13.33276.16/intel-opencl-icd_25.13.33276.16_amd64.deb",
-      "sha256": "db5245e061a2eb043af655f298b045a4ead5973b8e5d8f385a1d2887deb309b0"
+      "version": "26.44.40734.8-0",
+      "url": "https://github.com/intel/compute-runtime/releases/download/26.44.40734.8/intel-opencl-icd_26.44.40734.8-0_amd64.deb",
+      "sha256": "9d54a23957cb695a9602d389e70d124b3734331a732e7e20074bb6894e221d22"
+    },
+    {
+      "name": "libigdgmm12",
+      "version": "22.10.2+ds1-1",
+      "url": "https://snapshot.debian.org/file/d562d79c8063e38eb553f96728f30c743a2613f5",
+      "sha256": "d2ea0471f2a5c874ef27097bcf0eb484adea18ad24ce5c1f8006d33517de15e2"
+    },
+    {
+      "name": "libva-drm2",
+      "version": "2.24.1-2",
+      "url": "https://snapshot.debian.org/file/c74c534d79d310f20c0b3612a61d347dd5b59b5a",
+      "sha256": "9bc4a81eb3ed3bafee401ffe29a71a2c0ea7c586be3c8f616964e6b504567125"
+    },
+    {
+      "name": "libva-wayland2",
+      "version": "2.24.1-2",
+      "url": "https://snapshot.debian.org/file/840474de46f4d8c3b45fd1f188adfc5c5f225b3f",
+      "sha256": "25925d546c4ebd5b3e8937484da4c72fffdfef2a2aac00f4db1ca7c026fdbfcf"
+    },
+    {
+      "name": "libva-x11-2",
+      "version": "2.24.1-2",
+      "url": "https://snapshot.debian.org/file/8703a8f6e6f852efe24637b8b1789dc44197cb0b",
+      "sha256": "7de21c2b1d381e3755cf1f58cd5032bcc97d2b443530fe1159e5ea9c8f5c7506"
+    },
+    {
+      "name": "libva2",
+      "version": "2.24.1-2",
+      "url": "https://snapshot.debian.org/file/1e7a478e6b40d607ce22c19071792f46beb02a67",
+      "sha256": "c8b02b3f00efde4f49d03337daea6a01e0224b040dc9f39390ecc370a6e55f2d"
     }
   ]
 }

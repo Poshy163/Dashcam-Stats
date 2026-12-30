@@ -52,43 +52,53 @@ package or physical GPU certification.
 
 ## Intel GPU runtime
 
-The image installs the complete Intel OpenCL package set recorded in
-`docker/intel-runtime.json`: NEO 25.13.33276.16, IGC 2.10.8 (archive build 18926),
-and GMM 22.7.0. The Debian Bookworm base and its iHD media driver are retained.
-NEO 25.13 is the last series built for Ubuntu 22.04; later upstream binaries can
-require libc and libstdc++ symbols unavailable on Bookworm. This replaces the
-optional 26.27 installation that could leave partially configured packages after
-an ignored failure.
+The default build uses Debian 13 (Trixie), Python 3.12 and Node 22 with pinned image digests.
+The analyser runs Intel [NEO 26.44.40734.8](https://github.com/intel/compute-runtime/releases/tag/26.44.40734.8)
+with its specified [IGC 2.43.9](https://github.com/intel/intel-graphics-compiler/releases/tag/v2.43.9)
+and GMM 22.10.2. Trixie supplies the required libc and C++ runtime. The iHD
+[media driver 26.3.5](https://github.com/intel/media-driver/releases/tag/intel-media-26.3.5)
+requires VA-API 1.24. The matching libva 2.24.1 libraries, iHD and Debian build of GMM
+are pinned to individual Debian snapshots from the signed Forky package index.
+The final image keeps Trixie's APT sources. It does not add a testing repository or
+replace the host kernel, firmware or host libraries. ADB comes from the distribution's
+`adb` package and keeps the existing persistent key location.
 
-Package URLs, installed versions and SHA256 values are pinned together. Every
-archive must verify before apt runs; download, checksum, dependency and package
-configuration errors fail the build. Build and CI checks eagerly load the compiler,
-OpenCL ICD, GMM and iHD shared libraries, catching missing ABI symbols even on a
-runner without a GPU. Level Zero is not needed for this OpenCL workload.
+When refreshing `docker/intel-runtime.json`, check Intel's release table for the exact
+compiler and GMM versions, then check package dependencies and SHA256 values against
+release assets or signed Debian indexes. Snapshot file identifiers only locate files.
+Every archive is SHA256 verified before apt runs. Any package, version, eagerly linked
+library or media entry-point failure stops the build. Include all libva variants that
+FFmpeg and vainfo install. Update the compiler sonames and VA-API check with each ABI
+change and test both Docker build paths. Level Zero is unnecessary for this OpenCL workload.
 
-The default `INTEL_COMPUTE_RUNTIME=pinned` build targets supported modern Intel GPUs,
-including Raptor Lake. Older Intel generations removed from the newer upstream runtime
-can retain Debian's OpenCL packages with
-`docker build --build-arg INTEL_COMPUTE_RUNTIME=debian .`. That branch also requires
-successful package configuration and shared-library checks; unknown selector values
-fail the build. The former opt-in `=1` value is no longer accepted. This selector changes
-container userspace packages, not the host kernel driver.
+For older Intel generations the optional `docker build --build-arg INTEL_COMPUTE_RUNTIME=debian .`
+uses the pinned Bookworm Python base for both Python stages with its distribution
+OpenCL and media drivers. Trixie lacks that legacy OpenCL package. Confirm the device's
+actual supported generation before selecting this option.
 
-After successful package and ABI checks, the image build records a deterministic
-SHA256 fingerprint of the selected source and actual installed NEO/IGC/GMM versions
-in `/usr/local/share/dashcam/intel-runtime-cache-key`. GPU model caches use that key
-alongside the OpenVINO version, so driver/compiler changes start a fresh cache without
-deleting the previous cache. Normal verification remains read-only. OpenVINO 2025.4.1
-intentionally permits compatible ZeBin cache reuse across driver versions; this extra
-namespace ensures new compiler versions are exercised and does not imply those older
-blobs are inherently invalid.
+The build stores the selected source and installed package fingerprint in
+`/usr/local/share/dashcam/intel-runtime-cache-key`. GPU model caches include this
+key and the OpenVINO version. Existing caches and any durable GPU disable marker
+survive updates. Preserve the CPU fallback until hardware testing passes.
 
-Upstream sources: [NEO 25.13 release](https://github.com/intel/compute-runtime/releases/tag/25.13.33276.16)
-and [IGC 2.10.8 release](https://github.com/intel/intel-graphics-compiler/releases/tag/v2.10.8).
-The package compatibility checks do not establish successful VAAPI decode or
-sustained inference on physical hardware. Preserve the durable GPU-disable marker
-through an image update; clear it only after separate device probes and stress
-testing succeed. The application remains protected by its CPU fallback meanwhile.
+### Isolated acceptance on a Docker host with an Intel render node
+
+Use a verified image tag or digest as `IMAGE`. Set `node` to the Intel render node
+visible to Docker. This test needs no application data, network or privileged mode.
+
+```sh
+node=/dev/dri/renderD128
+docker run --rm --network none --user 1000:1000 \
+  --device "$node" --group-add "$(stat -c %g "$node")" \
+  --entrypoint python "$IMAGE" /app/backend/scripts/probe_intel_gpu.py \
+  --device "$node" --seconds 30
+```
+
+Both H.264 and HEVC must return matching hardware and software frames. The OpenVINO
+test requires GPU-only execution and correct alternating outputs. Confirm a final
+successful result before rolling out. The matching service revision, worker heartbeat,
+GPU status and actual processing still need checking after deployment. Keep the previous
+image available for rollback. The test neither clears failure markers nor changes settings.
 
 ## Publishing exactly what passed
 

@@ -47,6 +47,31 @@ def test_download_accepts_only_the_expected_package_bytes(installer, monkeypatch
     assert path.read_bytes() == payload
 
 
+def test_snapshot_package_requires_verified_bytes_and_deb_suffix(installer, monkeypatch, tmp_path):
+    payload = b"pinned media package"
+    pkg = dict(_package(payload), url="https://snapshot.debian.org/file/" + "0" * 40)
+    monkeypatch.setattr(installer.urllib.request, "urlopen", lambda *a, **kw: io.BytesIO(payload))
+    path = installer.download_package(pkg, tmp_path)
+    assert path.suffix == ".deb"
+    assert path.read_bytes() == payload
+    with pytest.raises(ValueError, match="SHA256 mismatch"):
+        installer.download_package(dict(pkg, sha256="0" * 64), tmp_path)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://snapshot.debian.org/file/short",
+        "https://snapshot.debian.org/archive/other/example.deb",
+        "https://github.com/other/repo/releases/download/v1/test.deb",
+        "http://snapshot.debian.org/file/" + "0" * 40,
+    ],
+)
+def test_non_package_origins_are_rejected_before_download(installer, tmp_path, url):
+    with pytest.raises(ValueError, match="Unexpected package origin"):
+        installer.download_package(dict(_package(), url=url), tmp_path)
+
+
 def test_corrupt_download_cannot_reach_package_installation(installer, monkeypatch):
     monkeypatch.setattr(installer.subprocess, "check_output", lambda *a, **kw: "amd64\n")
     monkeypatch.setattr(
@@ -141,17 +166,36 @@ def test_checker_fails_if_media_driver_exists_but_cannot_link(checker, monkeypat
     assert "libigc.so.2" in loaded
 
 
+def test_checker_blocks_an_incompatible_media_abi(checker, monkeypatch, tmp_path):
+    monkeypatch.setattr(checker.subprocess, "check_output", lambda *a, **kw: "")
+    icd = tmp_path / "intel.icd"
+    icd.write_text("libigdrcl.so\n")
+    monkeypatch.setattr(checker, "INTEL_ICD", icd)
+    monkeypatch.setattr(checker.ctypes, "CDLL", lambda *a, **kw: object())
+    with pytest.raises(RuntimeError, match=r"1\.24 ABI"):
+        checker.check({"packages": []})
+
+
 def test_manifest_keeps_the_matched_runtime_compiler_and_gmm_set():
     manifest = json.loads((ROOT / "docker/intel-runtime.json").read_text("utf-8"))
     assert {package["name"]: package["version"] for package in manifest["packages"]} == {
-        "intel-opencl-icd": "25.13.33276.16",
-        "intel-igc-core-2": "2.10.8",
-        "intel-igc-opencl-2": "2.10.8",
-        "libigdgmm12": "22.7.0",
+        "intel-igc-core-2": "2.43.9",
+        "intel-igc-opencl-2": "2.43.9",
+        "intel-media-va-driver-non-free": "26.3.5+ds1-1",
+        "intel-opencl-icd": "26.44.40734.8-0",
+        "libigdgmm12": "22.10.2+ds1-1",
+        "libva-drm2": "2.24.1-2",
+        "libva-wayland2": "2.24.1-2",
+        "libva-x11-2": "2.24.1-2",
+        "libva2": "2.24.1-2",
     }
     for package in manifest["packages"]:
         assert len(bytes.fromhex(package["sha256"])) == 32
-        assert package["url"].endswith("_amd64.deb")
+        if package["url"].startswith("https://snapshot.debian.org/file/"):
+            assert len(bytes.fromhex(package["url"].split("/")[-1])) == 20
+        else:
+            assert package["url"].startswith("https://github.com/intel/")
+            assert package["url"].endswith("_amd64.deb")
 
 
 def test_cache_fingerprint_tracks_actual_installed_versions(checker, monkeypatch, tmp_path):

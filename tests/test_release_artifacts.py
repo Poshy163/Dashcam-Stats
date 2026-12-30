@@ -68,8 +68,14 @@ def test_release_downloads_this_runs_tested_image_without_rebuilding():
 def test_every_docker_base_is_digest_pinned_and_python_install_requires_hashes():
     text = (ROOT / "Dockerfile").read_text("utf-8")
     bases = re.findall(r"^FROM (\S+)", text, re.MULTILINE)
-    assert len(bases) == 3
-    assert all(re.fullmatch(r"[^\s]+@sha256:[0-9a-f]{64}", base) for base in bases)
+    assert bases[3:] == ["python-${INTEL_COMPUTE_RUNTIME}"] * 2
+    assert "ARG INTEL_COMPUTE_RUNTIME=pinned" in text
+    assert " AS python-debian" in text
+    assert " AS python-pinned" in text
+    assert bases[0].startswith("node:22-trixie-slim@")
+    assert bases[1].startswith("python:3.12-slim-trixie@")
+    assert bases[2].startswith("python:3.12-slim-bookworm@")
+    assert all(re.fullmatch(r"[^\s]+@sha256:[0-9a-f]{64}", base) for base in bases[:3])
     assert "--require-hashes --only-binary=:all:" in text
     assert "requirements-linux-py312.lock" in text
 

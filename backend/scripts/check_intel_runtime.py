@@ -44,12 +44,29 @@ def check(manifest: dict, source: str = "pinned") -> str:
     # NOW catches missing GLIBC/GLIBCXX symbols and transitive dependencies, not merely
     # the presence of the .so file. Hardware availability still requires a live probe.
     compilers = (
-        ("libigc.so.2", "libiga64.so.2", "libigdfcl.so.2", "libopencl-clang2.so.15")
+        (
+            "libigc.so.2",
+            "libiga64.so.2",
+            "libigc-clang.so",
+            "libigdfcl.so.2",
+            "libopencl-clang2.so.22.1",
+        )
         if source == "pinned"
         else ("libigc.so.1", "libigdfcl.so.1")
     )
-    for library in (*compilers, "libigdgmm.so.12", driver, MEDIA_DRIVER):
-        ctypes.CDLL(library, mode=getattr(os, "RTLD_NOW", 2))
+    for library in (
+        *compilers,
+        "libigdgmm.so.12",
+        driver,
+        "libva.so.2",
+        "libva-drm.so.2",
+        MEDIA_DRIVER,
+    ):
+        handle = ctypes.CDLL(library, mode=getattr(os, "RTLD_NOW", 2))
+        if source == "pinned" and library == MEDIA_DRIVER:
+            # A driver may link yet expose only an ABI the loader cannot use.
+            if not hasattr(handle, "__vaDriverInit_1_24"):
+                raise RuntimeError("The iHD driver does not export the pinned VA-API 1.24 ABI")
         print(f"linked: {library}")
     payload = json.dumps(
         {"source": source, "packages": versions}, sort_keys=True, separators=(",", ":")

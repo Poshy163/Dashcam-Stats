@@ -3,7 +3,8 @@
 # ---------------------------------------------------------------------------------------
 # Stage 1 — build the web UI
 # ---------------------------------------------------------------------------------------
-FROM node:22-bookworm-slim@sha256:43ac6c60b8f89723f746e8a92ce91abd5017e627ce1ddfe4238355d3a30b772c AS frontend
+ARG INTEL_COMPUTE_RUNTIME=pinned
+FROM node:22-trixie-slim@sha256:45721e27b64d8e502e2f73c1662ecc4ec1e21da6c750402cbff7b508b4e42298 AS frontend
 
 WORKDIR /build
 COPY frontend/package.json frontend/package-lock.json ./
@@ -25,7 +26,11 @@ RUN npm run build
 # Built separately so the (large, slow) wheel installation is not invalidated every time
 # application code changes.
 # ---------------------------------------------------------------------------------------
-FROM python:3.12-slim-bookworm@sha256:392307d22300de8b5986851a12d9176dfc0fc073e65bf6523ebd7dcbeb23564e AS pydeps
+# Match Python and libc in the wheel and runtime stages. The older distribution
+# still provides the optional legacy Intel OpenCL stack missing from Trixie.
+FROM python:3.12-slim-trixie@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS python-pinned
+FROM python:3.12-slim-bookworm@sha256:392307d22300de8b5986851a12d9176dfc0fc073e65bf6523ebd7dcbeb23564e AS python-debian
+FROM python-${INTEL_COMPUTE_RUNTIME} AS pydeps
 
 ENV PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
 
@@ -40,7 +45,7 @@ RUN python -m venv /opt/venv \
 # ---------------------------------------------------------------------------------------
 # Stage 3 — runtime
 # ---------------------------------------------------------------------------------------
-FROM python:3.12-slim-bookworm@sha256:392307d22300de8b5986851a12d9176dfc0fc073e65bf6523ebd7dcbeb23564e AS runtime
+FROM python-${INTEL_COMPUTE_RUNTIME} AS runtime
 
 # The build stamp -- VERSION, VCS_REF, BUILD_DATE -- is deliberately NOT declared here.
 # It lives at the very end of this stage instead. See the note above the LABEL there:
@@ -59,7 +64,7 @@ FROM python:3.12-slim-bookworm@sha256:392307d22300de8b5986851a12d9176dfc0fc073e6
 # Install both Intel and Mesa media drivers. CI checks that the Intel stack links, even
 # without a GPU device, so a broken media dependency cannot silently ship.
 #
-# android-tools-adb is the control channel for the head-unit backup, and only that:
+# adb is the control channel for the head-unit backup, and only that:
 # connect, list the card, start a listener. The recordings themselves never pass through
 # adbd, which caps at about 10 MB/s however many streams it is given -- they come over a
 # plain socket at roughly 34. Nothing else is needed for it: the tar stream is unpacked in
@@ -69,7 +74,7 @@ RUN set -eux; \
         sed -i 's/^Components:.*/Components: main contrib non-free non-free-firmware/' \
             /etc/apt/sources.list.d/debian.sources; \
     else \
-        sed -i 's/^\(deb.*bookworm[^ ]*\) main.*$/\1 main contrib non-free non-free-firmware/' \
+        sed -i 's/^\(deb.*\(bookworm\|trixie\)[^ ]*\) main.*$/\1 main contrib non-free non-free-firmware/' \
             /etc/apt/sources.list; \
     fi; \
     apt-get update; \
@@ -88,17 +93,13 @@ RUN set -eux; \
         tini \
         gosu \
         curl \
-        android-tools-adb; \
+        adb; \
     apt-get install -y --no-install-recommends intel-media-va-driver-non-free; \
     rm -rf /var/lib/apt/lists/*
 
-# A complete, hash-pinned Intel OpenCL stack compatible with Bookworm's libc/libstdc++.
-# NEO 25.13 is the last upstream series built for Ubuntu 22.04; newer Ubuntu 24.04
-# binaries require symbols Bookworm cannot provide. Keep its matched IGC/GMM versions
-# together and check eager linking of both OpenCL and the existing iHD media driver.
-# An unavailable archive, checksum mismatch or broken package must fail the build.
-# Legacy Intel GPUs can explicitly retain Debian's older OpenCL package set.
-ARG INTEL_COMPUTE_RUNTIME=pinned
+# The pinned set includes the matching iHD, libva, GMM, OpenCL and IGC packages.
+# Never add rolling distribution repositories to the image or replace system libc.
+ARG INTEL_COMPUTE_RUNTIME
 COPY docker/intel-runtime.json /usr/local/share/dashcam/intel-runtime.json
 COPY docker/install-intel-runtime.py /tmp/install-intel-runtime.py
 COPY backend/scripts/check_intel_runtime.py /tmp/check_intel_runtime.py
