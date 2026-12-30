@@ -139,6 +139,7 @@ async def test_identical_untyped_native_message_still_requires_radio_shutdown(
 
 @pytest.mark.parametrize("saved", [False, True])
 @pytest.mark.parametrize("restore_ok", [True, False])
+@pytest.mark.usefixtures("app_config")
 async def test_transfer_window_end_waits_for_restore_and_preserves_durable_arrivals(
     quiet_run, monkeypatch, saved, restore_ok
 ):

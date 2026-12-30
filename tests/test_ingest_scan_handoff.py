@@ -83,6 +83,7 @@ async def test_failed_ingest_scan_is_consumed_without_per_second_retry(scheduled
 
 
 @pytest.mark.parametrize("complete", [False, True])
+@pytest.mark.usefixtures("app_config")
 async def test_completed_or_partial_footage_notifies_once_after_committing(
     prepared_unit, monkeypatch, complete
 ):

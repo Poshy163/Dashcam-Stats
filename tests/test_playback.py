@@ -413,6 +413,7 @@ async def test_remux_and_export_discard_partials_on_interruption(app_config, tmp
         Path(cmd[-1]).write_bytes(b"partial")
         raise asyncio.CancelledError
 
+    monkeypatch.setattr(playback, "ffmpeg_path", lambda: "ffmpeg")
     monkeypatch.setattr(playback, "_run_process", interrupted)
     source = tmp_path / "video.ts"
     source.write_bytes(b"dummy")

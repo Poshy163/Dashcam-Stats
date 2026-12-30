@@ -181,6 +181,7 @@ async def test_real_obd_transfer_scope_survives_replan_after_validation_and_dura
 
 
 @pytest.mark.parametrize("handoff", ["chunk", "sweep"])
+@pytest.mark.usefixtures("app_config")
 async def test_actual_analysis_batch_handoff_keeps_obd_progress_and_durable_result(
     prepared_unit, monkeypatch, handoff
 ):

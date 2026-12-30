@@ -75,6 +75,7 @@ def quiet_run(prepared_unit, monkeypatch):
     return SimpleNamespace(unit=prepared_unit, events=events, move=moved, resume=resume)
 
 
+@pytest.mark.usefixtures("app_config")
 async def test_parked_analysis_does_not_interrupt_an_acknowledged_logger_hold(
     quiet_run, monkeypatch
 ):
@@ -153,6 +154,7 @@ async def test_failed_required_preparation_never_copies_or_resumes(
         assert get_status().radio_quieting_hold
 
 
+@pytest.mark.usefixtures("app_config")
 async def test_next_attempt_retries_shutdown_and_restores_after_success(quiet_run, monkeypatch):
     failed = Transition(quiet_run.events, fail="quiet")
     succeeding = Transition(quiet_run.events)
@@ -235,6 +237,7 @@ async def test_lease_loss_after_quiesce_and_successful_inventory_keeps_the_actua
 
 @pytest.mark.parametrize("committed", [False, True])
 @pytest.mark.parametrize("operator_stops", [False, True])
+@pytest.mark.usefixtures("app_config")
 async def test_operator_stop_during_exception_cleanup_preserves_progress_and_prevents_retry(
     quiet_run, monkeypatch, committed, operator_stops
 ):
@@ -304,6 +307,7 @@ async def test_unknown_or_at_most_one_minute_never_starts_transfer(
     assert not prepared_unit.path.exists()
 
 
+@pytest.mark.usefixtures("app_config")
 async def test_explicit_opt_out_preserves_copy_with_unknown_deadline(prepared_unit, monkeypatch):
     prepared_unit.options["quiet_radios"] = False
     begin = AsyncMock(side_effect=AssertionError("opt-out must not claim radios"))

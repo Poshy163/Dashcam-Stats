@@ -750,6 +750,7 @@ async def test_never_ready_pair_hits_bounded_deadline_and_becomes_normal_upload(
 
 
 @pytest.mark.parametrize("camera", ["both", "0"])
+@pytest.mark.usefixtures("app_config")
 async def test_run_ends_completed_batch_and_restores_radios_for_new_pending_pair(
     prepared_unit, monkeypatch, camera
 ):

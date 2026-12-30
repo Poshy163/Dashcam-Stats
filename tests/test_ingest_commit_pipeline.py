@@ -288,6 +288,7 @@ async def test_closing_twice_is_harmless():
 
 
 @pytest.mark.parametrize("next_chunk_bytes", [40, 100])
+@pytest.mark.usefixtures("app_config")
 async def test_commit_preserves_the_next_chunk_already_in_shared_staging(
     tmp_path, next_chunk_bytes
 ):

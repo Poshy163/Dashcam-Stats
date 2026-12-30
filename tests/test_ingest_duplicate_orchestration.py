@@ -354,11 +354,13 @@ async def normal_backup(unit, monkeypatch, *, cleanup_error: bool):
     assert not unit.status.running
 
 
+@pytest.mark.usefixtures("app_config")
 async def test_normal_backup_cleans_duplicates_after_restoration_without_changing_copy_totals(
     duplicate_unit, monkeypatch
 ):
     await normal_backup(duplicate_unit, monkeypatch, cleanup_error=False)
 
 
+@pytest.mark.usefixtures("app_config")
 async def test_optional_cleanup_fault_cannot_fail_durable_backup(duplicate_unit, monkeypatch):
     await normal_backup(duplicate_unit, monkeypatch, cleanup_error=True)

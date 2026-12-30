@@ -122,6 +122,7 @@ async def test_unsafe_sleep_budget_holds_without_copying_claiming_or_quiescing(
     assert "Waiting for radio shutdown" in status.radio_quieting_hold_reason
 
 
+@pytest.mark.usefixtures("app_config")
 async def test_slow_mirror_cleanup_never_blocks_footage_or_starts_another_mirror(
     prepared_unit, monkeypatch
 ):
@@ -230,6 +231,7 @@ async def test_cancelling_mirror_wait_does_not_wait_for_its_cleanup(monkeypatch,
         await asyncio.wait((task,), timeout=0.5)
 
 
+@pytest.mark.usefixtures("app_config")
 async def test_path_initialization_failure_clears_run_ownership(prepared_unit):
     prepared_unit.settings.footage_dir.side_effect = OSError("storage unavailable")
     result = await puller.run_pull(info=prepared_unit.info)
@@ -408,6 +410,7 @@ async def test_shutdown_joins_retained_mirror_even_without_a_current_run(
 
 
 @pytest.mark.parametrize("inspection_fails", [False, True])
+@pytest.mark.usefixtures("app_config")
 async def test_movement_report_precedes_plan_and_never_excludes_footage(
     prepared_unit, monkeypatch, inspection_fails
 ):

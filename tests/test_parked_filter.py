@@ -676,6 +676,7 @@ async def test_no_filtered_footage_is_transferred_scanned_or_counted_as_backlog(
     filter_call.assert_awaited_once()
 
 
+@pytest.mark.usefixtures("app_config")
 async def test_each_sweep_uses_a_fresh_camera_filter_evaluation(prepared_unit, monkeypatch):
     state = prepared_unit
     state.options.update(skip_parked_footage=True, sweep_passes=2)
@@ -848,6 +849,7 @@ def test_bounded_defers_revisit_after_release_despite_visit_limit_but_respect_st
     assert poller._should_drain_again(status) is (state is not RunState.CANCELLED)
 
 
+@pytest.mark.usefixtures("app_config")
 async def test_deferred_to_skip_sweep_clears_backlog_without_reclaiming_skip(
     prepared_unit, monkeypatch
 ):
@@ -879,6 +881,7 @@ async def test_deferred_to_skip_sweep_clears_backlog_without_reclaiming_skip(
     assert not (unit.path.parent / quiet.name).exists()
 
 
+@pytest.mark.usefixtures("app_config")
 async def test_expired_defer_next_run_uploads_and_scans_once(prepared_unit, monkeypatch):
     unit = prepared_unit
     unit.options["skip_parked_footage"] = True
@@ -1178,6 +1181,7 @@ async def test_full_quiet_proof_can_witness_a_neighbour_while_its_own_pair_is_pe
     assert not parked_filter.eligible_skip(witness)
 
 
+@pytest.mark.usefixtures("app_config")
 async def test_sweeps_share_a_single_bounded_fingerprint_budget(prepared_unit, monkeypatch):
     unit = prepared_unit
     unit.options.update(skip_parked_footage=True, sweep_passes=1)
