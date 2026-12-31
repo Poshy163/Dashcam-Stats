@@ -308,6 +308,9 @@ export interface QueueStats {
 /** What "reprocess all footage" did. A full run resets the queue; the targeted ones add to it. */
 export interface ReprocessResult {
   queued: number
+  matched?: number
+  skipped?: number
+  stageCounts?: Record<string, number>
   stages: string[]
   reset?: boolean
   recordings?: number
@@ -849,7 +852,23 @@ export interface RetentionCandidate {
   reason: string
 }
 
+export interface RetentionPass {
+  rule: 'size' | 'idle' | 'parked'
+  enabled: boolean
+  candidateCount: number
+  candidateBytes: number
+  deletedCount: number
+  deletedBytes: number
+  skippedCount: number
+  failedCount: number
+  dryRun: boolean
+  blocked: boolean
+  blockedReason: string | null
+}
+
 export interface RetentionPlan {
+  previewId?: string | null
+  passes?: RetentionPass[]
   bytesBefore: number
   bytesLimit: number
   bytesToFree: number

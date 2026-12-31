@@ -26,8 +26,9 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.logging import get_logger
+from app.core.paths import library_root
 from app.core.settings_service import get_settings_service
-from app.damaged_policy import apply_known_damaged_policy
+from app.damaged_policy import apply_known_damaged_policy, forget_damage_verdict
 from app.db.models import (
     NEW_FOOTAGE_PRIORITY,
     JobKind,
@@ -60,6 +61,7 @@ QUEUEABLE_STATES: tuple[RecordingState, ...] = (
     RecordingState.DISCOVERED,
     RecordingState.METADATA_EXTRACTED,
 )
+_HOLD_WHILE_CHANGING = (*QUEUEABLE_STATES, RecordingState.QUEUED)
 
 
 @dataclass(slots=True)
@@ -202,7 +204,7 @@ class Scanner:
     async def _footage_dir(self) -> Path:
         if self._footage_dir_override is not None:
             return self._footage_dir_override
-        return await get_settings_service().footage_dir()
+        return await asyncio.to_thread(library_root)
 
     # -- filesystem walk ---------------------------------------------------------------
 
@@ -424,6 +426,9 @@ class Scanner:
             if verdict.ready:
                 if (
                     row is not None
+                    # A missing file can return with a reused name, length and
+                    # coarse camera timestamp. Verify it once before reuse.
+                    and not row.file_missing
                     and row.fingerprint is not None
                     and (
                         row.fingerprint_size_bytes,
@@ -431,7 +436,7 @@ class Scanner:
                     )
                     == (entry.size, entry.mtime_ns)
                 ):
-                    if not row.file_missing and row.state is not RecordingState.SETTLING:
+                    if row.state is not RecordingState.SETTLING:
                         continue
                 else:
                     try:
@@ -592,12 +597,12 @@ class Scanner:
             # requeued it to fail again. Left alone, the provenance check further down
             # re-reads its bytes on the next scan and decides properly: identical, and the
             # verdict stands; different, and it is reset like any other changed file.
-            if row.state in QUEUEABLE_STATES:
+            if row.state in _HOLD_WHILE_CHANGING:
                 # Held out of the queue while it moves. `queue_unprocessed` selects on
                 # these states plus a non-null fingerprint, so a row that was ready and is
                 # now growing again would otherwise be handed to a worker mid-write --
-                # which is the whole reason this state exists. Both states, from the one
-                # tuple the queueing query uses, so the hold-back cannot fall behind it.
+                # which is the whole reason this state exists. Existing queued jobs
+                # must also wait for the new generation to be fingerprinted.
                 row.state = RecordingState.SETTLING
                 row.error_message = None
             elif row.state is RecordingState.INVALID and row.fingerprint is None:
@@ -651,10 +656,15 @@ class Scanner:
         if row.state is RecordingState.SETTLING and row.fingerprint is not None:
             row.state = RecordingState.DISCOVERED
 
-        if row.fingerprint is not None and (
-            row.fingerprint_size_bytes,
-            row.fingerprint_mtime_ns,
-        ) == (entry.size, entry.mtime_ns):
+        if (
+            observation.fingerprint is None
+            and row.fingerprint is not None
+            and (
+                row.fingerprint_size_bytes,
+                row.fingerprint_mtime_ns,
+            )
+            == (entry.size, entry.mtime_ns)
+        ):
             return
 
         fingerprint = observation.fingerprint
@@ -667,7 +677,7 @@ class Scanner:
         if (after.st_size, after.st_mtime_ns) != (entry.size, entry.mtime_ns):
             row.size_bytes = after.st_size
             row.mtime_ns = after.st_mtime_ns
-            if row.state in QUEUEABLE_STATES or row.state is RecordingState.SETTLING:
+            if row.state in _HOLD_WHILE_CHANGING or row.state is RecordingState.SETTLING:
                 row.state = RecordingState.SETTLING
                 row.error_message = None
             summary.unsettled += 1
@@ -694,6 +704,9 @@ class Scanner:
                 row.state = RecordingState.DISCOVERED
             return
 
+        # A different fingerprint means the previous probe and policy decision
+        # described another recording, even when the camera reused its name.
+        forget_damage_verdict(row)
         row.fingerprint = fingerprint
         row.state = RecordingState.DISCOVERED
         row.telemetry_review_state = None

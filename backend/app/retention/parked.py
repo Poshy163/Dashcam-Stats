@@ -47,7 +47,7 @@ from app.core.logging import get_logger
 from app.core.settings_service import get_settings_service
 from app.db.models import JobState, Journey, ProcessingJob, Recording, RecordingState
 from app.retention.idle import live_condition, settled_condition, spared_condition
-from app.retention.planner import _GB, RetentionCandidate, RetentionPlan
+from app.retention.planner import _GB, RetentionCandidate, RetentionPlan, bind_sources
 from app.retention.safety import SafetyReport, evaluate_safety
 
 log = get_logger(__name__)
@@ -186,6 +186,10 @@ async def plan_parked(
                 filename=recording.filename,
                 size_bytes=recording.size_bytes,
                 started_at=recording.started_at,
+                mtime_ns=recording.mtime_ns,
+                fingerprint=recording.fingerprint,
+                fingerprint_size_bytes=recording.fingerprint_size_bytes,
+                fingerprint_mtime_ns=recording.fingerprint_mtime_ns,
                 reason=PARKED_REASON,
             )
         )
@@ -221,6 +225,7 @@ async def plan_parked(
             min_avg_speed_kmh=min_avg,
             min_top_speed_kmh=min_top,
         )
+    await bind_sources(result)
     return result
 
 

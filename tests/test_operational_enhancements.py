@@ -438,7 +438,12 @@ async def test_a_donor_from_before_the_source_field_still_counts(db_session):
 
 
 def test_protected_and_tagged_recordings_are_retention_events():
-    assert _is_event(Recording(rel_path="p.ts", filename="p.ts", protected=True))
+    protected = Recording(rel_path="p.ts", filename="p.ts", protected=True)
+    assert _is_event(protected)
+    assert _is_event(protected, keep_events=False)
+    assert not _is_event(
+        Recording(rel_path="e.ts", filename="e.ts", event_type="harsh_braking"), keep_events=False
+    )
     assert _is_event(Recording(rel_path="e.ts", filename="e.ts", event_type="harsh_braking"))
     assert not _is_event(Recording(rel_path="n.ts", filename="n.ts"))
 

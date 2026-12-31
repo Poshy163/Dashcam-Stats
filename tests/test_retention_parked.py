@@ -304,6 +304,82 @@ class TestTheReportAgreesWithTheRun:
         await _rec(ready, "drive.ts", journey=drive, size=500_000)
         await ready.commit()
 
-        await client.post("/api/retention/run")
+        preview = (await client.post("/api/retention/plan")).json()
+        assert (await client.post("/api/retention/run")).status_code == 409
+        assert clip.exists()
+        response = await client.post(
+            "/api/retention/run", params={"preview_id": preview["preview_id"]}
+        )
+        assert response.status_code == 200, response.text
+        passes = {item["rule"]: item for item in response.json()["passes"]}
+        assert passes["size"]["dry_run"]
+        assert passes["parked"]["deleted_count"] == 1
+        assert passes["parked"]["deleted_bytes"] == 4096
 
         assert not clip.exists()
+
+
+@pytest.mark.parametrize("size_enabled", [False, True])
+@pytest.mark.parametrize("static_enabled", [False, True])
+@pytest.mark.parametrize("parked_enabled", [False, True])
+async def test_manual_passes_match_saved_rules_and_never_double_count(
+    client, ready, temp_dirs, size_enabled, static_enabled, parked_enabled
+):
+    _, footage = temp_dirs
+    settings = get_settings_service()
+    await settings.set_many(
+        {
+            "storage.enable_deletion": size_enabled,
+            "storage.delete_idle": static_enabled,
+            "storage.delete_parked_journeys": parked_enabled,
+            "storage.keep_events": False,
+        }
+    )
+    parked = await _journey(ready, avg=0.0, top=0.0)
+    for name in ("eligible.ts", "protected.ts"):
+        (footage / name).write_bytes(b"X" * 4096)
+        row = await _rec(ready, name, journey=parked, protected=name == "protected.ts", size=4096)
+        row.max_speed_kmh = 0
+        row.distance_m = 0
+    await _rec(ready, "other.ts", vehicles=1, size=500000)
+    await ready.commit()
+    plan = (await client.post("/api/retention/plan")).json()
+    assert [item["enabled"] for item in plan["passes"]] == [
+        size_enabled,
+        static_enabled,
+        parked_enabled,
+    ]
+    assert plan["would_delete_count"] == int(static_enabled or parked_enabled)
+    assert (footage / "eligible.ts").exists()
+    result = await client.post("/api/retention/run", params={"preview_id": plan["preview_id"]})
+    assert result.status_code == 200, result.text
+    passes = result.json()["passes"]
+    assert sum(item["deleted_bytes"] for item in passes) == (
+        4096 if static_enabled or parked_enabled else 0
+    )
+    assert sum(item["deleted_count"] for item in passes) == int(static_enabled or parked_enabled)
+    assert (footage / "protected.ts").exists()
+    assert (footage / "eligible.ts").exists() == (not static_enabled and not parked_enabled)
+
+
+@pytest.mark.parametrize("change", ["new_policy", "late_protection", "changed_source"])
+async def test_stale_preview_cannot_authorise_a_different_run(client, ready, temp_dirs, change):
+    _, footage = temp_dirs
+    clip = footage / "stale.ts"
+    clip.write_bytes(b"A" * 4096)
+    parked = await _journey(ready, avg=0.0, top=1.0)
+    row = await _rec(ready, "stale.ts", journey=parked, vehicles=40, size=4096)
+    await _rec(ready, "drive.ts", vehicles=1, size=500000)
+    await ready.commit()
+    preview = (await client.post("/api/retention/plan")).json()
+    assert preview["would_delete_count"] == 1
+    if change == "late_protection":
+        row.protected = True
+        await ready.commit()
+    elif change == "new_policy":
+        await get_settings_service().set("storage.delete_parked_journeys", False)
+    else:
+        clip.write_bytes(b"B" * 4096)
+    result = await client.post("/api/retention/run", params={"preview_id": preview["preview_id"]})
+    assert result.status_code == 409
+    assert clip.exists()

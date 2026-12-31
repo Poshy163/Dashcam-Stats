@@ -24,8 +24,9 @@ from app.core.logging import get_logger
 from app.core.paths import (
     PathTraversalError,
     forget_tree_measurements,
+    library_root,
     measure_tree,
-    safe_join,
+    recording_target,
 )
 from app.core.settings_service import get_settings_service
 from app.db.models import (
@@ -44,10 +45,6 @@ log = get_logger(__name__)
 #: dominate.
 _PLAN_FETCH_BATCH = 500
 
-#: Ids per ``IN`` clause when marking deleted rows. SQLite bounds the bound parameters in
-#: one statement, and a large cleanup can name thousands of recordings.
-_ROW_UPDATE_BATCH = 500
-
 _GB = 1024**3
 
 
@@ -59,6 +56,13 @@ class RetentionCandidate:
     size_bytes: int
     started_at: datetime | None
     reason: str = "oldest eligible"
+    mtime_ns: int = 0
+    fingerprint: str | None = None
+    fingerprint_size_bytes: int | None = None
+    fingerprint_mtime_ns: int | None = None
+    # A snapshot taken at planning time for pre-scanner imports only.
+    legacy_fingerprint: str | None = None
+    legacy_mtime_ns: int = 0
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -73,6 +77,8 @@ class RetentionCandidate:
 
 @dataclass(slots=True)
 class RetentionPlan:
+    root: str | None = None
+    failed_count: int = 0
     bytes_before: int = 0
     bytes_limit: int = 0
     bytes_to_free: int = 0
@@ -173,6 +179,10 @@ async def plan(session: AsyncSession) -> RetentionPlan:
             Recording.rel_path,
             Recording.filename,
             Recording.size_bytes,
+            Recording.mtime_ns,
+            Recording.fingerprint,
+            Recording.fingerprint_size_bytes,
+            Recording.fingerprint_mtime_ns,
             Recording.started_at,
             Recording.state,
             Recording.vehicle_count,
@@ -207,10 +217,10 @@ async def plan(session: AsyncSession) -> RetentionPlan:
             if keep_with_detections and (recording.vehicle_count or recording.plate_count):
                 skipped["contains detections"] = skipped.get("contains detections", 0) + 1
                 continue
-            if keep_events and _is_event(recording):
+            if _is_event(recording, keep_events=keep_events):
                 skipped["event recording"] = skipped.get("event recording", 0) + 1
                 continue
-            if recording.state is RecordingState.PROCESSING:
+            if recording.state in (RecordingState.PROCESSING, RecordingState.SETTLING):
                 skipped["currently processing"] = skipped.get("currently processing", 0) + 1
                 continue
 
@@ -221,6 +231,10 @@ async def plan(session: AsyncSession) -> RetentionPlan:
                     filename=recording.filename,
                     size_bytes=recording.size_bytes,
                     started_at=recording.started_at,
+                    mtime_ns=recording.mtime_ns,
+                    fingerprint=recording.fingerprint,
+                    fingerprint_size_bytes=recording.fingerprint_size_bytes,
+                    fingerprint_mtime_ns=recording.fingerprint_mtime_ns,
                 )
             )
             freed += recording.size_bytes
@@ -249,16 +263,41 @@ async def plan(session: AsyncSession) -> RetentionPlan:
             f"{max_fraction:.0%} single-run limit ({indexed_bytes * max_fraction / _GB:.1f} GB)"
         )
 
+    await bind_sources(result)
     return result
 
 
-def _is_event(recording: object) -> bool:
-    """Whether manual protection or an analysis rule marked this as an event.
+def _is_event(recording: object, *, keep_events: bool = True) -> bool:
+    """A manual keep always wins. Event classification is a separate policy."""
+    return bool(recording.protected or (keep_events and recording.event_type))
 
-    Takes anything carrying the two columns -- a `Recording` or a row from the column
-    query the planner streams -- because the planner no longer hydrates entities.
-    """
-    return bool(recording.protected or recording.event_type)
+
+async def bind_sources(plan: RetentionPlan) -> None:
+    """Bind the plan before review. Never learn a file identity during execution."""
+    from app.scanner.fingerprint import fingerprint_file
+
+    if not plan.candidates or plan.blocked:
+        return
+    try:
+        root = await asyncio.to_thread(library_root)
+    except (PathTraversalError, OSError):
+        plan.blocked = True
+        plan.blocked_reason = "The configured footage folder is unavailable"
+        return
+    plan.root = str(root)
+    sample_bytes = int(get_settings_service().get_nowait("scanner.fingerprint_bytes"))
+    for candidate in plan.candidates:
+        if candidate.fingerprint:
+            continue
+        try:
+            target = await asyncio.to_thread(recording_target, root, candidate.rel_path)
+            info = await asyncio.to_thread(target.stat)
+            if info.st_size == candidate.size_bytes:
+                candidate.legacy_mtime_ns = info.st_mtime_ns
+                candidate.legacy_fingerprint = await fingerprint_file(target, sample_bytes)
+        except (OSError, PathTraversalError):
+            # An unbound candidate is shown for diagnosis but never unlinked.
+            continue
 
 
 async def execute(
@@ -314,107 +353,125 @@ async def execute(
     # radio safety heartbeat from renewing its lease. An interrupted removal now also
     # leaves a durable, unfinished audit instead of losing the plan on rollback.
     await session.commit()
-    root = await settings.footage_dir()
+    from app.media.hevc_store import archiving, locked, publication_lock
+    from app.scanner.fingerprint import fingerprint_file
 
-    def unlink_candidate(candidate: RetentionCandidate) -> int | None:
-        """Validate the path again and remove it without blocking the event loop."""
-        try:
-            target = safe_join(root, candidate.rel_path)
-        except PathTraversalError as exc:
-            log.error(
-                "refusing to delete a path outside the footage root",
-                rel_path=candidate.rel_path,
-                error=str(exc),
-            )
-            return None
-        if not target.is_file():
-            return None
-        try:
-            from app.media.hevc_store import archiving, locked, publication_lock
-
-            with publication_lock(target):
-                if archiving(target) or locked(target):
-                    return None
-                size = target.stat().st_size
-                if size != candidate.size_bytes:
-                    return None
-                target.unlink()
-        except OSError as exc:
-            log.warning("could not delete recording", file=candidate.filename, error=str(exc))
-            return None
-        return size
-
-    removed_ids: list[int] = []
-    deleted_bytes = 0
-    spare_events = retention_plan.exclude_from_stats or bool(
-        settings.get_nowait("storage.keep_events")
-    )
-    for candidate in retention_plan.candidates:
-        # Another request can now protect/reprocess a later candidate while the first
-        # file is being removed. Re-read scalars before each unlink; ORM instances or a
-        # single batch snapshot could hide those newly committed changes.
-        active_job = (
-            select(ProcessingJob.id)
-            .where(
-                ProcessingJob.recording_id == Recording.id,
-                ProcessingJob.state.in_([JobState.QUEUED, JobState.RUNNING]),
-            )
-            .exists()
+    sample_bytes = int(settings.get_nowait("scanner.fingerprint_bytes"))
+    deleted_count = deleted_bytes = 0
+    retention_plan.failed_count = 0
+    active_job = (
+        select(ProcessingJob.id)
+        .where(
+            ProcessingJob.recording_id == Recording.id,
+            ProcessingJob.state.in_([JobState.QUEUED, JobState.RUNNING]),
         )
-        current = (
-            await session.execute(
-                select(
-                    Recording.rel_path,
-                    Recording.state,
-                    Recording.file_missing,
-                    Recording.protected,
-                    Recording.event_type,
-                    active_job.label("active_job"),
-                ).where(Recording.id == candidate.recording_id)
-            )
-        ).one_or_none()
-        await session.commit()
+        .exists()
+    )
+
+    def unlink_verified(target, info):
+        # No SQL writer spans a potentially slow share operation.
+        if locked(target) or archiving(target) or target.is_symlink():
+            return False
+        current = target.lstat()
+        if current.st_nlink != 1 or (
+            current.st_dev,
+            current.st_ino,
+            current.st_size,
+            current.st_mtime_ns,
+            current.st_ctime_ns,
+        ) != (
+            info.st_dev,
+            info.st_ino,
+            info.st_size,
+            info.st_mtime_ns,
+            info.st_ctime_ns,
+        ):
+            return False
+        target.unlink()
+        return True
+
+    for candidate in retention_plan.candidates:
+        expected = candidate.fingerprint or candidate.legacy_fingerprint
         if (
-            current is None
-            or current.rel_path != candidate.rel_path
-            or current.file_missing
-            or current.state in (RecordingState.DELETED, RecordingState.PROCESSING)
-            or current.active_job
-            or (spare_events and _is_event(current))
+            not expected
+            or not retention_plan.root
+            or candidate.fingerprint_size_bytes not in (None, candidate.size_bytes)
+            or candidate.fingerprint_mtime_ns not in (None, candidate.mtime_ns)
         ):
             continue
-        size = await asyncio.to_thread(unlink_candidate, candidate)
-        if size is not None:
-            removed_ids.append(candidate.recording_id)
-            deleted_bytes += size
-    deleted_count = len(removed_ids)
-
-    # One statement rather than a `session.get` per candidate. The file is gone but
-    # everything derived from it survives — the plates and journeys remain searchable
-    # after cleanup.
-    now = datetime.now(UTC)
-    for start in range(0, len(removed_ids), _ROW_UPDATE_BATCH):
-        batch = removed_ids[start : start + _ROW_UPDATE_BATCH]
-        values: dict[str, object] = {
-            "file_missing": True,
-            "deleted_at": now,
-            "state": RecordingState.DELETED,
-        }
-        if retention_plan.exclude_from_stats:
-            # ``ignored`` is the shared visibility gate used by recording, journey, map
-            # and status queries.  Keep the tombstone for auditability and duplicate-scan
-            # protection, but make a junk clip contribute to none of those views.
-            values["ignored"] = True
-        await session.execute(
-            update(Recording)
-            .where(Recording.id.in_(batch))
-            .values(**values)
-            # `fetch`, not False: a caller holding one of these `Recording` instances --
-            # the scheduler's session does, and so does every test -- must see the row it
-            # is looking at change. One extra SELECT per batch, against the N `session.get`
-            # round trips this replaced.
-            .execution_options(synchronize_session="fetch")
-        )
+        try:
+            root = await asyncio.to_thread(library_root)
+            if str(root) != retention_plan.root:
+                continue
+            target = await asyncio.to_thread(recording_target, root, candidate.rel_path)
+            with publication_lock(target):
+                info = await asyncio.to_thread(target.stat)
+                if (
+                    info.st_size != candidate.size_bytes
+                    or info.st_mtime_ns != (candidate.mtime_ns or candidate.legacy_mtime_ns)
+                    or await fingerprint_file(target, sample_bytes) != expected
+                ):
+                    continue
+                # PATCH protection uses the same lock through its commit. Refresh all
+                # predicates from SQL after the share read, never from the identity map.
+                conditions = [
+                    Recording.id == candidate.recording_id,
+                    Recording.rel_path == candidate.rel_path,
+                    Recording.size_bytes == candidate.size_bytes,
+                    Recording.mtime_ns == candidate.mtime_ns,
+                    Recording.fingerprint == candidate.fingerprint,
+                    Recording.fingerprint_size_bytes == candidate.fingerprint_size_bytes,
+                    Recording.fingerprint_mtime_ns == candidate.fingerprint_mtime_ns,
+                    Recording.file_missing.is_(False),
+                    Recording.protected.is_(False),
+                    Recording.state.not_in(
+                        [RecordingState.DELETED, RecordingState.PROCESSING, RecordingState.SETTLING]
+                    ),
+                    ~active_job,
+                ]
+                if retention_plan.exclude_from_stats or settings.get_nowait("storage.keep_events"):
+                    conditions.append(Recording.event_type.is_(None))
+                eligible = await session.scalar(select(Recording.id).where(*conditions))
+                await session.commit()
+                if not eligible:
+                    continue
+                removal = asyncio.create_task(asyncio.to_thread(unlink_verified, target, info))
+                cancelled = False
+                try:
+                    removed = await asyncio.shield(removal)
+                except asyncio.CancelledError:
+                    # Hold the lock through a non-cancellable filesystem operation and
+                    # publish a durable tombstone if the unlink already succeeded.
+                    removed = await removal
+                    cancelled = True
+                if not removed:
+                    if cancelled:
+                        raise asyncio.CancelledError
+                    continue
+                deleted_count += 1
+                deleted_bytes += info.st_size
+                values = {
+                    "file_missing": True,
+                    "deleted_at": datetime.now(UTC),
+                    "state": RecordingState.DELETED,
+                }
+                if retention_plan.exclude_from_stats:
+                    values["ignored"] = True
+                # Publish the tombstone before another ingest can reuse this filename.
+                await session.execute(
+                    update(Recording)
+                    .where(Recording.id == candidate.recording_id)
+                    .values(**values)
+                    .execution_options(synchronize_session="fetch")
+                )
+                await session.commit()
+                if cancelled:
+                    raise asyncio.CancelledError
+        except (FileNotFoundError, PathTraversalError, TimeoutError):
+            continue
+        except OSError as exc:
+            retention_plan.failed_count += 1
+            log.warning("could not delete recording", file=candidate.filename, error=str(exc))
 
     run.deleted_count = deleted_count
     run.deleted_bytes = deleted_bytes

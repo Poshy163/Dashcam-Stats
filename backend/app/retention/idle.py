@@ -39,7 +39,7 @@ from app.core.logging import get_logger
 from app.core.settings_service import get_settings_service
 from app.db.models import JobState, ProcessingJob, Recording, RecordingState, StageState
 from app.pipeline.revisions import CURRENT_REVISIONS
-from app.retention.planner import _GB, RetentionCandidate, RetentionPlan
+from app.retention.planner import _GB, RetentionCandidate, RetentionPlan, bind_sources
 from app.retention.safety import SafetyReport, evaluate_safety
 
 log = get_logger(__name__)
@@ -204,6 +204,10 @@ async def plan_idle(
                 filename=recording.filename,
                 size_bytes=recording.size_bytes,
                 started_at=recording.started_at,
+                mtime_ns=recording.mtime_ns,
+                fingerprint=recording.fingerprint,
+                fingerprint_size_bytes=recording.fingerprint_size_bytes,
+                fingerprint_mtime_ns=recording.fingerprint_mtime_ns,
                 reason=IDLE_REASON,
             )
         )
@@ -230,4 +234,5 @@ async def plan_idle(
             f"the {max_fraction:.0%} single-run limit — check the telemetry and detection "
             f"stages before letting it run"
         )
+    await bind_sources(result)
     return result

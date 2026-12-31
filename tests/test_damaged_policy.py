@@ -100,6 +100,11 @@ class TestDeletion:
         source = footage / name
         source.write_bytes(b"damaged")
         row = await _recording(db_session, name)
+        from app.scanner.fingerprint import fingerprint_file
+
+        row.size_bytes = row.fingerprint_size_bytes = source.stat().st_size
+        row.mtime_ns = row.fingerprint_mtime_ns = source.stat().st_mtime_ns
+        row.fingerprint = await fingerprint_file(source)
 
         outcome = await apply_damaged_policy(
             db_session,

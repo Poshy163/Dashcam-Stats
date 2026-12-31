@@ -604,7 +604,23 @@ class RetentionCandidateOut(BaseModel):
     reason: str
 
 
+class RetentionPassOut(BaseModel):
+    rule: Literal["size", "idle", "parked"]
+    enabled: bool
+    candidate_count: int
+    candidate_bytes: int
+    deleted_count: int = 0
+    deleted_bytes: int = 0
+    skipped_count: int = 0
+    failed_count: int = 0
+    dry_run: bool
+    blocked: bool
+    blocked_reason: str | None = None
+
+
 class RetentionPlanOut(BaseModel):
+    preview_id: str
+    passes: list[RetentionPassOut]
     bytes_before: int
     bytes_limit: int
     bytes_to_free: int

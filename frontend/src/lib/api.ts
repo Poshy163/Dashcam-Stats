@@ -1138,6 +1138,8 @@ export const api = {
      * stopped, and it is rebuilt thumbnails-first then oldest-to-newest. The two flags are
      * targeted repairs and leave the rest of the queue alone.
      */
+    previewReprocess: (stages: string[], onlyFailed: boolean, onlyOutdated: boolean) =>
+      post<ReprocessResult>('/reprocess/preview', { stages, onlyFailed, onlyOutdated }),
     reprocessAll: (stages: string[], onlyFailed = false, onlyOutdated = false) =>
       post<ReprocessResult>('/reprocess', { stages, onlyFailed, onlyOutdated }),
   },
@@ -1147,7 +1149,7 @@ export const api = {
   retention: {
     hevc: () => request<HevcArchiveStatus>('/retention/hevc'),
     plan: () => post<RetentionPlan>('/retention/plan'),
-    run: () => post<RetentionPlan>('/retention/run'),
+    run: (previewId: string) => request<RetentionPlan>('/retention/run', { method: 'POST', query: { previewId } }),
     safety: () => request<SafetyReport>('/retention/safety'),
     history: (query?: Query) => request<Paginated<unknown>>('/retention/history', { query }),
   },

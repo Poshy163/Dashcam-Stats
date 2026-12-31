@@ -269,12 +269,6 @@ def _require_containment(defn: SettingDef, value: str) -> None:
     was true: nothing checked, and a single settings write repointed both the scanner and
     the retention deleter at any absolute path on the host.
 
-    That also produced a split brain. ``/media`` and ``/stream`` resolve against the
-    immutable environment root, while the scanner and retention read the mutable setting —
-    so an operator correcting a typo in this field would silently change what retention
-    deletes against while the player kept serving from the old root, with nothing to say
-    the two had diverged.
-
     The bound is the deployment root from the environment, which only the compose file can
     change. Making the promise true is cheaper than the alternatives, and this is the one
     setting where being wrong deletes footage.
@@ -508,6 +502,22 @@ class SettingsService:
 
     # -- writes -----------------------------------------------------------------------
 
+    async def _guard_library_change(self, session: AsyncSession, values: Mapping[str, Any]) -> None:
+        """A recording's relative path belongs to the directory where it was indexed."""
+        from sqlalchemy import select
+
+        from app.db.models import Recording
+
+        key = "general.footage_dir"
+        if key not in values or Path(values[key]) == Path(self.get_nowait(key)):
+            return
+        if await session.scalar(select(Recording.id).limit(1)) is not None:
+            raise SettingValidationError(
+                key,
+                "This library is already indexed. Remap the index or scan a fresh library "
+                "before changing the footage directory.",
+            )
+
     async def set(self, key: str, value: Any, *, internal: bool = False) -> Any:
         """Validate, persist and publish one setting. Returns the stored value."""
         stored = await self.set_many({key: value}, internal=internal)
@@ -544,6 +554,7 @@ class SettingsService:
 
         async with self._write_lock:
             async with self._session_factory() as session:
+                await self._guard_library_change(session, coerced)
                 for key, value in coerced.items():
                     row = await session.get(AppSetting, key)
                     if row is None:
@@ -582,12 +593,13 @@ class SettingsService:
 
         from app.db.models import AppSetting  # deferred: app.db imports app.core
 
+        defaults = {k: _effective_default(SETTINGS_BY_KEY[k]) for k in wanted}
         async with self._write_lock:
             async with self._session_factory() as session:
+                await self._guard_library_change(session, defaults)
                 await session.execute(delete(AppSetting).where(AppSetting.key.in_(wanted)))
                 await session.commit()
 
-            defaults = {k: _effective_default(SETTINGS_BY_KEY[k]) for k in wanted}
             cache = dict(self._cache)
             changed = {k: v for k, v in defaults.items() if cache.get(k, _MISSING) != v}
             cache.update(defaults)

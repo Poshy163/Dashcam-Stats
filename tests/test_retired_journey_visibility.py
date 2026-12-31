@@ -18,7 +18,7 @@ from app.db.models import (
     TrackedObject,
 )
 from app.pipeline.revisions import CURRENT_REVISIONS, INVALIDATED_REVISION
-from app.retention.planner import RetentionCandidate, RetentionPlan, execute
+from app.retention.planner import RetentionCandidate, RetentionPlan, bind_sources, execute
 from app.retention.safety import SafetyReport
 
 BASE = datetime(2026, 8, 1, 0, 0, tzinfo=UTC)
@@ -136,6 +136,7 @@ async def _retire(session, recording, *, discard=False):
             )
         ],
     )
+    await bind_sources(plan)
     run = await execute(session, plan, dry_run=False, trigger="test-history-retention")
     assert run.deleted_count == 1
 

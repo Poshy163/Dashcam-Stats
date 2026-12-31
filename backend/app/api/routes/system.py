@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+import hashlib
+import json
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -25,6 +28,7 @@ from app.api.schemas import (
     LogEntryOut,
     Paginated,
     ReprocessAllRequest,
+    RetentionPassOut,
     RetentionPlanOut,
     SafetyReportOut,
     SettingCategoryOut,
@@ -453,7 +457,10 @@ async def update_settings(body: SettingsUpdate):
 
 @router.post("/settings/reset", response_model=list[SettingCategoryOut])
 async def reset_settings(body: SettingsReset):
-    await get_settings_service().reset_many(body.keys)
+    try:
+        await get_settings_service().reset_many(body.keys)
+    except SettingValidationError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
     return get_settings_service().describe_settings()
 
 
@@ -548,8 +555,10 @@ async def preview_reprocess(body: ReprocessAllRequest, session: SessionDep):
 # --------------------------------------------------------------------------------------
 
 
-def _plan_out(plan) -> RetentionPlanOut:
+def _plan_out(plan, preview_id, passes) -> RetentionPlanOut:
     return RetentionPlanOut(
+        preview_id=preview_id,
+        passes=passes,
         bytes_before=plan.bytes_before,
         bytes_limit=plan.bytes_limit,
         bytes_to_free=plan.bytes_to_free,
@@ -598,39 +607,92 @@ async def hevc_status(session: SessionDep) -> dict:
     return await status(session)
 
 
+def _preview_id(plans) -> str:
+    """Stable across equivalent evaluations, sensitive to changed rules and generations."""
+    settings = get_settings_service().snapshot()
+    policy = {
+        key: value
+        for key, value in settings.items()
+        if key.startswith(("storage.", "journeys.")) or key == "general.footage_dir"
+    }
+    digest = hashlib.sha256(json.dumps(policy, sort_keys=True, default=str).encode())
+    for rule, plan in plans.items():
+        digest.update(
+            json.dumps(
+                [
+                    rule,
+                    plan.deletion_enabled,
+                    plan.root,
+                    plan.blocked,
+                    plan.blocked_reason,
+                    plan.safety.writable if plan.safety else False,
+                ]
+            ).encode()
+        )
+        for candidate in sorted(plan.candidates, key=lambda c: c.recording_id):
+            digest.update(json.dumps(dataclasses.astuple(candidate), default=str).encode())
+    return digest.hexdigest()
+
+
+async def _review_cleanup(session: AsyncSession, *, execute: bool, preview_id: str | None = None):
+    size = await plan_retention(session)
+    plans = {
+        "size": size,
+        "idle": await plan_idle(session, size.safety),
+        "parked": await plan_parked(session, size.safety),
+    }
+    token = _preview_id(plans)
+    if execute and preview_id != token:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "Review a fresh cleanup preview before running these rules."
+        )
+    combined = dataclasses.replace(size, candidates=list(size.candidates))
+    passes = []
+    for rule, plan in plans.items():
+        if rule != "size":
+            _merge_into(combined, plan)
+        blocked = plan.blocked or bool(
+            plan.deletion_enabled and plan.safety and not plan.safety.writable
+        )
+        item = RetentionPassOut(
+            rule=rule,
+            enabled=plan.deletion_enabled,
+            candidate_count=plan.would_delete_count,
+            candidate_bytes=plan.would_free_bytes,
+            dry_run=True,
+            blocked=blocked,
+            blocked_reason=plan.blocked_reason
+            or ("The footage directory is read-only" if blocked else None),
+        )
+        if execute:
+            # Each pass authorises only its own reviewed candidates. An overlap that
+            # a preceding pass already removed counts as skipped, never freed twice.
+            run = await run_retention(
+                session,
+                plan,
+                dry_run=not plan.deletion_enabled,
+                trigger="manual" if rule == "size" else f"{rule}-cleanup",
+            )
+            item.dry_run = run.dry_run
+            item.deleted_count, item.deleted_bytes = run.deleted_count, run.deleted_bytes
+            item.failed_count = plan.failed_count
+            item.skipped_count = item.candidate_count - item.deleted_count - item.failed_count
+            if run.blocked and item.enabled:
+                item.blocked, item.blocked_reason = True, run.blocked_reason
+        passes.append(item)
+    return _plan_out(combined, token, passes)
+
+
 @router.post("/retention/plan", response_model=RetentionPlanOut)
 async def retention_plan(session: SessionDep):
-    """Evaluate retention without touching anything.
-
-    Every pass together — the size-based oldest-first, the static-clip cleanup and the
-    parked-session cleanup — so the preview shows everything a real run would remove, each
-    candidate carrying the reason it was picked. This is the report a person uses to check
-    the automatic rules are catching the right footage before letting them act.
-    """
-    plan = await plan_retention(session)
-    _merge_into(plan, await plan_idle(session, plan.safety))
-    _merge_into(plan, await plan_parked(session, plan.safety))
-    return _plan_out(plan)
+    """Evaluate all three independently authorised passes without touching footage."""
+    return await _review_cleanup(session, execute=False)
 
 
 @router.post("/retention/run", response_model=RetentionPlanOut)
-async def retention_run(session: SessionDep):
-    """Run retention.
-
-    Still deletes nothing unless deletion is explicitly enabled *and* the footage mount is
-    writable *and* every safety guard passed — the response says which of those blocked it.
-    """
-    plan = await plan_retention(session)
-    enabled = await get_settings_service().deletion_enabled()
-    await run_retention(session, plan, dry_run=not enabled, trigger="manual")
-    # The same two self-authorising cleanups the scheduler runs, so "run now" behaves like
-    # the scheduled pass. Both act regardless of the master switch, and both reuse the
-    # safety report just evaluated rather than walking the footage tree again.
-    idle = await plan_idle(session, plan.safety)
-    await run_retention(session, idle, dry_run=False, trigger="idle-cleanup")
-    parked = await plan_parked(session, plan.safety)
-    await run_retention(session, parked, dry_run=False, trigger="parked-cleanup")
-    return _plan_out(plan)
+async def retention_run(session: SessionDep, preview_id: str | None = None):
+    """Run only the exact cleanup reviewed by the operator."""
+    return await _review_cleanup(session, execute=True, preview_id=preview_id)
 
 
 @router.get("/retention/safety", response_model=SafetyReportOut)

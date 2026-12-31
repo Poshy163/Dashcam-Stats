@@ -5,13 +5,18 @@ import { useSearchParams } from 'react-router-dom'
 import Spinner from '@/components/Spinner'
 import { ErrorState, PageHeader } from '@/components/ui'
 import { DISPLAY_SETTINGS_KEY, useDisplaySettings } from '@/lib/useDisplaySettings'
-import { api, type HevcArchiveStatus } from '@/lib/api'
+import { api, ApiError, type HevcArchiveStatus } from '@/lib/api'
 import { cn } from '@/lib/cn'
 import { formatBytes, formatDate, formatDuration, formatRelative } from '@/lib/format'
 import { invalidateAnalysisQueries } from '@/lib/queryInvalidation'
 import type { RetentionPlan, SettingDef } from '@/lib/types'
 import { removeSavedDraft } from '@/lib/settingsDraft'
 import { clearSettingError, settingControlId, settingsErrorSummary, settingsSaveErrors } from '@/lib/settingsErrors'
+
+const changesRetention = (key: string) => key.startsWith('storage.') ||
+  key.startsWith('journeys.') || key === 'general.footage_dir'
+
+const retentionLabels = { size: 'Storage limit', idle: 'Static clips', parked: 'Parked sessions' }
 
 export default function Settings() {
   const client = useQueryClient()
@@ -28,6 +33,8 @@ export default function Settings() {
   const errorSummaryRef = useRef<HTMLElement>(null)
 
   const query = useQuery({ queryKey: ['settings'], queryFn: api.settings.get })
+  const plan = useMutation({ mutationFn: api.retention.plan })
+  const retentionDirty = Object.keys(dirty).some(changesRetention)
 
   useEffect(() => { latestDraft.current = dirty }, [dirty])
   useEffect(() => {
@@ -45,7 +52,8 @@ export default function Settings() {
 
   const save = useMutation({
     mutationFn: (submitted: Record<string, unknown>) => api.settings.update(submitted),
-    onMutate: () => {
+    onMutate: (submitted) => {
+      if (Object.keys(submitted).some(changesRetention)) plan.reset()
       setSaved(false)
       setErrors((current) => clearSettingError(current, '_'))
     },
@@ -71,6 +79,7 @@ export default function Settings() {
 
   const reset = useMutation({
     mutationFn: (key: string) => api.settings.reset([key]),
+    onMutate: (key) => { if (changesRetention(key)) plan.reset() },
     onSuccess: (categories, key) => {
       client.setQueryData(['settings'], categories)
       if (key.startsWith('storage.hevc_')) void client.invalidateQueries({ queryKey: ['retention', 'hevc'] })
@@ -112,6 +121,10 @@ export default function Settings() {
     onSuccess: refreshQueueAndAnalysis,
   })
   const [reprocessStage, setReprocessStage] = useState('everything')
+  const previewReprocess = useMutation({
+    mutationFn: (target: 'failed' | 'outdated') =>
+      api.scan.previewReprocess([reprocessStage], target === 'failed', target === 'outdated'),
+  })
   const reprocessAll = useMutation({
     mutationFn: ({ onlyFailed = false, onlyOutdated = false }: { onlyFailed?: boolean; onlyOutdated?: boolean }) =>
       api.scan.reprocessAll([reprocessStage], onlyFailed, onlyOutdated),
@@ -123,17 +136,18 @@ export default function Settings() {
   // which evaluates and deletes nothing — so with deletion switched on, a user who pressed
   // it and saw a candidate list reasonably concluded the cleanup had run. It had not, and
   // there was no way to trigger one from the UI at all.
-  const plan = useMutation({ mutationFn: api.retention.plan })
   const runRetention = useMutation({
     mutationFn: api.retention.run,
+    // Consume each preview once, even if the request times out after starting.
+    onMutate: () => plan.reset(),
     // A run really unlinks footage and marks those recordings deleted, so every derived
     // view is describing files that are gone — thumbnails included. `invalidateAnalysisQueries`
     // already covers 'status'.
     onSuccess: () => {
-      plan.reset()
       void invalidateAnalysisQueries(client)
     },
   })
+  const retentionPending = plan.isPending || runRetention.isPending
 
   const hardware = useQuery({
     queryKey: ['system-hardware'],
@@ -210,8 +224,10 @@ export default function Settings() {
         { title: 'Could not scan footage', mutation: scanNow },
         { title: 'Could not queue new footage', mutation: processNew },
         { title: 'Could not reprocess footage', mutation: reprocessAll },
+        { title: 'Could not preview reprocessing', mutation: previewReprocess },
         { title: 'Could not preview retention', mutation: plan },
-        { title: 'Could not run retention', mutation: runRetention },
+        { title: runRetention.error instanceof ApiError && runRetention.error.status === 409
+          ? 'Cleanup preview changed. Preview again before running.' : 'Could not run retention', mutation: runRetention },
       ].map(({ title, mutation }) => mutation.isError && <ErrorState key={title} title={title} error={mutation.error} />)}
 
       <div className="grid gap-5 md:grid-cols-[13rem_minmax(0,1fr)]">
@@ -259,16 +275,21 @@ export default function Settings() {
                   // Read-only settings are ones the app derives and writes for itself, so
                   // the box is shown but not typed into — the API refuses the write anyway,
                   // and an editable field that always fails to save is worse than none.
-                  disabled={reset.isPending || setting.read_only}
+                  disabled={reset.isPending || setting.read_only || (changesRetention(setting.key) && runRetention.isPending)}
                   requirement={unmetRequirement(setting)}
                   error={errors[setting.key]}
                   resetDisabled={save.isPending}
                   onChange={(v) => {
+                    if (changesRetention(setting.key)) plan.reset()
                     setDirty((d) => ({ ...d, [setting.key]: v }))
                     setErrors((current) => clearSettingError(current, setting.key))
                     setSaved(false)
                   }}
-                  onReset={() => reset.mutate(setting.key)}
+                  onReset={() => {
+                    if (setting.dangerous && (setting.default === true || setting.default === 'delete') &&
+                      !window.confirm(`Reset “${setting.label}” to its enabled default now? This takes effect immediately and can permanently delete footage.`)) return
+                    reset.mutate(setting.key)
+                  }}
                 />
               ))}
             </div>
@@ -315,9 +336,8 @@ export default function Settings() {
               <div className="w-full border-t border-border pt-3">
                 <div className="label mb-1 text-xs">Reprocess existing footage</div>
                 <p className="hint mb-2">
-                  Re-runs analysis on footage already indexed. Needed after a change that
-                  invalidates earlier results — a decoder fix, a new model, or a corrected
-                  overlay region.
+                  Preview a targeted rerun to see how many clips and later stages it will affect.
+                  Repeating telemetry can also repeat detection, plates and summaries.
                 </p>
                 <p className="hint mb-2">
                   <strong>Reprocess all footage</strong> starts again: the queue is emptied,
@@ -331,11 +351,16 @@ export default function Settings() {
                     aria-label="Analysis stages to reprocess"
                     className="input w-auto"
                     value={reprocessStage}
-                    onChange={(e) => setReprocessStage(e.target.value)}
+                    disabled={reprocessAll.isPending}
+                    onChange={(e) => {
+                      previewReprocess.reset()
+                      reprocessAll.reset()
+                      setReprocessStage(e.target.value)
+                    }}
                   >
                     <option value="everything">Everything</option>
-                    <option value="metadata">Metadata only</option>
-                    <option value="telemetry">Telemetry only</option>
+                    <option value="metadata">From metadata</option>
+                    <option value="telemetry">From telemetry</option>
                     <option value="detection">Object detection</option>
                     <option value="plates">Licence plate detection</option>
                   </select>
@@ -352,6 +377,7 @@ export default function Settings() {
                             'No footage or history is deleted.',
                         )
                       ) {
+                        previewReprocess.reset()
                         reprocessAll.mutate({})
                       }
                     }}
@@ -361,19 +387,43 @@ export default function Settings() {
                   </button>
                   <button
                     className="btn"
-                    onClick={() => reprocessAll.mutate({ onlyFailed: true })}
-                    disabled={reprocessAll.isPending}
+                    onClick={() => { reprocessAll.reset(); previewReprocess.mutate('failed') }}
+                    disabled={reprocessAll.isPending || previewReprocess.isPending}
                   >
-                    Reprocess failed only
+                    Preview failed clips
                   </button>
                   <button
                     className="btn btn-primary"
-                    onClick={() => reprocessAll.mutate({ onlyOutdated: true })}
-                    disabled={reprocessAll.isPending}
+                    onClick={() => { reprocessAll.reset(); previewReprocess.mutate('outdated') }}
+                    disabled={reprocessAll.isPending || previewReprocess.isPending}
                   >
-                    Reprocess outdated only
+                    Preview outdated clips
                   </button>
                 </div>
+                {previewReprocess.isPending && <Spinner label="Checking affected clips…" />}
+                {previewReprocess.data && (
+                  <div className="mt-3 space-y-2 rounded border border-border p-3 text-sm">
+                    <p role="status">
+                      Preview of {previewReprocess.variables} clips · {previewReprocess.data.matched?.toLocaleString() ?? 'Unknown'} matched
+                      {' · '}{previewReprocess.data.skipped?.toLocaleString() ?? 'Unknown'} skipped
+                    </p>
+                    <ul className="flex flex-wrap gap-x-4 gap-y-1 text-xs tabular">
+                      {Object.entries(previewReprocess.data.stageCounts ?? {}).map(([name, count]) => (
+                        <li key={name} className="capitalize">{name.replaceAll('_', ' ')} · {count.toLocaleString()}</li>
+                      ))}
+                    </ul>
+                    <p className="hint">Counts can change if processing continues. {previewReprocess.data.paused && 'The queue will stay paused.'}</p>
+                    <button className="btn btn-primary" disabled={!previewReprocess.data.matched || reprocessAll.isPending}
+                      onClick={() => {
+                        const target = previewReprocess.variables
+                        previewReprocess.reset()
+                        reprocessAll.mutate({ onlyFailed: target === 'failed', onlyOutdated: target === 'outdated' })
+                      }}>
+                      Queue {previewReprocess.variables} clips
+                    </button>
+                  </div>
+                )}
+                {reprocessAll.isPending && <Spinner label="Updating the queue…" />}
                 {reprocessAll.data && (
                   <p className="hint mt-2">
                     {reprocessAll.data.reset ? (
@@ -395,8 +445,9 @@ export default function Settings() {
                       </>
                     ) : (
                       <>
-                        Queued {reprocessAll.data.queued} recordings. Watch progress on the
-                        Queue page.
+                        Queued {reprocessAll.data.queued.toLocaleString()} recordings.
+                        {reprocessAll.data.skipped != null && ` Skipped ${reprocessAll.data.skipped.toLocaleString()}.`}
+                        {reprocessAll.data.paused ? ' The queue remains paused.' : ' Watch progress on the Queue page.'}
                       </>
                     )}
                   </p>
@@ -407,29 +458,15 @@ export default function Settings() {
 
           {category.key === 'storage' && (
             <RetentionPanel
-              // Whichever ran last, not a fixed precedence: `useMutation` keeps its
-              // `data` until reset, so `run ?? preview` would leave a stale post-run report
-              // on screen for every later Preview.
               result={runRetention.data ?? plan.data}
-              pending={plan.isPending || runRetention.isPending}
+              completed={runRetention.isSuccess}
+              pending={retentionPending}
+              editing={retentionDirty || save.isPending || reset.isPending}
               onPreview={() => {
                 runRetention.reset()
                 plan.mutate()
               }}
-              onRun={() => {
-                if (
-                  window.confirm(
-                    'Delete the footage listed by the retention rules? Files removed from ' +
-                      'the share cannot be recovered. Recordings that are protected, flagged ' +
-                      'as events, or being processed are never touched.\n\n' +
-                      'Note that the static-footage cleanup runs regardless of the ' +
-                      '"Actually delete files" switch — it only ever removes clips proven ' +
-                      'to hold nothing.',
-                  )
-                ) {
-                  runRetention.mutate()
-                }
-              }}
+              onRun={(id) => runRetention.mutate(id)}
             />
           )}
 
@@ -490,7 +527,7 @@ export default function Settings() {
       </div>
 
       {(dirtyCount > 0 || saved) && (
-        <div className="fixed inset-x-0 bottom-0 z-20 border-t border-border bg-surface-raised/95 backdrop-blur">
+        <div className="fixed inset-x-0 bottom-0 z-20 border-t border-border bg-surface-raised/95 backdrop-blur md:left-64">
           <div className="mx-auto flex max-w-[1600px] items-center gap-3 px-4 py-2.5">
             {saved && dirtyCount === 0 ? (
               <span className="text-sm text-state-ok">Settings saved.</span>
@@ -501,10 +538,10 @@ export default function Settings() {
                 </span>
                 {errors._ && <span className="text-sm text-state-error">{errors._}</span>}
                 <div className="ml-auto flex gap-2">
-                  <button className="btn" onClick={() => { setDirty({}); setErrors({}) }}>
+                  <button className="btn" disabled={save.isPending || reset.isPending} onClick={() => { setDirty({}); setErrors({}) }}>
                     Discard
                   </button>
-                  <button className="btn btn-primary" onClick={() => save.mutate({ ...dirty })} disabled={save.isPending || reset.isPending}>
+                  <button className="btn btn-primary" onClick={() => save.mutate({ ...dirty })} disabled={save.isPending || reset.isPending || runRetention.isPending}>
                     {save.isPending ? 'Saving…' : 'Save changes'}
                   </button>
                 </div>
@@ -1245,15 +1282,33 @@ function HevcArchivePanel() {
 // no benefit.
 function RetentionPanel({
   result,
+  completed,
+  editing,
   pending,
   onPreview,
   onRun,
 }: {
   result: RetentionPlan | undefined
+  completed: boolean
+  editing: boolean
   pending: boolean
   onPreview: () => void
-  onRun: () => void
+  onRun: (previewId: string) => void
 }) {
+  const passes = result?.passes ?? []
+  const completePreview = !completed && result?.previewId && passes.length === 3 &&
+    Object.keys(retentionLabels).every(rule => passes.some(pass => pass.rule === rule))
+  const canRun = completePreview && !pending && !editing && !result?.blocked &&
+    !passes.some(pass => pass.blocked) && passes.some(pass => pass.enabled && pass.candidateCount > 0)
+  const run = () => {
+    if (!canRun || !result?.previewId) return
+    const counts = passes.map(pass => `${retentionLabels[pass.rule]} · ${pass.enabled ? pass.candidateCount.toLocaleString() : 'Off'}`)
+    if (window.confirm([
+      'Permanently delete eligible footage under the reviewed rules?', ...counts,
+      'Static clips and parked sessions can be deleted even when size-based deletion is off.',
+      'Manual protection always applies. Event handling follows the saved policy.',
+    ].join('\n'))) onRun(result.previewId)
+  }
   // The sweep stops the moment it has found enough, so its skip counters are a partial
   // tally of the rows it happened to walk past -- except here, where it ran to the end of
   // the library without reaching the target. Then they are complete, and they are the
@@ -1265,40 +1320,52 @@ function RetentionPanel({
     <section className="card space-y-3 p-4">
       <div className="flex flex-wrap items-center gap-2">
         <h3 className="text-sm font-semibold">Retention</h3>
-        <button className="btn ml-auto" onClick={onPreview} disabled={pending}>
+        <button className="btn ml-auto" onClick={onPreview} disabled={pending || editing}>
           {pending ? 'Working…' : 'Preview'}
         </button>
-        <button className="btn" onClick={onRun} disabled={pending}>
+        <button className="btn" onClick={run} disabled={!canRun}>
           Run now
         </button>
       </div>
       <p className="text-xs text-content-muted">
-        <strong className="text-content">Preview</strong> evaluates the rules and deletes
-        nothing. <strong className="text-content">Run now</strong> applies them, subject to
-        the safety checks below. The size-based rule also needs “Actually delete files”
-        above; the static-footage rule does not, because it only removes clips proven to
-        hold nothing.
+        Preview the saved rules before each run. “Actually delete files” controls only the storage
+        limit. Static clips and parked sessions have separate deletion switches. Parked sessions
+        can include passing vehicles. Manually protected recordings are always kept.
       </p>
+      {editing && <p className="hint" role="status">Save or discard changes and wait for settings to finish updating before previewing cleanup.</p>}
 
       {result && (
         <div className="space-y-2 text-sm">
+          <h4 className="font-semibold">{completed ? 'Last cleanup run' : 'Preview · no files removed'}</h4>
+          {!completed && !completePreview && <p className="hint">A complete preview is required before cleanup can run.</p>}
+          <ul className="grid gap-2 lg:grid-cols-3">
+            {passes.map(pass => (
+              <li className="rounded border border-border p-3 text-xs tabular" key={pass.rule}>
+                <div className="flex flex-wrap justify-between gap-1 font-medium">
+                  <span>{retentionLabels[pass.rule]}</span>
+                  <span>{pass.blocked ? 'Blocked' : !pass.enabled ? 'Off' : completed && pass.dryRun ? 'Report only' : 'Enabled'}</span>
+                </div>
+                <p className="mt-1">Candidates · {pass.candidateCount.toLocaleString()} · {formatBytes(pass.candidateBytes)}</p>
+                {completed && (
+                  <>
+                    <p>Removed · {pass.deletedCount.toLocaleString()} · {formatBytes(pass.deletedBytes)} freed</p>
+                    <p className={pass.failedCount ? 'text-state-error' : undefined}>Skipped · {pass.skippedCount.toLocaleString()} · Failed · {pass.failedCount.toLocaleString()}</p>
+                  </>
+                )}
+                {pass.blocked && <p className="text-state-warn">{pass.candidateCount.toLocaleString()} blocked · {pass.blockedReason ?? 'Safety check failed'}</p>}
+              </li>
+            ))}
+          </ul>
+          {completed && passes.length > 0 && (
+            <p role="status">Recordings removed · {passes.reduce((total, pass) => total + pass.deletedCount, 0).toLocaleString()} · {formatBytes(passes.reduce((total, pass) => total + pass.deletedBytes, 0))} freed</p>
+          )}
           <div className="tabular flex flex-wrap gap-x-5 gap-y-1 text-content-muted">
-            <span>Current: {formatBytes(result.bytesBefore)}</span>
-            <span>Limit: {formatBytes(result.bytesLimit)}</span>
-            <span>Would free: {formatBytes(result.wouldFreeBytes)}</span>
-            <span>{result.wouldDeleteCount} recordings</span>
+            <span>{completed ? 'Before cleanup' : 'Current'} · {formatBytes(result.bytesBefore)}</span>
+            <span>Limit · {formatBytes(result.bytesLimit)}</span>
+            {!completed && <span>{result.wouldDeleteCount.toLocaleString()} distinct candidates · {formatBytes(result.wouldFreeBytes)}</span>}
           </div>
 
-          {!result.deletionEnabled && (
-            <p className="rounded border border-border bg-surface-sunken p-2 text-xs text-content-muted">
-              “Actually delete files” is off, so the size-based rule below is a{' '}
-              <strong className="text-content">report</strong> and removed none of these.
-              The static-footage cleanup is not covered by that switch and may still have
-              removed clips.
-            </p>
-          )}
-
-          {shortfall && Object.keys(result.skipped).length > 0 && (
+          {!completed && shortfall && Object.keys(result.skipped).length > 0 && (
             <div className="rounded border border-border bg-surface-sunken p-2 text-xs">
               <p className="text-content-muted">
                 Not enough could be freed. Everything else was kept because:
@@ -1330,10 +1397,10 @@ function RetentionPanel({
             </ul>
           )}
 
-          {result.candidates.length > 0 && (
+          {!completed && result.candidates.length > 0 && (
             <details className="text-xs">
               <summary className="cursor-pointer text-content-muted">
-                Recordings that would be removed
+                Proposed candidates, including report-only rules{result.candidates.length > 50 ? ' · first 50' : ''}
               </summary>
               <ul className="tabular mt-1 space-y-0.5">
                 {result.candidates.slice(0, 50).map((c) => (

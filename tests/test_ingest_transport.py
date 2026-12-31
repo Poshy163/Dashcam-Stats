@@ -382,10 +382,10 @@ class TestTheStagedCommit:
         staging.mkdir()
         footage.mkdir()
         (footage / "clip.ts").write_bytes(b"x" * 40)  # a window that closed early
-        (staging / "clip.ts").write_bytes(b"y" * 100)
+        (staging / "clip.ts").write_bytes(b"x" * 40 + b"y" * 60)
 
         assert commit(staging, footage, {"clip.ts": 100}) == ["clip.ts"]
-        assert (footage / "clip.ts").read_bytes() == b"y" * 100
+        assert (footage / "clip.ts").read_bytes() == b"x" * 40 + b"y" * 60
 
 
 class TestTheTransport:

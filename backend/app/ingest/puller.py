@@ -82,6 +82,7 @@ log = get_logger(__name__)
 @dataclass(slots=True)
 class _RunLifecycle:
     started_at: datetime
+    loop: asyncio.AbstractEventLoop = field(default_factory=asyncio.get_running_loop)
     released: bool = False
     accounting: RunAccounting = field(default_factory=RunAccounting)
     policy_fingerprint_checks: int = 0
@@ -1194,8 +1195,18 @@ async def _move(
     return transferred
 
 
-# NOTE: `already_seen` is the same set `delta` takes, and for the same reason -- see the
-# note on its parameter there.
+_Removed = dict[str, int] | set[str]
+
+
+def _removed(seen: _Removed, item: RemoteFile, name: str) -> bool:
+    """A new camera incident or a changed source size overrides an old tombstone."""
+    if item.also_locked or item.directory.rstrip("/").rsplit("/", 1)[-1] == adb.LOCKED_DIRNAME:
+        return False
+    # Older standalone callers supply explicit names. The library lookup always
+    # supplies original camera sizes, including for converted recordings.
+    return seen.get(name) == item.size if isinstance(seen, dict) else name in seen
+
+
 async def _rescue_partials(
     info: UnitInfo,
     *,
@@ -1205,7 +1216,8 @@ async def _rescue_partials(
     port: int,
     timeout_s: int,
     unit_now: int,
-    already_seen: set[str] | None = None,
+    already_seen: _Removed | None = None,
+    backlog: DeltaPlan | None = None,
     lease: radio_coordinator.RadioTransition | None = None,
 ) -> tuple[list[RemoteFile], list[str], dict[str, int]]:
     """Recover cut-short recordings the camera never finished. Best-effort by contract.
@@ -1245,9 +1257,14 @@ async def _rescue_partials(
         for item in orphans
         if not (footage / item.name[len(adb.PARTIAL_PREFIX) :]).exists()
         and not (footage / item.name).exists()
-        and item.name[len(adb.PARTIAL_PREFIX) :] not in seen
-        and item.name not in seen
+        and not _removed(seen, item, item.name[len(adb.PARTIAL_PREFIX) :])
+        and not _removed(seen, item, item.name)
     ]
+    if candidates:
+        fit = await _fit_plan_to_space(candidates, footage, get_status())
+        if fit and backlog is not None:
+            backlog.backlog_files += len(fit.deferred)
+            backlog.backlog_bytes += fit.deferred_bytes
     if not candidates:
         return [], [], {}
     log.info(
@@ -1337,7 +1354,7 @@ def delta(
     *,
     skip_active_s: int,
     camera: str,
-    already_seen: set[str] | None = None,
+    already_seen: _Removed | None = None,
     newest_first: bool = False,
     transfer_order: str | None = None,
     now: float | None = None,
@@ -1378,7 +1395,7 @@ def delta(
     seen = already_seen or set()
 
     for item in remote:
-        if item.name in seen:
+        if _removed(seen, item, item.name):
             continue
         # Both lenses write continuously while the car runs. The newest segment of each is
         # open in the recorder right now, and copying it would produce a truncated file
@@ -1612,7 +1629,7 @@ async def _quiet_analysis_handoff(
     filtered: parked_filter.FilterResult,
     *,
     footage: Path,
-    seen: set[str],
+    seen: _Removed,
 ) -> tuple[list[RemoteFile], dict | None, parked_filter.FilterResult, bool]:
     """Yield BEFORE any ingestion lease so the parked camera can finish full proofs.
 
@@ -1764,7 +1781,7 @@ def _with_deferred_backlog(
     plan: DeltaPlan,
     filtered: parked_filter.FilterResult,
     footage: Path,
-    seen: set[str],
+    seen: _Removed,
     now: float,
     camera: str = "both",
 ) -> DeltaPlan:
@@ -1912,12 +1929,11 @@ def commit(staging: Path, footage: Path, expected: dict[str, int]) -> list[str]:
     permission to act, and this takes the same line.
 
     It does not overwrite a recording that is already the right size. The delta only asks
-    for files that are missing or the wrong size locally, so replacing a short local copy
-    with the complete one is the intent; replacing a *complete* one is somebody else's
-    footage going away.
+    for files that are missing or the wrong size locally. Only an exact, unchanged
+    prefix of the incoming recording can be repaired in place.
     """
     committed: list[str] = []
-    if not staging.is_dir():
+    if not _direct_staging(staging):
         return committed
     if not footage.is_dir():
         log.error(
@@ -1976,18 +1992,81 @@ def _target_identity(path: Path) -> tuple[int, int, int, int, int] | None:
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
+async def _repair_allowed(target: Path, size: int, mtime_ns: int) -> bool:
+    """Check the current protection decision only for an actual name collision."""
+    from sqlalchemy import exists, select
+
+    from app.db.models import HevcArchive, JobState, ProcessingJob, Recording, RecordingState
+    from app.db.session import session_scope
+
+    if target.parent != await get_settings_service().footage_dir():
+        return False
+    async with session_scope() as session:
+        blocked = await session.scalar(
+            select(
+                exists().where(
+                    Recording.rel_path == target.name,
+                    Recording.protected.is_(True)
+                    | Recording.event_type.is_not(None)
+                    | Recording.state.in_(
+                        (
+                            RecordingState.QUEUED,
+                            RecordingState.PROCESSING,
+                            RecordingState.SETTLING,
+                            RecordingState.DELETED,
+                        )
+                    )
+                    | (Recording.size_bytes != size)
+                    | (Recording.mtime_ns != mtime_ns)
+                    | exists().where(
+                        ProcessingJob.recording_id == Recording.id,
+                        ProcessingJob.state.in_((JobState.QUEUED, JobState.RUNNING)),
+                    )
+                    | exists().where(
+                        HevcArchive.recording_id == Recording.id,
+                        HevcArchive.state.in_(("encoding", "publishing", "finalizing")),
+                    ),
+                )
+            )
+        )
+    return not blocked
+
+
+def _conflict(path: Path) -> None:
+    """Keep a conflicting arrival outside the scanner and staging cleanup."""
+    directory = path.parent / ".conflicts"
+    directory.mkdir(exist_ok=True)
+    if not stat.S_ISDIR(directory.lstat().st_mode):
+        raise OSError("unexpected conflict directory")
+    conflict = directory / path.name
+    if _target_identity(conflict) is not None:
+        if _files_equal(path, conflict):
+            # Repeated driveway visits must not fill the volume with identical conflicts.
+            path.unlink()
+            return
+        conflict = directory / f"{path.stem}-{time.time_ns()}{path.suffix}"
+    path.replace(conflict)
+    _sync_directory(directory)
+
+
 def _publish_recording(path: Path, target: Path, wanted: int) -> bool:
     """Only a durable original can be reported as committed to the card-reclaim path."""
-    from app.media.hevc_store import archive_identity, archiving, publication_lock
+    from app.media.hevc_store import archive_identity, archiving, locked, publication_lock
 
+    staged = _target_identity(path)
+    if staged is None or staged[2] != wanted or path.lstat().st_nlink != 1:
+        return False
     before = _target_identity(target)
     existing = before[2] if before is not None else None
     # Keep full comparisons and flushes outside the archive's short publish lock.
     # A reused filename can have the same byte count but different content.
     identical = existing == wanted and _files_equal(path, target)
+    prefix = (
+        existing is not None and 0 < existing < wanted and _files_equal(target, path, prefix=True)
+    )
     if identical:
         _sync_file_and_parent(target)
-    elif existing is None or existing < wanted:
+    else:
         with timed_operation("file_sync"):
             _sync_file(path)
 
@@ -1997,35 +2076,34 @@ def _publish_recording(path: Path, target: Path, wanted: int) -> bool:
         if archiving(target) or archive_identity(target) is not None:
             log.warning("preserving archived recording and its camera source", file=path.name)
             return False
-        if _target_identity(target) != before:
+        if _target_identity(target) != before or _target_identity(path) != staged:
             log.warning("recording changed during commit", file=path.name)
             return False
-        if existing == wanted:
+        if existing is not None:
+            allowed = (identical or prefix) and not locked(target) and target.lstat().st_nlink == 1
+            lifecycle = _run_lifecycle.get()
+            if allowed and lifecycle is not None:
+                # The ingest commit worker owns this short publication lock. The
+                # database session belongs on the event loop which started the pull.
+                assert before is not None
+                check = asyncio.run_coroutine_threadsafe(
+                    _repair_allowed(target, existing, before[3]), lifecycle.loop
+                )
+                try:
+                    allowed = check.result(timeout=5)
+                except Exception:
+                    check.cancel()
+                    allowed = False
+                    log.warning("could not verify recording protection", file=path.name)
+            if not allowed:
+                log.warning("preserving existing recording and conflicting arrival", file=path.name)
+                _conflict(path)
+                return False
+            if _target_identity(target) != before or _target_identity(path) != staged:
+                return False
             if identical:
                 path.unlink()
                 return True
-            log.warning(
-                "not committing a same-size recording over different local content",
-                file=path.name,
-                bytes=wanted,
-            )
-            # Both commit and run-start staging cleanup ignore this directory.
-            conflict_dir = path.parent / ".conflicts"
-            conflict_dir.mkdir(exist_ok=True)
-            conflict = conflict_dir / path.name
-            if conflict.exists():
-                conflict = conflict_dir / f"{path.stem}-{time.time_ns()}{path.suffix}"
-            path.replace(conflict)
-            return False
-        if existing is not None and existing > wanted:
-            log.warning(
-                "not replacing a larger recording already in the library",
-                file=path.name,
-                existing_bytes=existing,
-                incoming_bytes=wanted,
-            )
-            path.unlink()
-            return False
 
         # Same filesystem by construction. Persist the directory entry before
         # reporting success, since the caller may immediately reclaim the card.
@@ -2043,12 +2121,16 @@ def _sync_file(path: Path) -> None:
         os.fsync(handle.fileno())
 
 
-def _files_equal(left: Path, right: Path, *, chunk_size: int = 1 << 20) -> bool:
+def _files_equal(
+    left: Path, right: Path, *, chunk_size: int = 1 << 20, prefix: bool = False
+) -> bool:
     """Compare a finalization collision without loading recordings into memory."""
     with left.open("rb") as left_handle, right.open("rb") as right_handle:
         while True:
             left_chunk = left_handle.read(chunk_size)
-            right_chunk = right_handle.read(chunk_size)
+            if prefix and not left_chunk:
+                return True
+            right_chunk = right_handle.read(len(left_chunk) if prefix else chunk_size)
             if left_chunk != right_chunk:
                 return False
             if not left_chunk:
@@ -2073,8 +2155,21 @@ def _sync_file_and_parent(path: Path) -> None:
     _sync_directory(path.parent)
 
 
+def _direct_staging(staging: Path) -> bool:
+    """A missing workspace is normal before the first transfer. An alias is unsafe."""
+    try:
+        info = staging.lstat()
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISDIR(info.st_mode) or (
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    ):
+        raise OSError("refusing redirected ingest staging")
+    return True
+
+
 def _clean(staging: Path) -> None:
-    if not staging.is_dir():
+    if not _direct_staging(staging):
         return
     for path in staging.iterdir():
         with contextlib.suppress(OSError):
@@ -3329,6 +3424,7 @@ async def _run_pull_started(
                     timeout_s=timeout_s,
                     unit_now=int(time.time() + skew),
                     already_seen=await removed,
+                    backlog=plan,
                     lease=radio_transition,
                 )
                 if radio_transition is not None:
@@ -3707,20 +3803,43 @@ async def _run_pull_started(
 #: from an empty directory, which is exactly how a whole card ends up written underneath a
 #: mount point and then deleted from the camera.
 #:
-#: ``minimum_files`` and ``consistent_with_index`` are deliberately not required: they
-#: protect *deletion* by refusing to act on a suspiciously empty library, and an empty
-#: library is the normal state of a fresh install that has not ingested anything yet.
-_REQUIRED_SAFETY_CHECKS = ("directory_exists", "not_data_directory", "not_system_root")
+#: A fresh library can start below ``minimum_files``. An existing index must
+#: still agree with the share, including when retention stopped at that check.
+_REQUIRED_SAFETY_CHECKS = (
+    "directory_exists",
+    "not_data_directory",
+    "not_system_root",
+    "consistent_with_index",
+    "evaluation",
+)
 
 
 async def _footage_is_safe_to_write(footage: Path) -> tuple[bool, str | None]:
     """Whether the footage directory is really there and really writable."""
-    from app.core.paths import is_writable
+    from sqlalchemy import func, select
+
+    from app.core.paths import PathTraversalError, is_writable, library_root
+    from app.db.models import Recording, RecordingState
     from app.db.session import session_scope
-    from app.retention.safety import evaluate_safety
+    from app.retention.safety import DISK_VS_INDEX_MIN_RATIO, evaluate_safety
+
+    try:
+        if await asyncio.to_thread(library_root) != await asyncio.to_thread(footage.resolve):
+            return False, "The footage library changed during backup preparation."
+    except (OSError, PathTraversalError, RuntimeError):
+        return False, "Cannot verify the configured footage directory."
 
     async with session_scope() as session:
         report = await evaluate_safety(session, footage)
+        if any(c.name == "minimum_files" and not c.passed for c in report.checks):
+            # Retention stops at this check, before its index consistency check.
+            # An empty fresh installation is fine. An indexed library which has
+            # disappeared must not trigger a mass import into a bare mount point.
+            indexed = await session.scalar(
+                select(func.count(Recording.id)).where(Recording.state != RecordingState.DELETED)
+            )
+            if indexed and report.file_count < indexed * DISK_VS_INDEX_MIN_RATIO:
+                return False, "The footage mount is incomplete compared with the library index."
 
     failed = [
         check
@@ -3760,30 +3879,42 @@ async def _footage_is_safe_to_write(footage: Path) -> tuple[bool, str | None]:
     return True, None
 
 
-async def _deliberately_removed() -> set[str]:
-    """Filenames the library has processed and then removed on purpose.
+async def _deliberately_removed() -> dict[str, int]:
+    """Source names and byte counts explicitly removed by retention or damage cleanup.
 
     Retention deleting old footage and this feature fetching it back would otherwise be a
     loop, and one that starves new recordings: the card holds the oldest files too, and
     every window is finite.
     """
-    from sqlalchemy import or_, select
+    from sqlalchemy import func, select
 
-    from app.db.models import Recording
+    from app.db.models import HevcArchive, Recording, RecordingState
     from app.db.session import session_scope
 
     try:
         async with session_scope() as session:
             rows = await session.execute(
-                select(Recording.filename).where(
-                    or_(Recording.deleted_at.is_not(None), Recording.file_missing.is_(True))
+                select(
+                    Recording.filename,
+                    func.coalesce(HevcArchive.source_bytes, Recording.size_bytes),
+                )
+                .outerjoin(
+                    HevcArchive,
+                    (HevcArchive.recording_id == Recording.id)
+                    & (HevcArchive.state == "completed")
+                    & (HevcArchive.output_bytes == Recording.size_bytes)
+                    & (Recording.video_codec == "hevc"),
+                )
+                .where(
+                    Recording.state == RecordingState.DELETED,
+                    Recording.rel_path == Recording.filename,
                 )
             )
-            return {name for name in rows.scalars() if name}
+            return {name: size for name, size in rows if name}
     except Exception as exc:
         # A failure here must not stop a transfer; the worst case is re-fetching a file.
         log.debug("could not read the removed-recording list", error=redact(exc))
-        return set()
+        return {}
 
 
 def _record_stop_reason(accounting: RunAccounting, result: RunResult, status: IngestStatus) -> None:

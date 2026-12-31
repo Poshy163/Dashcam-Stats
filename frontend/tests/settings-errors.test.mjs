@@ -62,6 +62,107 @@ async function mount(t, initial = 'scanner') {
   return { root, client, button, input, edit, click, alerts, summaryFocus }
 }
 
+test('cleanup needs a current three-rule preview and protects edits, failed runs and dangerous resets', async t => {
+  const view = await mount(t, 'storage')
+  const storage = { key: 'storage', label: 'Storage', settings: [
+    { ...field('storage.enable_deletion', 'Actually delete files', 'bool', true), dangerous: true },
+    { ...field('storage.delete_idle', 'Delete static clips', 'bool', false), dangerous: true, default: true },
+  ] }
+  const oldFetch = globalThis.fetch
+  const oldWindow = globalThis.window
+  t.after(() => { globalThis.fetch = oldFetch; globalThis.window = oldWindow })
+  const requests = [], prompts = []
+  let confirm = false, stale = true, complete = false, saveDone
+  const awaitingSave = new Promise(resolve => { saveDone = resolve })
+  globalThis.window = { confirm: message => { prompts.push(message); return confirm } }
+  globalThis.fetch = async (url, init) => {
+    requests.push(url)
+    if (url === '/api/settings/reset') return Response.json([storage])
+    if (url === '/api/settings') { await awaitingSave; return Response.json([storage]) }
+    const run = url === '/api/retention/run?preview_id=review%2B1'
+    assert.ok(run || url === '/api/retention/plan')
+    assert.equal(init.method, 'POST')
+    if (run && stale) return Response.json({ detail: 'Changed' }, { status: 409 })
+    return Response.json({
+      bytes_before: 1e6, bytes_limit: 5e5, bytes_to_free: 0, candidates: [], skipped: {},
+      would_delete_count: 2, would_free_bytes: 2048, blocked: false, preview_id: 'review+1',
+      passes: (complete ? ['size', 'idle', 'parked'] : ['size']).map(rule => ({
+        rule, enabled: rule !== 'idle', candidate_count: 1, candidate_bytes: 1024,
+        deleted_count: run && rule === 'parked' ? 1 : 0, deleted_bytes: run && rule === 'parked' ? 1024 : 0,
+        skipped_count: 0, failed_count: run && rule === 'size' ? 1 : 0,
+        blocked: false, blocked_reason: null, dry_run: !run,
+      })),
+    })
+  }
+  const wait = async () => act(async () => { await new Promise(resolve => setTimeout(resolve, 5)) })
+  view.client.setQueryData(['settings'], [storage])
+  await wait()
+  const run = () => view.button('Run now')
+  const reset = () => view.root.root.findAllByType('button').filter(b => text(b) === 'reset to default')[1]
+  await act(async () => reset().props.onClick())
+  assert.match(prompts.pop(), /Delete static clips.*permanently delete/)
+  assert.equal(requests.length, 0)
+  confirm = true
+  await act(async () => reset().props.onClick())
+  await wait()
+  assert.deepEqual(requests, ['/api/settings/reset'])
+  assert.equal(run().props.disabled, true)
+  await view.click('Preview')
+  await wait()
+  assert.equal(run().props.disabled, true, 'missing passes prevent a run')
+  complete = true
+  await view.click('Preview')
+  await wait()
+  assert.equal(run().props.disabled, false)
+  await act(async () => view.input('storage.enable_deletion').props.onChange({ target: { checked: false } }))
+  assert.ok(run().props.disabled && view.button('Preview').props.disabled)
+  await view.click('Save changes')
+  assert.ok(run().props.disabled && view.button('Preview').props.disabled)
+  saveDone()
+  await wait()
+  assert.equal(run().props.disabled, true)
+  await view.click('Preview')
+  await wait()
+  await view.click('Run now')
+  await wait()
+  assert.equal(requests.at(-1), '/api/retention/run?preview_id=review%2B1')
+  assert.match(prompts.at(-1), /Static clips and parked sessions/)
+  assert.match(text(view.root.root), /Cleanup preview changed/)
+  assert.equal(run().props.disabled, true)
+  stale = false
+  await view.click('Preview')
+  await wait()
+  await view.click('Run now')
+  await wait()
+  assert.match(text(view.root.root), /Recordings removed · 1 · 1.0 KB freed/)
+  assert.match(text(view.root.root), /Failed · 1/)
+  assert.equal(run().props.disabled, true, 'successful run also consumes its preview')
+})
+
+test('targeted reprocessing previews downstream stages and invalidates them on stage change', async t => {
+  const view = await mount(t)
+  const calls = []
+  const original = globalThis.fetch
+  t.after(() => { globalThis.fetch = original })
+  globalThis.fetch = async (url, init) => {
+    assert.equal(init.method, 'POST')
+    calls.push([url, JSON.parse(init.body)])
+    return Response.json({ matched: 7, skipped: 1, queued: url.endsWith('/preview') ? 0 : 6, stage_counts: { telemetry: 6, detection: 6 }, paused: true })
+  }
+  const click = async label => { await view.click(label); await act(async () => { await new Promise(resolve => setTimeout(resolve, 5)) }) }
+  await click('Preview failed clips')
+  assert.deepEqual(calls[0], ['/api/reprocess/preview', { stages: ['everything'], only_failed: true, only_outdated: false }])
+  assert.match(text(view.root.root), /detection · 6/)
+  await act(async () => view.root.root.findByProps({ 'aria-label': 'Analysis stages to reprocess' }).props.onChange({ target: { value: 'telemetry' } }))
+  assert.ok(!view.button('Queue failed clips'))
+  await click('Preview outdated clips')
+  assert.equal(calls.length, 2)
+  assert.deepEqual(calls[1], ['/api/reprocess/preview', { stages: ['telemetry'], only_failed: false, only_outdated: true }])
+  await click('Queue outdated clips')
+  assert.deepEqual(calls[2], ['/api/reprocess', { stages: ['telemetry'], only_failed: false, only_outdated: true }])
+  assert.match(text(view.root.root), /Queued 6 recordings. Skipped 1. The queue remains paused/)
+})
+
 test('Storage shows saved HEVC status and confirms lossy replacement before editing', async t => {
   const view = await mount(t, 'storage')
   const key = 'storage.hevc_enabled'

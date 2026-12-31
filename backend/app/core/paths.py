@@ -40,8 +40,10 @@ __all__ = [
     "is_mount_point",
     "is_within",
     "is_writable",
+    "library_root",
     "measure_tree",
     "media_root",
+    "recording_target",
     "relative_to_footage",
     "relative_to_media",
     "resolve_footage_path",
@@ -76,6 +78,26 @@ def footage_root() -> Path:
     the web layer is able to reach.
     """
     return get_config().footage_dir.expanduser().resolve()
+
+
+def library_root() -> Path:
+    """Resolve scanner-relative names against the configured, contained library."""
+    from app.core.settings_service import get_settings_service
+
+    deployment = footage_root()
+    try:
+        settings = get_settings_service()
+    except RuntimeError:
+        # Standalone tools can run before application startup.
+        return deployment
+    try:
+        root = Path(settings.get_nowait("general.footage_dir")).expanduser().resolve()
+    except (OSError, RuntimeError) as exc:
+        raise PathTraversalError("library directory cannot be resolved") from exc
+    # Repeat the containment check in case a symlink moved after settings validation.
+    if not _contains(deployment, root):
+        raise PathTraversalError("library directory escapes the configured mount")
+    return root
 
 
 def media_root() -> Path:
@@ -163,9 +185,20 @@ def is_within(root: Path | str, candidate: Path | str) -> bool:
 
 def resolve_footage_path(rel_path: str | os.PathLike[str], *, must_exist: bool = False) -> Path:
     """Turn a stored/relative footage path into an absolute one inside the footage root."""
-    resolved = safe_join(footage_root(), rel_path)
+    resolved = safe_join(library_root(), rel_path)
     if must_exist and not resolved.exists():
         raise FileNotFoundError(str(resolved))
+    return resolved
+
+
+def recording_target(root: Path, rel_path: str) -> Path:
+    """Return a direct library entry. Never follow an alias for a destructive operation."""
+    root = root.resolve()
+    if root != library_root():
+        raise PathTraversalError("recording library changed")
+    resolved = safe_join(root, rel_path)
+    if resolved != root / rel_path or resolved == root:
+        raise PathTraversalError("refusing a redirected recording")
     return resolved
 
 
@@ -196,11 +229,11 @@ def _relative_to(root: Path, abs_path: Path | str) -> str:
 
 
 def relative_to_footage(abs_path: Path | str) -> str:
-    """Portable ``recordings.rel_path`` value: POSIX separators, relative to the mount.
+    """Portable ``recordings.rel_path`` value with separators relative to the library.
 
     Storing relative keeps the index valid when the share is remounted elsewhere.
     """
-    return _relative_to(footage_root(), abs_path)
+    return _relative_to(library_root(), abs_path)
 
 
 def relative_to_media(abs_path: Path | str) -> str:
