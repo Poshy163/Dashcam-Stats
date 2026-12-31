@@ -75,6 +75,45 @@ class _Probe:
     audio_packets: list[tuple[int, str]]
 
 
+@dataclass(slots=True)
+class SourceInspection:
+    """One clip's successful input scan, shared by its sequential attempts only."""
+
+    _key: tuple[Path, int, int, int, int, int] | None = None
+    _probe: _Probe | None = None
+
+    @staticmethod
+    def _identity(path: Path, stat: os.stat_result) -> tuple[Path, int, int, int, int, int]:
+        return (
+            path.absolute(),
+            stat.st_dev,
+            stat.st_ino,
+            stat.st_size,
+            stat.st_mtime_ns,
+            stat.st_ctime_ns,
+        )
+
+    def read(self, path: Path, initial: os.stat_result, cancel: Cancel) -> _Probe:
+        _check_cancel(cancel)
+        key = self._identity(path, initial)
+        if self._key == key and self._probe is not None:
+            return self._probe
+        self._key = self._probe = None
+        probe = _inspect(path, cancel)
+        if self._identity(path, path.lstat()) != key:
+            raise RuntimeError("source_or_target_changed")
+        self._key, self._probe = key, probe
+        return probe
+
+
+class VerificationFailed(RuntimeError):
+    """Keep the retry signal stable while identifying which verification failed."""
+
+    def __init__(self, stage: str) -> None:
+        super().__init__("verification_failed")
+        self.stage = stage
+
+
 def _check_cancel(cancel: Cancel) -> None:
     if cancel is not None and cancel():
         raise RuntimeError("cancelled")
@@ -86,6 +125,7 @@ def _run(
     cancel: Cancel,
     output: BinaryIO | None = None,
     *,
+    verification_stage: str | None = None,
     retry_hold: Callable[[], bool] | None = None,
 ) -> bytes:
     """Keep child IO off pipes while polling cancellation, including in worker threads."""
@@ -149,6 +189,8 @@ def _run(
                     process.wait()
         if process.returncode or os.fstat(log.fileno()).st_size:
             # Do not log arbitrary file paths, embedded metadata or ffmpeg diagnostics.
+            if verification_stage is not None:
+                raise VerificationFailed(verification_stage)
             raise RuntimeError("ffmpeg_failed" if output else "verification_failed")
         data.seek(0)
         return data.read(_MAX_LOG)
@@ -177,6 +219,7 @@ def _inspect(path: Path, cancel: Cancel, *, encoded: bool = False) -> _Probe:
         ],
         120,
         cancel,
+        verification_stage="output_probe_failed" if encoded else "source_probe_failed",
     )
     try:
         info = json.loads(raw)
@@ -305,6 +348,7 @@ def _quality(
         ],
         600,
         cancel,
+        verification_stage="quality_check_failed",
         retry_hold=retry_hold,
     )
     scores = [float(s) for s in re.findall(rb"\bAll:([0-9]+\.[0-9]+)\b", stats)]
@@ -313,6 +357,18 @@ def _quality(
     if min(scores) < 0.88:
         raise CodecRejected("quality")
     return math.fsum(scores) / frames
+
+
+def _output_limit(source_bytes: int, min_savings: float) -> int:
+    """Stop encoding at the first byte that cannot pass the savings check."""
+    limit = min(source_bytes, math.floor(source_bytes * (1 - min_savings)) + 1)
+    # Multiplication can round either side of a whole byte. Correct the
+    # boundary using the exact same division as the final savings check.
+    while limit > 1 and (source_bytes - limit + 1) / source_bytes < min_savings:
+        limit -= 1
+    while limit < source_bytes and (source_bytes - limit) / source_bytes >= min_savings:
+        limit += 1
+    return limit
 
 
 def transcode(
@@ -330,6 +386,7 @@ def transcode(
     cpu_retry: bool = False,
     retry_hold: Callable[[], bool] | None = None,
     run_gpu: Callable[[list[str], BinaryIO], None] | None = None,
+    inspection: SourceInspection | None = None,
 ) -> CodecReport:
     """Write a new HEVC candidate. The caller owns GPU arbitration and child reaping.
 
@@ -356,7 +413,7 @@ def transcode(
     initial = source.stat()
     if not initial.st_size or initial.st_size % 188:
         raise CodecRejected("invalid_source")
-    before = _inspect(source, cancel)
+    before = (inspection or SourceInspection()).read(source, initial, cancel)
     if vaapi_device is not None:
         # The Q30 can mark full range via either the pixel format or the VUI.
         # Preserve sample values when converting planar 4:2:0 to NV12 for upload.
@@ -428,7 +485,7 @@ def transcode(
         "-muxdelay",
         "0",
         "-fs",
-        str(initial.st_size),
+        str(_output_limit(initial.st_size, min_savings)),
         "-f",
         "mpegts",
         "pipe:1",
@@ -446,12 +503,15 @@ def transcode(
             else:
                 _run(args, 1800, cancel, stream, retry_hold=retry_hold)
             stream.flush()
-            os.fsync(stream.fileno())
-            written = os.fstat(stream.fileno())
-            size = written.st_size
+            size = os.fstat(stream.fileno()).st_size
             savings = (initial.st_size - size) / initial.st_size
+            # FFmpeg's -fs can overshoot. Only sync candidates worth verifying.
             if not size or size >= initial.st_size or savings < min_savings:
                 raise CodecRejected("size_savings")
+            os.fsync(stream.fileno())
+            written = os.fstat(stream.fileno())
+            if written.st_size != size:
+                raise RuntimeError("source_or_target_changed")
             after = _inspect(target, cancel, encoded=True)
             _compare(before, after)
             ssim = _quality(source, target, len(before.video_pts), cancel, retry_hold=retry_hold)

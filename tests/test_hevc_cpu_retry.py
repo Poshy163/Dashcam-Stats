@@ -124,6 +124,7 @@ async def test_second_miss_is_terminal(missed, reason, monkeypatch):
     status = await get_status()
     assert status["cpu_retry"]["skipped"] == status["skipped"] == 1
     assert status["cpu_retry"]["last_reason"] == reason
+    assert status["skip_reasons"] == [{"reason": reason, "count": 1}]
     assert missed[0].read_bytes() == BEFORE
 
 

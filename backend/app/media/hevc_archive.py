@@ -15,7 +15,7 @@ import threading
 import time
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import BinaryIO
@@ -42,7 +42,13 @@ from app.db.session import session_scope
 from app.hardware.ffmpeg import archive_pair_slot, intel_media_lock, probe, run_archive_encoder
 from app.media import hevc_store as store
 from app.media import hevc_thermal
-from app.media.hevc_codec import CodecRejected, CodecReport, transcode
+from app.media.hevc_codec import (
+    CodecRejected,
+    CodecReport,
+    SourceInspection,
+    VerificationFailed,
+    transcode,
+)
 from app.media.hevc_eta import BETWEEN_CLIPS_S, CPU_SLOTS, ETA_WINDOW, cpu_eta
 from app.media.hevc_eta import eta as _eta
 from app.retention.idle import spared_condition
@@ -151,23 +157,56 @@ def _retry_candidates(root: Path):
     )
 
 
-async def _retry_status(session: AsyncSession, active: list[dict]) -> dict:
+async def _archive_totals(session: AsyncSession) -> tuple[dict, dict]:
+    """Group once so both panels and their breakdowns describe the same decisions."""
+    retry = _slot().is_not(None)
+    saved = HevcArchive.source_bytes - HevcArchive.output_bytes
+    proof = HevcArchive.evidence
+    rows = await session.execute(
+        select(
+            HevcArchive.state,
+            HevcArchive.detail,
+            func.count().label("total"),
+            func.sum(saved).label("saved"),
+            func.count().filter(retry).label("retries"),
+            func.sum(saved).filter(retry).label("retry_saved"),
+            func.count().filter(proof["encoder"].as_string() == "hevc_vaapi").label("intel"),
+            func.count().filter(proof["low_power"].as_boolean().is_(True)).label("parallel"),
+            func.count()
+            .filter(
+                proof["fallback"].as_string().is_not(None)
+                | proof["primary"]["fallback"].as_string().is_not(None)
+            )
+            .label("fallbacks"),
+        ).group_by(HevcArchive.state, HevcArchive.detail)
+    )
+    cpu = {"completed": 0, "skipped": 0, "errors": 0, "saved_bytes": 0}
+    overall = {**cpu, "intel_completed": 0, "parallel_completed": 0, "parallel_fallbacks": 0}
+    reasons = {"skipped": [], "error": []}
+    for row in rows:
+        overall["parallel_fallbacks"] += row.fallbacks
+        if row.state == "completed":
+            overall["intel_completed"] += row.intel
+            overall["parallel_completed"] += row.parallel
+            overall["saved_bytes"] += int(row.saved or 0)
+            cpu["saved_bytes"] += int(row.retry_saved or 0)
+        elif row.state in reasons:
+            reasons[row.state].append({"reason": row.detail or "unknown", "count": row.total})
+        else:
+            continue
+        key = "errors" if row.state == "error" else row.state
+        overall[key] += row.total
+        cpu[key] += row.retries
+    for items in reasons.values():
+        items.sort(key=lambda item: (-item["count"], item["reason"]))
+    return {**overall, "skip_reasons": reasons["skipped"], "error_reasons": reasons["error"]}, cpu
+
+
+async def _retry_status(session: AsyncSession, active: list[dict], totals: dict) -> dict:
     root = await get_settings_service().footage_dir()
     remaining = await session.scalar(
         _retry_candidates(root).with_only_columns(func.count(Recording.id))
     )
-    rows = (
-        await session.execute(
-            select(
-                HevcArchive.state,
-                func.count(),
-                func.sum(HevcArchive.source_bytes - HevcArchive.output_bytes),
-            )
-            .where(_slot().is_not(None))
-            .group_by(HevcArchive.state)
-        )
-    ).all()
-    counts = {state: count for state, count, _ in rows}
     recent = await session.scalars(
         select(HevcArchive.evidence)
         .where(_slot().is_not(None), HevcArchive.state.in_(("completed", "skipped")))
@@ -197,10 +236,7 @@ async def _retry_status(session: AsyncSession, active: list[dict]) -> dict:
         "enabled": _retry_enabled(),
         "eligible": remaining,
         "running": len(active),
-        "completed": counts.get("completed", 0),
-        "skipped": counts.get("skipped", 0),
-        "errors": counts.get("error", 0),
-        "saved_bytes": sum(int(saved or 0) for state, _, saved in rows if state == "completed"),
+        **totals,
         "last_reason": await session.scalar(
             select(HevcArchive.detail)
             .where(_slot().is_not(None), HevcArchive.detail.is_not(None))
@@ -235,17 +271,7 @@ async def _primary_history(session: AsyncSession) -> list[dict]:
 
 
 async def status(session: AsyncSession) -> dict:
-    rows = (
-        await session.execute(
-            select(
-                HevcArchive.state,
-                func.count(),
-                func.sum(HevcArchive.source_bytes - HevcArchive.output_bytes),
-            ).group_by(HevcArchive.state)
-        )
-    ).all()
-    counts = {state: count for state, count, _ in rows}
-    encoder = HevcArchive.evidence["encoder"].as_string()
+    totals, retry_totals = await _archive_totals(session)
     remaining = await session.scalar(select(func.count(Recording.id)).where(_eligible()))
     active = list(
         await session.scalars(select(HevcArchive.evidence).where(HevcArchive.state.in_(ACTIVE)))
@@ -253,23 +279,9 @@ async def status(session: AsyncSession) -> dict:
     retries = [job for job in active if "cpu_slot" in job]
     active = [job for job in active if "cpu_slot" not in job]
     methods = {job["encoder"] for job in active if job.get("encoder")}
-    fast, fallback = (
-        await session.execute(
-            select(
-                func.count().filter(
-                    HevcArchive.state == "completed",
-                    HevcArchive.evidence["low_power"].as_boolean().is_(True),
-                ),
-                func.count().filter(
-                    HevcArchive.evidence["fallback"].as_string().is_not(None)
-                    | HevcArchive.evidence["primary"]["fallback"].as_string().is_not(None)
-                ),
-            ).select_from(HevcArchive)
-        )
-    ).one()
     return {
         **_eta(await _primary_history(session), active, remaining, time.time()),
-        "cpu_retry": await _retry_status(session, retries),
+        "cpu_retry": await _retry_status(session, retries, retry_totals),
         "enabled": _enabled(),
         "paused": queue.is_paused(),
         "backup_active": _transfers_active(),
@@ -279,17 +291,7 @@ async def status(session: AsyncSession) -> dict:
         "encoder": "mixed" if len(methods) > 1 else next(iter(methods), None),
         "parallel_active": any(job.get("batch_id") for job in active),
         "fallback_active": sum(bool(job.get("fallback")) for job in active),
-        "parallel_completed": fast,
-        "parallel_fallbacks": fallback,
-        "intel_completed": await session.scalar(
-            select(func.count(HevcArchive.recording_id)).where(
-                HevcArchive.state == "completed", encoder == "hevc_vaapi"
-            )
-        ),
-        "completed": counts.get("completed", 0),
-        "skipped": counts.get("skipped", 0),
-        "errors": counts.get("error", 0),
-        "saved_bytes": sum(int(saved or 0) for state, _, saved in rows if state == "completed"),
+        **totals,
         "last_reason": await session.scalar(
             select(HevcArchive.detail)
             .where(HevcArchive.detail.is_not(None))
@@ -483,6 +485,7 @@ async def _intel_attempt(
     interrupted: Callable[[], bool],
     *,
     high_effort: bool,
+    inspection: SourceInspection,
     pair_runner: EncoderRunner | None = None,
 ) -> CodecReport:
     from app.workers.worker import get_worker_pool
@@ -514,6 +517,7 @@ async def _intel_attempt(
             transcode,
             swap.path,
             swap.target,
+            inspection=inspection,
             vaapi_device=device,
             qp=qp,
             high_effort=high_effort,
@@ -547,7 +551,11 @@ async def _watch_encoder(
 
 
 async def _encode(
-    job: HevcArchive, swap: store.Swap, interrupted: Callable[[], bool], device: str | None
+    job: HevcArchive,
+    swap: store.Swap,
+    interrupted: Callable[[], bool],
+    device: str | None,
+    inspection: SourceInspection,
 ) -> CodecReport:
     global _gpu_retry_at
     if device:
@@ -557,7 +565,7 @@ async def _encode(
         for attempt in range(2):
             try:
                 return await _intel_attempt(
-                    swap, device, qp, interrupted, high_effort=bool(attempt)
+                    swap, device, qp, interrupted, high_effort=bool(attempt), inspection=inspection
                 )
             except CodecRejected as exc:
                 if exc.reason in ("size_savings", "quality"):
@@ -602,6 +610,7 @@ async def _encode(
             transcode,
             swap.path,
             swap.target,
+            inspection=inspection,
             crf=RETRY_CRF if "cpu_slot" in job.evidence else CRF,
             cpu_retry="cpu_slot" in job.evidence,
             retry_hold=hevc_thermal.held if "cpu_slot" in job.evidence else None,
@@ -622,6 +631,7 @@ class _Clip:
     source_hash: str = ""
     report: CodecReport | None = None
     failure: BaseException | None = None
+    inspection: SourceInspection = field(default_factory=SourceInspection)
 
 
 def _parallel_enabled() -> bool:
@@ -675,6 +685,7 @@ async def _try_pair(clips: list[_Clip], device: str, cancel: threading.Event) ->
                         clip.job.evidence["qp"],
                         interrupted,
                         high_effort=True,
+                        inspection=clip.inspection,
                         pair_runner=runner,
                     )
                 )
@@ -769,7 +780,7 @@ async def _convert(clip: _Clip, sample: int, cancel: threading.Event) -> None:
             if not device:
                 job.evidence.pop("qp", None)
             await _set_state(job, "encoding")
-        report = await _encode(job, swap, interrupted, device)
+        report = await _encode(job, swap, interrupted, device, clip.inspection)
     meta = await probe(swap.target)
     if (
         meta.video_codec != "hevc"
@@ -871,14 +882,16 @@ async def _complete(clip: _Clip, root: Path, sample: int, cancel: threading.Even
             await _recover(job, root, rec)
             return False
         await asyncio.to_thread(swap.discard)
-        await _set_state(
-            job,
-            "error",
-            str(exc)
-            if isinstance(exc, RuntimeError)
-            and str(exc) in ("verification_failed", "ffmpeg_failed", "ffmpeg_timeout")
-            else type(exc).__name__,
-        )
+        detail = type(exc).__name__
+        if isinstance(exc, VerificationFailed):
+            detail = exc.stage
+        elif isinstance(exc, RuntimeError) and str(exc) in (
+            "verification_failed",
+            "ffmpeg_failed",
+            "ffmpeg_timeout",
+        ):
+            detail = str(exc)
+        await _set_state(job, "error", detail)
         log.exception("HEVC candidate left unchanged", recording_id=rec.id)
         return False
     return True

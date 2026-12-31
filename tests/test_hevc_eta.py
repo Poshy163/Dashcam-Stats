@@ -120,6 +120,7 @@ def _retries():
         ([90], 2, 289),
         ([0], 0, 1),
         ([101], 0, 99),
+        ([-1], 0, 99),
         ([None], 0, 99),
         ([True], 0, 99),
         ([float("-inf")], 0, 99),
@@ -164,3 +165,45 @@ def test_cpu_eta_requires_three_valid_recent_retries_unless_drained():
 def test_cpu_eta_rounds_once_after_scheduling_all_retries():
     recent = [{"encoder": "libx265", "elapsed_s": 10.25}] * 3
     assert cpu_eta(recent, [], 7, 100)["eta_seconds"] == 79
+
+
+def _retry(start, elapsed=90, slot=0):
+    return {"encoder": "libx265", "started_unix_s": start, "elapsed_s": elapsed, "cpu_slot": slot}
+
+
+def test_cpu_eta_includes_between_clip_cooling_once_and_only_for_queued_work():
+    # Average service is 90s, including any mid-clip holds. Measured waits
+    # are 10s and 50s, including the normal scheduler delay.
+    recent = [_retry(240), _retry(90, 100), _retry(0, 80)]
+    assert cpu_eta(recent, [_retry(340)], 2, 350) == {
+        "eta_seconds": 2 * 120 + 80,
+        "eta_samples": 3,
+        "clips_per_hour": 30,
+    }
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [None, "100", True, -1, float("nan"), float("inf"), 10**500, 600],
+)
+def test_cpu_eta_does_not_measure_across_missing_or_impossible_times(bad):
+    recent = [_retry(450), _retry(bad), _retry(120), _retry(0)]
+    # One reliable gap is insufficient. Keep the durations and normal delay.
+    assert cpu_eta(recent, [], 1, 600)["eta_seconds"] == 91
+
+
+def test_cpu_eta_excludes_parallel_overlapping_and_outage_gaps():
+    recent = [
+        _retry(11000),
+        _retry(10880),
+        _retry(10760),
+        _retry(500),  # multi-hour outage
+        _retry(450),  # overlapping jobs
+        _retry(300, slot=1),
+        _retry(0),
+    ]
+    assert cpu_eta(recent, [], 2, 12000) == {
+        "eta_seconds": 240,
+        "eta_samples": 7,
+        "clips_per_hour": 30,
+    }

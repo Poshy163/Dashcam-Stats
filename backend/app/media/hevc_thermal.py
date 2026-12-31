@@ -63,12 +63,15 @@ class Sample:
             return "sensor_unavailable"
         return "cooling" if self.cooling else "ready"
 
-    def update(self, value: float | None) -> Sample:
-        # Sensor loss never clears a previously observed high temperature.
+    def update(self, value: float | None, *, sampled_at: float) -> Sample:
+        # A late hot reading can require cooling. Only a fresh reading can end it.
         cooling = self.cooling
         if value is not None:
-            cooling = value >= PAUSE_C or (cooling and value > RESUME_C)
-        return Sample(value, cooling, time.monotonic())
+            if value >= PAUSE_C:
+                cooling = True
+            elif value <= RESUME_C and time.monotonic() - sampled_at <= _STALE_S:
+                cooling = False
+        return Sample(value, cooling, sampled_at)
 
 
 # The monitor is the sole writer. FFmpeg's waiting thread only reads immutable samples.
@@ -93,11 +96,13 @@ async def monitor(enabled: Callable[[], bool]) -> None:
     try:
         while True:
             if enabled():
+                # Include executor delays, sensor I/O and event loop stalls in the age.
+                sampled_at = time.monotonic()
                 try:
                     value = await asyncio.to_thread(package_temperature)
                 except OSError:
                     value = None
-                _sample = _sample.update(value)
+                _sample = _sample.update(value, sampled_at=sampled_at)
             else:
                 _sample = Sample()
             await asyncio.sleep(1)

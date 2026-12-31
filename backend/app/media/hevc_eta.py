@@ -6,6 +6,7 @@ from collections import defaultdict
 BETWEEN_CLIPS_S = 1
 CPU_SLOTS = 1
 ETA_WINDOW = 64
+_MAX_SAMPLE_S = 7200
 
 
 def _batch_id(row: dict) -> str | None:
@@ -27,8 +28,46 @@ def _mode(row: dict) -> tuple[str, bool] | None:
 def _timed(row: dict) -> bool:
     elapsed = row.get("elapsed_s")
     return (
-        isinstance(elapsed, (float, int)) and not isinstance(elapsed, bool) and 0 < elapsed <= 7200
+        isinstance(elapsed, (float, int))
+        and not isinstance(elapsed, bool)
+        and 0 < elapsed <= _MAX_SAMPLE_S
     )
+
+
+def _cpu_start(row: dict, now_s: float) -> float | None:
+    start = row.get("started_unix_s")
+    if isinstance(start, (int, float)) and not isinstance(start, bool) and 0 <= start <= now_s:
+        return start
+    return None
+
+
+def _cpu_timings(recent: list[dict], now_s: float) -> tuple[list[float], float]:
+    """Measure time in each clip and the wait between adjacent decisions, newest first.
+
+    Elapsed time already includes mid-clip holds. The gap between an older finish
+    and the next start includes cooling, interruptions and the scheduler delay.
+    Skip gaps across bad data, legacy parallel work and multi-hour outages.
+    """
+    timings = []
+    waits = []
+    newer_start = None
+    for row in recent[:ETA_WINDOW]:
+        if not isinstance(row, dict) or _mode(row) != ("libx265", False) or not _timed(row):
+            newer_start = None
+            continue
+        elapsed = row["elapsed_s"]
+        timings.append(elapsed)
+        start = _cpu_start(row, now_s)
+        if start is None or start + elapsed > now_s or row.get("cpu_slot", 0) != 0:
+            newer_start = None
+            continue
+        if newer_start is not None:
+            wait = newer_start - (start + elapsed)
+            if BETWEEN_CLIPS_S <= wait <= _MAX_SAMPLE_S:
+                waits.append(wait)
+        newer_start = start
+    # Require at least three decisions before extrapolating their waits.
+    return timings, sum(waits) / len(waits) if len(waits) >= 2 else BETWEEN_CLIPS_S
 
 
 def cpu_eta(recent: list[dict], active: list[dict], remaining: int, now_s: float) -> dict:
@@ -37,27 +76,17 @@ def cpu_eta(recent: list[dict], active: list[dict], remaining: int, now_s: float
     The caller scopes evidence to retries and excludes active recordings from remaining.
     Prior two-slot releases can leave two interrupted jobs awaiting recovery.
     """
-    timings = [
-        row["elapsed_s"]
-        for row in recent[:ETA_WINDOW]
-        if isinstance(row, dict) and _mode(row) == ("libx265", False) and _timed(row)
-    ]
+    timings, wait = _cpu_timings(recent, now_s)
     seconds = None
     rate = None
     if len(timings) >= 3 and len(active) <= CPU_SLOTS:
         mean = sum(timings) / len(timings)
-        pace = mean + BETWEEN_CLIPS_S
+        pace = mean + wait
         rate = 3600 / pace
         pending = remaining * pace
         if active:
-            start = active[0].get("started_unix_s")
-            spent = 0.0
-            if (
-                isinstance(start, (float, int))
-                and not isinstance(start, bool)
-                and math.isfinite(start)
-            ):
-                spent = max(0, now_s - start)
+            start = _cpu_start(active[0], now_s)
+            spent = now_s - start if start is not None else 0.0
             pending += max(1, mean - spent)
         seconds = math.ceil(pending)
     elif not remaining and not active:

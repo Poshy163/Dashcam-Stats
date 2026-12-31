@@ -103,6 +103,7 @@ test('Storage shows saved HEVC status and confirms lossy replacement before edit
   assert.match(panel(), /permanently replaces/)
   assert.match(panel(), /Eligible31Active0Converted18Skipped1Errors0Saved1.0 MB/)
   assert.match(panel(), /saved too little space/)
+  assert.doesNotMatch(panel(), /Skip and error details/, 'older servers omit the breakdown')
   assert.equal(view.input(intel).props.disabled, true)
   assert.equal(view.input(cpu).props.disabled, true)
   assert.equal(view.input(parallel).props.disabled, true, 'the archive is off even though Intel is selected')
@@ -192,6 +193,54 @@ test('Storage shows saved HEVC status and confirms lossy replacement before edit
   assert.doesNotMatch(panel(), /CPU retry queue/, 'older servers have no second queue')
 })
 
+test('Storage groups archive reasons in server order and hides empty groups', async t => {
+  const view = await mount(t, 'storage')
+  const storage = { key: 'storage', label: 'Storage', description: '', settings: [
+    field('storage.hevc_enabled', 'Archive', 'bool', true),
+  ] }
+  const oldFetch = globalThis.fetch
+  t.after(() => { globalThis.fetch = oldFetch })
+  globalThis.fetch = async () => new Response(JSON.stringify({
+    enabled: true, paused: false, backup_active: false, analysis_active: false,
+    eligible: 0, running: 0, completed: 18, skipped: 1256, errors: 12, saved_bytes: 1048576,
+    last_reason: 'source_probe_failed',
+    skip_reasons: [
+      { reason: 'size_savings', count: 1250 }, { reason: 'quality', count: 6 },
+    ],
+    error_reasons: [
+      { reason: 'source_probe_failed', count: 5 }, { reason: 'output_probe_failed', count: 3 },
+      { reason: 'quality_check_failed', count: 2 }, { reason: 'RuntimeError', count: 1 },
+      { reason: 'unknown', count: 1 },
+    ],
+  }))
+  const status = await api.retention.hevc()
+  const show = async (changes = {}) => act(async () => {
+    view.client.setQueryData(['settings'], [...categories(), storage])
+    view.client.setQueryData(['retention', 'hevc'], { ...status, ...changes })
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  await show()
+  const panel = view.root.root.findByProps({ 'aria-label': 'H.265 archive' })
+  const details = panel.findByType('details')
+  assert.equal(text(details.findByType('summary')), 'Skip and error details')
+  assert.ok(!details.props.open)
+  assert.deepEqual(details.findAllByType('h4').map(text), ['Skipped clips', 'Errors'])
+  assert.deepEqual(details.findAllByType('dt').map(text), [
+    'Saved less than 10%', 'Too much detail lost', 'Could not inspect the original',
+    'Could not inspect the converted file', 'Could not compare video quality',
+    'Processing error', 'Reason unavailable',
+  ])
+  assert.deepEqual(details.findAllByType('dd').map(text), [
+    (1250).toLocaleString(), '6', '5', '3', '2', '1', '1',
+  ])
+  assert.match(text(panel), /Latest note · Could not inspect the original/)
+  await show({ skipReasons: [], errorReasons: [{ reason: 'new_check_failed', count: 1 }] })
+  assert.deepEqual(details.findAllByType('h4').map(text), ['Errors'])
+  assert.match(text(details), /New check failed/)
+  await show({ skipReasons: [], errorReasons: [] })
+  assert.equal(panel.findAllByType('details').length, 0)
+})
+
 test('Storage shows a separate CPU retry ETA with independent samples, saves and activity', async t => {
   const view = await mount(t, 'storage')
   const key = 'storage.hevc_enabled'
@@ -207,6 +256,7 @@ test('Storage shows a separate CPU retry ETA with independent samples, saves and
     enabled: true, paused: false, backup_active: false, analysis_active: false,
     eligible: 31, running: 2, completed: 18, skipped: 3, errors: 0,
     saved_bytes: 10485760, last_reason: null, encoder: 'hevc_vaapi',
+    skip_reasons: [{ reason: 'quality', count: 3 }],
     parallel_active: true, fallback_active: 1, eta_batches: 5, eta_parallel: true,
     eta_samples: 10, eta_seconds: 180000, clips_per_hour: 155,
     cpu_retry: {
@@ -246,6 +296,10 @@ test('Storage shows a separate CPU retry ETA with independent samples, saves and
   assert.match(panel(), /Eligible3Active1Converted2Skipped1Errors0Saved1\.0 MB/)
   assert.match(panel(), /2 clips\/hour/)
   assert.match(panel(), /Based on 3 recent CPU x265 clips/)
+  assert.match(panel(), /recent waits between clips/)
+  assert.match(panel(), /only the current retry queue/)
+  assert.match(archive(), /Skip and error details/)
+  assert.doesNotMatch(panel(), /Skip and error details|Assumes uninterrupted processing/)
   assert.match(panel(), /lost too much detail/)
   assert.doesNotMatch(panel(), /parallel|Intel|retrying|155 clips\/hour/i)
   const updatedAt = view.client.getQueryState(['retention', 'hevc']).dataUpdatedAt

@@ -1008,13 +1008,38 @@ function archiveActivity(status: HevcArchiveStatus) {
   return status.eligible ? 'Ready' : 'Idle'
 }
 
+function archiveReason(reason: string) {
+  switch (reason) {
+    case 'size_savings': return 'Saved less than 10%'
+    case 'quality': return 'Too much detail lost'
+    case 'camera_locked': return 'Protected by the camera'
+    case 'unsupported_streams': return 'Unsupported tracks'
+    case 'invalid_audio': return 'Invalid audio timing or missing packets'
+    case 'invalid_source': return 'Invalid original file'
+    case 'invalid_output': return 'Invalid converted file'
+    case 'video_timing': return 'Video timing changed'
+    case 'video_layout': return 'Video format changed'
+    case 'audio_mismatch': return 'Audio changed'
+    case 'frame_count': return 'Frame count or comparison mismatch'
+    case 'verification_failed': return 'Verification failed'
+    case 'source_probe_failed': return 'Could not inspect the original'
+    case 'output_probe_failed': return 'Could not inspect the converted file'
+    case 'quality_check_failed': return 'Could not compare video quality'
+    case 'ffmpeg_failed': return 'FFmpeg conversion failed'
+    case 'ffmpeg_timeout': return 'FFmpeg timed out'
+    case 'RuntimeError': return 'Processing error'
+    case 'unknown': return 'Reason unavailable'
+    default: return reason.replaceAll('_', ' ').replace(/^./, letter => letter.toUpperCase())
+  }
+}
+
 function archiveNote(reason: string) {
   switch (reason) {
     case 'size_savings': return 'Kept the original because the new file saved too little space.'
     case 'quality': return 'Kept the original because the new video lost too much detail.'
     case 'camera_locked': return 'Skipped a recording protected by the camera.'
     case 'unsupported_streams': return 'Kept the original because its tracks cannot be converted safely.'
-    default: return reason.replaceAll('_', ' ')
+    default: return archiveReason(reason)
   }
 }
 
@@ -1026,7 +1051,9 @@ function archiveDuration(seconds: number) {
   return `${days} day${days === 1 ? '' : 's'}${hours % 24 ? ` ${hours % 24}h` : ''}`
 }
 
-function ArchiveEstimate({ status, updatedAt }: { status: HevcArchiveStatus; updatedAt: number }) {
+function ArchiveEstimate({ status, updatedAt, retry = false }: {
+  status: HevcArchiveStatus; updatedAt: number; retry?: boolean
+}) {
   const { data: display } = useDisplaySettings(false)
   const { etaSeconds, etaSamples, etaEncoder, etaParallel, etaBatches = 0, clipsPerHour } = status
   if (!status.enabled || etaSamples == null) return null
@@ -1061,8 +1088,8 @@ function ArchiveEstimate({ status, updatedAt }: { status: HevcArchiveStatus; upd
         </p>
       )}
       <p className="hint">
-        Based on {sample}, including skips.
-        Assumes uninterrupted processing. Analysis, backups and new clips can delay completion.
+        Based on {sample}, including skips{retry ? ' and recent waits between clips.' : '.'}
+        {!retry && ' Assumes uninterrupted processing. Analysis, backups and new clips can delay completion.'}
       </p>
     </div>
   )
@@ -1087,6 +1114,34 @@ function ArchiveCounters({ status, held = false }: { status: HevcArchiveStatus; 
         </div>
       ))}
     </dl>
+  )
+}
+
+function ArchiveReasons({ status }: { status: HevcArchiveStatus }) {
+  const groups = [
+    { label: 'Skipped clips', rows: status.skipReasons ?? [] },
+    { label: 'Errors', rows: status.errorReasons ?? [] },
+  ].filter(group => group.rows.length)
+  if (!groups.length) return null
+  return (
+    <details className="text-xs">
+      <summary className="cursor-pointer text-content-muted">Skip and error details</summary>
+      <div className="mt-2 grid gap-x-6 gap-y-3 sm:grid-cols-2">
+        {groups.map(({ label, rows }) => (
+          <div key={label}>
+            <h4 className="font-medium">{label}</h4>
+            <dl className="mt-1 space-y-1">
+              {rows.map(({ reason, count }) => (
+                <div key={reason} className="flex justify-between gap-3">
+                  <dt className="break-words text-content-muted">{archiveReason(reason)}</dt>
+                  <dd className="tabular">{count.toLocaleString()}</dd>
+                </div>
+              ))}
+            </dl>
+          </div>
+        ))}
+      </div>
+    </details>
   )
 }
 
@@ -1127,7 +1182,7 @@ function CpuRetryPanel({ status, updatedAt }: { status: HevcArchiveStatus; updat
         Archive totals include these results. The estimate covers only the current retry queue.
       </p>
       <ArchiveCounters status={retry} held={!!thermalHold} />
-      {!thermalHold && <ArchiveEstimate status={retry} updatedAt={updatedAt} />}
+      {!thermalHold && <ArchiveEstimate status={retry} updatedAt={updatedAt} retry />}
       {retry.lastReason && (
         <p className="hint break-words">Latest retry note · {archiveNote(retry.lastReason)}</p>
       )}
@@ -1177,6 +1232,7 @@ function HevcArchivePanel() {
           {status.lastReason && (
             <p className="hint break-words">Latest note · {archiveNote(status.lastReason)}</p>
           )}
+          <ArchiveReasons status={status} />
           <CpuRetryPanel status={status} updatedAt={query.dataUpdatedAt} />
         </>
       )}

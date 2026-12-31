@@ -914,6 +914,8 @@ export interface HevcArchiveStatus extends HevcQueueStatus {
   paused: boolean
   backupActive: boolean
   analysisActive: boolean
+  skipReasons?: { reason: string; count: number }[]
+  errorReasons?: { reason: string; count: number }[]
   cpuRetry?: HevcQueueStatus & {
     workerLimit?: number
     temperatureC?: number | null

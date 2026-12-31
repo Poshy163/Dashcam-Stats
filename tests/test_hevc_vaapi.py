@@ -1,6 +1,7 @@
 """Exercise the archive's GPU boundary without requiring a GPU in CI."""
 
 import hashlib
+import math
 from dataclasses import replace
 from pathlib import Path
 from typing import BinaryIO
@@ -81,7 +82,7 @@ def test_gpu_preserves_range_stream_order_and_timing(
             "-fps_mode:v": "passthrough",
             "-enc_time_base:v": "1:90000",
             "-mpegts_copyts": "1",
-            "-fs": str(len(ORIGINAL)),
+            "-fs": str(188 * 9 + 1),
         }.items():
             assert args[args.index(name) + 1] == value
         stream.write(b"h" * 940)
@@ -108,6 +109,53 @@ def test_gpu_preserves_range_stream_order_and_timing(
     assert report.verified_digest == (hashlib.sha256(b"h" * 940).hexdigest() if low_power else None)
     assert source.read_bytes() == ORIGINAL
     assert target.read_bytes() == b"h" * 940
+
+
+@pytest.mark.parametrize(
+    ("min_savings", "limit"),
+    [
+        (0, 1880),  # Even a zero threshold requires a strictly smaller file.
+        (0.10, 1693),
+        (math.nextafter(0.10, 1), 1692),
+        (0.123, 1649),  # 1880 * 0.877 is 1648.76 bytes.
+        (0.80, 377),  # 1880 * (1 - 0.80) rounds just below 376.
+        (1, 1),
+    ],
+)
+def test_output_limit_keeps_every_qualifying_byte(min_savings, limit):
+    assert codec._output_limit(len(ORIGINAL), min_savings) == limit
+
+
+@pytest.mark.parametrize("size", [0, 1692, 1693, 1880, 2068])
+def test_only_size_qualified_outputs_are_synced_and_verified(files, monkeypatch, size):
+    source, target = files
+    calls = []
+
+    def inspect(path, cancel, *, encoded=False):
+        calls.append("candidate" if encoded else "source")
+        return _probe(pix_fmt="yuv420p")
+
+    def encode(args, stream):
+        assert args[args.index("-fs") + 1] == "1693"
+        stream.write(b"h" * size)
+
+    def quality(*args, **kwargs):
+        calls.append("quality")
+        return 0.99
+
+    monkeypatch.setattr(codec, "_inspect", inspect)
+    monkeypatch.setattr(codec, "_quality", quality)
+    monkeypatch.setattr(codec.os, "fsync", lambda fd: calls.append("sync"))
+    if size == 1692:
+        report = codec.transcode(*files, vaapi_device=DEVICE, run_gpu=encode)
+        assert report.savings == 0.10
+        assert calls == ["source", "sync", "candidate", "quality"]
+    else:
+        with pytest.raises(codec.CodecRejected, match="size_savings"):
+            codec.transcode(*files, vaapi_device=DEVICE, run_gpu=encode)
+        assert calls == ["source"]
+        assert not target.exists()
+    assert source.read_bytes() == ORIGINAL
 
 
 def test_device_cannot_bypass_gpu_gate(files):

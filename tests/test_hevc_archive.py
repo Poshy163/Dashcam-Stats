@@ -254,6 +254,7 @@ async def test_archive_status_route(client):
     assert result.status_code == 200
     assert result.json()["enabled"] is False
     assert result.json()["completed"] == 0
+    assert result.json()["skip_reasons"] == result.json()["error_reasons"] == []
     assert result.json()["eta_seconds"] == 0
     assert result.json()["eta_samples"] == 0
 
@@ -527,8 +528,10 @@ async def test_fallback_is_bounded_to_the_failed_clip(pair, monkeypatch, failure
     original = archive.transcode
     front, rear = pair[0][0], pair[1][0]
     calls = []
+    inspections = {}
 
     def encode(path, target, **kwargs):
+        assert inspections.setdefault(path, kwargs["inspection"]) is kwargs["inspection"]
         calls.append((path, kwargs.get("low_power", False), kwargs.get("vaapi_device")))
         if path == rear:
             if failure == "never":
@@ -551,6 +554,7 @@ async def test_fallback_is_bounded_to_the_failed_clip(pair, monkeypatch, failure
     assert rear.read_bytes() == (BEFORE if failure == "never" else AFTER)
     assert sum(entry[0] == front for entry in calls) == 1
     assert len(calls) == (4 if failure in ("never", "cpu") else 3)
+    assert inspections[front] is not inspections[rear]
     if failure == "cpu":
         assert status["intel_completed"] == 1 and calls[-1][2] is None
     if failure == "ffmpeg_failed":
@@ -679,3 +683,22 @@ async def test_cpu_retry_yields_to_queued_analysis(pair, monkeypatch):
         if not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_failure_breakdown_preserves_originals_and_distinguishes_stages(pair, monkeypatch):
+    front, rear = pair[0][0], pair[1][0]
+
+    def fail(path, target, **kwargs):
+        if path == front:
+            raise CodecRejected("quality")
+        raise archive.VerificationFailed("output_probe_failed")
+
+    monkeypatch.setattr(archive, "transcode", fail)
+    assert await tick()
+    status = await get_status()
+    assert status["skipped"] == status["errors"] == 1
+    assert status["skip_reasons"] == [{"reason": "quality", "count": 1}]
+    assert status["error_reasons"] == [{"reason": "output_probe_failed", "count": 1}]
+    assert status["parallel_fallbacks"] == 2
+    assert status["cpu_retry"]["errors"] == 0
+    assert front.read_bytes() == rear.read_bytes() == BEFORE

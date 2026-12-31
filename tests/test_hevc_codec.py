@@ -166,7 +166,7 @@ def test_rejects_unknown_private_streams(monkeypatch: pytest.MonkeyPatch, tmp_pa
         "format": {"format_name": "mpegts"},
     }
     monkeypatch.setattr(codec, "ffprobe_path", lambda: "unused")
-    monkeypatch.setattr(codec, "_run", lambda *args: json.dumps(result).encode())
+    monkeypatch.setattr(codec, "_run", lambda *args, **kwargs: json.dumps(result).encode())
     with pytest.raises(codec.CodecRejected, match="unsupported_streams"):
         codec._inspect(tmp_path / "a.ts", None)
 
@@ -260,3 +260,77 @@ def test_a_single_bad_frame_fails_even_when_the_mean_passes(
     monkeypatch.setattr(codec, "_run", lambda *args, **kwargs: stats.encode())
     with pytest.raises(codec.CodecRejected, match="quality"):
         codec._quality(tmp_path / "a", tmp_path / "b", len(scores), None)
+
+
+def test_only_unchanged_sources_can_reuse_a_scan(tmp_path, monkeypatch):
+    path = tmp_path / "clip.ts"
+    path.write_bytes(b"s" * 1880)
+    seen = []
+    cache = codec.SourceInspection()
+
+    def inspect(file, cancel, *, encoded=False):
+        seen.append((file, encoded))
+        return _probe()
+
+    monkeypatch.setattr(codec, "_inspect", inspect)
+    monkeypatch.setattr(codec, "ffmpeg_path", lambda: "unused")
+    monkeypatch.setattr(codec, "_quality", lambda *a, **kw: 0.99)
+
+    def attempt(source, name):
+        return codec.transcode(
+            source,
+            tmp_path / name,
+            vaapi_device="test",
+            inspection=cache,
+            run_gpu=lambda args, stream: stream.write(b"v" * 940),
+        )
+
+    attempt(path, "a")
+    attempt(path, "b")
+    assert seen == [(path, False), (tmp_path / "a", True), (tmp_path / "b", True)]
+    with pytest.raises(RuntimeError, match="cancelled"):
+        cache.read(path, path.stat(), lambda: True)
+    path.write_bytes(b"s" * 3760)
+    attempt(path, "c")
+    peer = tmp_path / "peer.ts"
+    peer.write_bytes(path.read_bytes())
+    attempt(peer, "d")
+    assert [p for p, encoded in seen if not encoded] == [path, path, peer]
+
+
+def test_changed_or_failed_inspection_is_never_reused(tmp_path, monkeypatch):
+    path = tmp_path / "clip.ts"
+    path.write_bytes(b"a")
+    cache = codec.SourceInspection()
+    calls = []
+
+    def inspect(file, cancel):
+        calls.append(file)
+        if len(calls) == 1:
+            path.write_bytes(b"bb")
+        elif len(calls) == 2:
+            raise codec.VerificationFailed("source_probe_failed")
+        return _probe()
+
+    monkeypatch.setattr(codec, "_inspect", inspect)
+    with pytest.raises(RuntimeError, match="source_or_target_changed"):
+        cache.read(path, path.stat(), None)
+    with pytest.raises(codec.VerificationFailed):
+        cache.read(path, path.stat(), None)
+    assert cache.read(path, path.stat(), None) == _probe()
+    assert calls == [path] * 3
+
+
+@pytest.mark.parametrize(
+    "stage", ["source_probe_failed", "output_probe_failed", "quality_check_failed"]
+)
+def test_verification_stage_does_not_expose_child_output(tmp_path, monkeypatch, stage):
+    monkeypatch.setattr(codec, "ffprobe_path", lambda: sys.executable)
+    monkeypatch.setattr(codec, "ffmpeg_path", lambda: sys.executable)
+    with pytest.raises(codec.VerificationFailed) as error:
+        if stage == "quality_check_failed":
+            codec._quality(tmp_path / "source", tmp_path / "candidate", 1, None)
+        else:
+            codec._inspect(tmp_path / "private", None, encoded=stage == "output_probe_failed")
+    assert error.value.stage == stage
+    assert str(error.value) == "verification_failed"

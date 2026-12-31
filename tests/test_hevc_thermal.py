@@ -7,6 +7,7 @@ import subprocess
 import sys
 import time
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
@@ -59,12 +60,46 @@ def test_pause_and_resume_hysteresis_and_sensor_loss(monkeypatch):
         (82, "ready"),
         (84, "ready"),
     ]:
-        sample = sample.update(value)
+        sample = sample.update(value, sampled_at=time.monotonic())
         monkeypatch.setattr(heat, "_sample", sample)
         assert heat.held() is (expected != "ready")
         assert heat.snapshot() == {"temperature_c": value, "thermal_state": expected}
     monkeypatch.setattr(heat, "_sample", replace(sample, sampled_at=time.monotonic() - 10))
     assert heat.held() and heat.snapshot()["temperature_c"] is None
+
+
+@pytest.mark.parametrize("initially_hot", [False, True])
+async def test_delayed_cool_reading_cannot_start_or_resume_retry(monkeypatch, initially_hot):
+    now = 100.0
+
+    def delayed_read():
+        nonlocal now
+        now += heat._STALE_S + 1
+        return 82
+
+    monkeypatch.setattr(heat, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(heat, "package_temperature", delayed_read)
+    monkeypatch.setattr(heat, "_sample", heat.Sample(cooling=initially_hot))
+    task = asyncio.create_task(heat.monitor(lambda: True))
+    try:
+        async with asyncio.timeout(5):
+            while heat._sample.temperature_c is None:
+                await asyncio.sleep(0.01)
+        assert heat.held()
+        assert heat.snapshot() == {"temperature_c": None, "thermal_state": "sensor_unavailable"}
+        # A fresh reading in the hysteresis band must preserve a previous hold.
+        sample = heat._sample.update(83, sampled_at=now)
+        assert sample.state() == ("cooling" if initially_hot else "ready")
+        assert sample.update(82, sampled_at=now).state() == "ready"
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+def test_delayed_hot_reading_requires_fresh_cool_reading():
+    sample = heat.Sample().update(87, sampled_at=time.monotonic() - heat._STALE_S - 1)
+    assert sample.state() == "sensor_unavailable"
+    assert sample.update(83, sampled_at=time.monotonic()).state() == "cooling"
 
 
 async def test_monitor_resets_on_shutdown(monkeypatch):
