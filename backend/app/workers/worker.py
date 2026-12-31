@@ -22,7 +22,15 @@ from app.core import roles
 from app.core.logging import get_logger, log_context
 from app.core.settings_service import get_settings_service
 from app.damaged_policy import apply_damaged_policy
-from app.db.models import JobKind, JobState, ProcessingJob, Recording, RecordingState, utcnow
+from app.db.models import (
+    JobKind,
+    JobState,
+    ProcessingJob,
+    Recording,
+    RecordingState,
+    StageState,
+    utcnow,
+)
 from app.db.retry import is_locked_error
 from app.db.session import session_scope
 from app.hardware.detect import detect_hardware_async
@@ -571,6 +579,32 @@ class WorkerPool:
                 raise SourceUnavailable
             guard_publication(session, active, recording)
 
+            # A camera can reuse a path while a targeted retry is waiting. The scanner
+            # resets every stage for the new generation but the job still names the old
+            # subset. Clear it with the first guarded commit so even a mid-run restart
+            # resumes the new clip's remaining work rather than the old request.
+            if (
+                stages
+                and recording.fingerprint
+                and recording.state in (RecordingState.DISCOVERED, RecordingState.QUEUED)
+                and all(
+                    state == StageState.PENDING
+                    for state in (
+                        recording.metadata_state,
+                        recording.telemetry_state,
+                        recording.detection_state,
+                        recording.plate_state,
+                    )
+                )
+            ):
+                promoted = await session.execute(
+                    update(ProcessingJob)
+                    .where(*queue.attempt_conditions(active.job_id, active.attempt_id))
+                    .values(stages=None)
+                )
+                if not promoted.rowcount:
+                    raise LostAttempt
+                stages = None
             selected = stages or list(pending_stages(recording)) or None
 
             def on_progress(stage: str, fraction: float) -> None:

@@ -12,15 +12,25 @@ from sqlalchemy import select, update
 from app.core.paths import relative_to_footage, resolve_footage_path
 from app.core.settings_service import SettingValidationError, get_settings_service
 from app.damaged_policy import apply_damaged_policy
-from app.db.models import HevcArchive, JobState, ProcessingJob, Recording, RecordingState
+from app.db.models import (
+    HevcArchive,
+    JobKind,
+    JobState,
+    ProcessingJob,
+    Recording,
+    RecordingState,
+    StageState,
+)
 from app.db.session import session_scope
 from app.ingest import puller
 from app.ingest.models import DeltaPlan, RemoteFile, UnitInfo
 from app.media import hevc_store
+from app.pipeline.stages import STAGE_ORDER, STAGES, StageResult
 from app.retention.safety import SafetyReport
 from app.scanner import fingerprint
 from app.scanner.discovery import Scanner, queue_unprocessed
 from app.workers import queue
+from app.workers.worker import ActiveJob, WorkerPool
 
 
 def _write(path, data):
@@ -69,6 +79,60 @@ async def test_queued_generation_waits_until_the_new_bytes_have_settled(db_sessi
     assert rec.fingerprint != old and rec.size_bytes == rec.fingerprint_size_bytes
     assert await queue_unprocessed(db_session) == 0
     assert (await queue.claim_next(db_session, "worker")).recording_id == rec.id
+
+
+@pytest.mark.parametrize("replace", [False, True])
+async def test_targeted_job_only_reuses_analysis_of_the_same_generation(
+    db_session, temp_dirs, monkeypatch, replace
+):
+    path = temp_dirs[1] / "clip.ts"
+    rec = await _indexed(db_session, path)
+    rec.state = RecordingState.COMPLETED
+    rec.processed_at = datetime.now(UTC)
+    fields = {
+        "metadata": "metadata_state",
+        "telemetry": "telemetry_state",
+        "detection": "detection_state",
+        "plates": "plate_state",
+    }
+    for name, field in fields.items():
+        setattr(rec, field, StageState.DONE)
+
+        async def stage(session, recording, *, progress, name=name, field=field):
+            setattr(recording, field, StageState.DONE)
+            return StageResult(name, True)
+
+        monkeypatch.setitem(STAGES, name, stage)
+
+    await queue.enqueue(
+        db_session,
+        rec.id,
+        kind=JobKind.REPROCESS,
+        stages=["plates"],
+        force=True,
+        preserve_recording_state=True,
+    )
+    await db_session.commit()
+    if replace:
+        _write(path, b"new recording at the old path")
+        assert (await Scanner().scan()).unsettled == 1
+        assert (await Scanner().scan()).changed == 1
+    assert await queue_unprocessed(db_session) == 0
+    job = await queue.claim_next(db_session, "worker")
+    assert job.stages == ["plates"]
+    await db_session.commit()
+
+    active = ActiveJob(job.id, rec.id, rec.filename, attempt_id=job.attempt_id)
+    report = await WorkerPool()._process(rec.id, job.stages, active)
+    assert report.ok
+    expected = STAGE_ORDER if replace else ("plates", "summarise")
+    assert tuple(stage.name for stage in report.stages) == expected
+    await db_session.refresh(rec)
+    assert rec.state == RecordingState.COMPLETED
+    assert all(getattr(rec, field) == StageState.DONE for field in fields.values())
+    # A retry after a partial run must pick up the remaining stages of the new clip.
+    await db_session.refresh(job)
+    assert job.stages == (None if replace else ["plates"])
 
 
 @pytest.mark.parametrize("manual", [False, True])

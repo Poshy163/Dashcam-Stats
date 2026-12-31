@@ -537,20 +537,22 @@ async def claim_next(
     # Racy by construction, and harmlessly so: the claim below is still the same single
     # atomic UPDATE, so a stale "yes" costs one zero-row UPDATE and a stale "no" costs one
     # more idle interval before the job is picked up.
-    runnable = await session.scalar(
-        select(ProcessingJob.id)
-        .where(
-            ProcessingJob.state == JobState.QUEUED,
-            or_(ProcessingJob.not_before.is_(None), ProcessingJob.not_before <= now),
-            or_(
-                ProcessingJob.recording_id.is_(None),
-                select(Recording.id)
-                .where(Recording.id == ProcessingJob.recording_id, available_recording())
-                .exists(),
-            ),
+    runnable = (
+        await session.execute(
+            select(ProcessingJob.id)
+            .where(
+                ProcessingJob.state == JobState.QUEUED,
+                or_(ProcessingJob.not_before.is_(None), ProcessingJob.not_before <= now),
+                or_(
+                    ProcessingJob.recording_id.is_(None),
+                    select(Recording.id)
+                    .where(Recording.id == ProcessingJob.recording_id, available_recording())
+                    .exists(),
+                ),
+            )
+            .limit(1)
         )
-        .limit(1)
-    )
+    ).scalar_one_or_none()
     # Operator pause or a footage transfer may have started while the read was in
     # flight. Once the atomic claim is submitted, the worker owns that attempt.
     if runnable is None or is_paused() or backup_priority_active():

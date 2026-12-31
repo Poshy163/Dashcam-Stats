@@ -108,15 +108,11 @@ async def test_reset_waits_for_committed_claim_registration_before_cancelling_an
     async def process(*args):
         await asyncio.Event().wait()
 
-    async def invalidate(*args):
-        return {"metadata"}
-
     monkeypatch.setattr(worker, "session_scope", pause_after_claim_commit)
     monkeypatch.setattr(worker, "detect_hardware_async", _hardware)
     monkeypatch.setattr(pool, "_process", process)
     monkeypatch.setattr(reset, "get_worker_pool", lambda: pool)
     monkeypatch.setattr(reset, "_needs_thumbnail", lambda rows: set())
-    monkeypatch.setattr(reset, "invalidate_recordings", invalidate)
     task = asyncio.create_task(pool._worker(0))
     reset_task = None
     try:
@@ -135,7 +131,11 @@ async def test_reset_waits_for_committed_claim_registration_before_cancelling_an
         assert source.read_bytes() == b"synthetic source must remain unchanged"
         async with get_session_factory()() as reader:
             assert (await reader.get(ProcessingJob, old_job_id)).state is JobState.CANCELLED
-            assert (await reader.get(Recording, recording_id)).filename == "owned.ts"
+            retained = await reader.get(Recording, recording_id)
+            assert retained.filename == "owned.ts"
+            assert retained.metadata_state == StageState.DONE
+            assert retained.telemetry_state == StageState.DONE
+            assert summary.stages == ("metadata", "summarise")
     finally:
         register.set()
         if reset_task is not None:
