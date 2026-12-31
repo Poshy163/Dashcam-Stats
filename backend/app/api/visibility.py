@@ -8,7 +8,14 @@ live while the queue is rebuilding it.
 from sqlalchemy import and_, or_, select, true
 
 from app.core.settings_service import get_settings_service
-from app.db.models import Journey, Recording, RecordingState, TelemetryPoint
+from app.db.models import (
+    Journey,
+    Plate,
+    PlateObservation,
+    Recording,
+    RecordingState,
+    TelemetryPoint,
+)
 from app.pipeline.revisions import INVALIDATED_REVISION
 
 
@@ -47,6 +54,24 @@ def visible_revision(column):
         Recording.ignored.is_(False),
         or_(column.is_(None), column != INVALIDATED_REVISION),
     )
+
+
+def published_plate_observation():
+    """Filter observations joined to their plate and recording."""
+    return and_(Plate.dismissed.is_(False), visible_revision(Recording.plate_revision))
+
+
+def plate_has_visible_observation(min_confidence: float | None = None):
+    """Stop at the first published observation for the current plate."""
+    query = (
+        select(PlateObservation.id)
+        .join(Recording, Recording.id == PlateObservation.recording_id)
+        .where(PlateObservation.plate_id == Plate.id, published_plate_observation())
+        .correlate(Plate)
+    )
+    if min_confidence is not None:
+        query = query.where(PlateObservation.ocr_confidence >= min_confidence)
+    return query.exists()
 
 
 def telemetry_quality_view(row: TelemetryPoint) -> dict:

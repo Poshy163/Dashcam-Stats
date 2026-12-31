@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response, status
 from fastapi.responses import FileResponse
-from sqlalchemy import case, exists, func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.models import describe_models, is_present
@@ -40,7 +40,12 @@ from app.api.schemas import (
     StatusTotals,
     UnitLogEntryOut,
 )
-from app.api.visibility import drive_filter, journey_has_visible_recording, visible_revision
+from app.api.visibility import (
+    drive_filter,
+    journey_has_visible_recording,
+    plate_has_visible_observation,
+    visible_revision,
+)
 from app.auth.service import ensure_credential_loaded
 from app.config import get_config
 from app.core import roles
@@ -64,7 +69,6 @@ from app.db.models import (
     Journey,
     LogEntry,
     Plate,
-    PlateObservation,
     ProcessingJob,
     Recording,
     RecordingState,
@@ -305,15 +309,7 @@ async def get_status(session: SessionDep):
         plates=int(
             (
                 await session.execute(
-                    select(func.count())
-                    .select_from(Plate)
-                    .where(
-                        exists().where(
-                            PlateObservation.plate_id == Plate.id,
-                            PlateObservation.recording_id == Recording.id,
-                            visible_revision(Recording.plate_revision),
-                        )
-                    )
+                    select(func.count()).select_from(Plate).where(plate_has_visible_observation())
                 )
             ).scalar()
             or 0

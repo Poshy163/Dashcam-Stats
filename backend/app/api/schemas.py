@@ -530,6 +530,8 @@ class RecordingEventPatch(BaseModel):
 
 
 class TelemetryQualityRecordingOut(BaseModel):
+    review_state: str | None = None
+    revision: str | None = None
     recording_id: int
     filename: str
     started_at: datetime | None = None
@@ -570,6 +572,8 @@ class TelemetryQualityOut(BaseModel):
     pending: int = 0
     total_gaps: int = 0
     paired_recoveries: int = 0
+    reviewed_legacy_recordings: int = 0
+    repair_needed_recordings: int = 0
     outdated_recordings: int = 0
     empty_recordings: int = 0
     gps_coverage: TelemetryGpsCoverageOut = Field(default_factory=TelemetryGpsCoverageOut)

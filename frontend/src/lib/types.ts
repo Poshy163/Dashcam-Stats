@@ -322,6 +322,8 @@ export interface ReprocessResult {
 }
 
 export interface TelemetryQualityRecording {
+  reviewState?: string | null
+  revision?: string | null
   recordingId: number
   filename: string
   startedAt: string | null
@@ -361,6 +363,8 @@ export interface TelemetryQuality {
   totalGaps: number
   pairedRecoveries: number
   outdatedRecordings: number
+  reviewedLegacyRecordings?: number
+  repairNeededRecordings?: number
   emptyRecordings: number
   gpsCoverage: TelemetryGpsCoverage
   issueTotal: number

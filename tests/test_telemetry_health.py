@@ -126,3 +126,32 @@ async def test_empty_library_has_no_coverage_denominator_or_health_claim(client)
     assert data["recordings"] == data["healthy"] == data["issue_total"] == 0
     assert data["gps_coverage"]["recordings"] == data["gps_coverage"]["total_points"] == 0
     assert data["issues"] == []
+
+
+async def test_review_work_and_version_age_are_independent(client):
+    async with session_scope() as session:
+        session.add_all(
+            [
+                recording(
+                    "legacy", telemetry_revision="telemetry-v5", telemetry_review_state="checked"
+                ),
+                recording(
+                    "repair",
+                    telemetry_revision="telemetry-v5",
+                    telemetry_review_state="source_pending",
+                ),
+                recording("current", telemetry_review_state="still_suspect"),
+                recording("empty", telemetry_point_count=0, gps_point_count=0),
+            ]
+        )
+    data = (await client.get("/api/telemetry/quality?reason=reviewed_legacy")).json()
+    assert data["reviewed_legacy_recordings"] == data["issue_total"] == 1
+    assert data["issues"][0]["revision"] == "telemetry-v5"
+    assert data["issues"][0]["review_state"] == "checked"
+    assert data["outdated_recordings"] == 2
+    assert data["gps_coverage"]["recordings"] == 1
+    repairs = (await client.get("/api/telemetry/quality?reason=repair_needed")).json()
+    assert repairs["repair_needed_recordings"] == repairs["issue_total"] == 2
+    assert {row["filename"] for row in repairs["issues"]} == {"repair.ts", "current.ts"}
+    empty = (await client.get("/api/telemetry/quality?reason=no_samples")).json()
+    assert [row["filename"] for row in empty["issues"]] == ["empty.ts"]

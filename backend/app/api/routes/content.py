@@ -46,6 +46,8 @@ from app.api.schemas import (
 from app.api.visibility import (
     drive_filter,
     journey_has_visible_recording,
+    plate_has_visible_observation,
+    published_plate_observation,
     telemetry_quality_view,
     visible_revision,
 )
@@ -303,18 +305,14 @@ async def get_telemetry(recording_id: RowId, session: SessionDep):
     recording = await session.get(Recording, recording_id)
     if recording is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Recording not found")
-    if recording.telemetry_revision == INVALIDATED_REVISION:
-        return []
-    rows = (
-        (
-            await session.execute(
-                select(TelemetryPoint)
-                .where(TelemetryPoint.recording_id == recording_id)
-                .order_by(TelemetryPoint.t_offset_s.asc())
-            )
+    rows = await session.scalars(
+        select(TelemetryPoint)
+        .join(Recording, Recording.id == TelemetryPoint.recording_id)
+        .where(
+            TelemetryPoint.recording_id == recording_id,
+            visible_revision(Recording.telemetry_revision),
         )
-        .scalars()
-        .all()
+        .order_by(TelemetryPoint.t_offset_s, TelemetryPoint.id)
     )
     points = []
     for row in rows:
@@ -352,15 +350,11 @@ async def get_recording_plates(recording_id: RowId, session: SessionDep):
     recording = await session.get(Recording, recording_id)
     if recording is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Recording not found")
-    if recording.plate_revision == INVALIDATED_REVISION:
-        return []
     rows = (
         await session.execute(
-            select(PlateObservation, Recording.filename, Camera.name)
-            .join(Recording, Recording.id == PlateObservation.recording_id)
-            .outerjoin(Camera, Camera.id == PlateObservation.camera_id)
+            _published_observations()
             .where(PlateObservation.recording_id == recording_id)
-            .order_by(PlateObservation.t_offset_s.asc())
+            .order_by(PlateObservation.t_offset_s, PlateObservation.id)
         )
     ).all()
     return [_observation_out(obs, filename, camera) for obs, filename, camera in rows]
@@ -607,6 +601,8 @@ async def telemetry_quality(
     reason: Literal[
         "analysis_pending",
         "analysis_outdated",
+        "reviewed_legacy",
+        "repair_needed",
         "no_samples",
         "gps_no_fix",
         "gps_unreadable",
@@ -618,7 +614,13 @@ async def telemetry_quality(
     date_from: DateFilter | None = None,
     date_to: DateFilter | None = None,
 ):
-    visible = [Recording.ignored.is_(False), Recording.file_missing.is_(False)]
+    from app.pipeline import telemetry_repair as review
+
+    visible = [
+        Recording.ignored.is_(False),
+        Recording.file_missing.is_(False),
+        Recording.state != RecordingState.DELETED,
+    ]
     if date_from is not None:
         visible.append(Recording.started_at >= _day_start(date_from))
     if date_to is not None:
@@ -634,11 +636,27 @@ async def telemetry_quality(
     measured = and_(current, has_samples)
     incomplete = _telemetry_gps_incomplete()
     warnings = Recording.telemetry_problem_count > 0
+    reviewed_legacy = and_(
+        done,
+        ~revision_current,
+        Recording.telemetry_review_state.in_([review.CHECKED, review.REPROCESSED]),
+    )
+    repair_needed = Recording.telemetry_review_state.in_(
+        [
+            review.SOURCE_PENDING,
+            review.COPY_PENDING,
+            review.SOURCE_REQUESTED,
+            review.COPY_REQUESTED,
+            review.STILL_SUSPECT,
+        ]
+    )
     issue_condition = status_case != "healthy"
     filtered_count = []
     if reason is not None:
         reason_conditions = {
             "analysis_pending": ~done,
+            "reviewed_legacy": reviewed_legacy,
+            "repair_needed": repair_needed,
             "analysis_outdated": and_(done, ~revision_current),
             "no_samples": and_(current, ~has_samples),
             "gps_no_fix": and_(measured, Recording.gps_no_fix_count > 0),
@@ -653,7 +671,11 @@ async def telemetry_quality(
             ),
             "telemetry_warnings": and_(measured, warnings),
         }
-        issue_condition = and_(issue_condition, reason_conditions[reason])
+        issue_condition = (
+            reason_conditions[reason]
+            if reason == "repair_needed"
+            else and_(issue_condition, reason_conditions[reason])
+        )
         filtered_count.append(func.count().filter(issue_condition).label("filtered_issues"))
 
     def total_when(condition, value=1):
@@ -688,6 +710,8 @@ async def telemetry_quality(
                     total_when(measured, Recording.telemetry_problem_count).label(
                         "problem_samples"
                     ),
+                    total_when(reviewed_legacy).label("reviewed_legacy_recordings"),
+                    total_when(repair_needed).label("repair_needed_recordings"),
                     total_when(and_(done, ~revision_current)).label("outdated_recordings"),
                     total_when(and_(current, ~has_samples)).label("empty_recordings"),
                 ).where(*visible)
@@ -707,6 +731,7 @@ async def telemetry_quality(
                 Recording.filename,
                 Recording.started_at,
                 Recording.telemetry_revision,
+                Recording.telemetry_review_state,
                 Recording.telemetry_point_count,
                 Recording.gps_point_count,
                 Recording.gps_gap_count,
@@ -733,6 +758,8 @@ async def telemetry_quality(
     issues = [
         TelemetryQualityRecordingOut(
             recording_id=row.id,
+            review_state=row.telemetry_review_state,
+            revision=row.telemetry_revision,
             filename=row.filename,
             started_at=row.started_at,
             points=row.telemetry_point_count,
@@ -757,6 +784,8 @@ async def telemetry_quality(
         pending=coverage["pending"],
         total_gaps=coverage["total_gaps"],
         paired_recoveries=coverage["paired"],
+        reviewed_legacy_recordings=coverage["reviewed_legacy_recordings"],
+        repair_needed_recordings=coverage["repair_needed_recordings"],
         outdated_recordings=coverage["outdated_recordings"],
         empty_recordings=coverage["empty_recordings"],
         gps_coverage=TelemetryGpsCoverageOut.model_validate(dict(coverage)),
@@ -773,37 +802,12 @@ async def export_recording_metadata(recording_id: RowId, session: SessionDep) ->
     recording = await session.get(Recording, recording_id, options=[selectinload(Recording.camera)])
     if recording is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Recording not found")
-    telemetry = list(
-        (
-            await session.execute(
-                select(TelemetryPoint)
-                .where(TelemetryPoint.recording_id == recording_id)
-                .order_by(TelemetryPoint.t_offset_s)
-            )
-        )
-        .scalars()
-        .all()
-    )
-    observations = list(
-        (
-            await session.execute(
-                select(PlateObservation)
-                .where(PlateObservation.recording_id == recording_id)
-                .order_by(PlateObservation.t_offset_s)
-            )
-        )
-        .scalars()
-        .all()
-    )
+    # Use the same visibility rules and provenance fields as the viewer. The
+    # recording is already in this session's identity map for both lookups.
     payload = {
         "recording": RecordingOut.model_validate(recording).model_dump(),
-        "telemetry": [
-            TelemetryPointOut.model_validate(point)
-            .model_copy(update={"quality": telemetry_quality_view(point)})
-            .model_dump()
-            for point in telemetry
-        ],
-        "plates": [PlateObservationOut.model_validate(obs).model_dump() for obs in observations],
+        "telemetry": await get_telemetry(recording_id, session),
+        "plates": await get_recording_plates(recording_id, session),
     }
     stem = recording.filename.rsplit(".", 1)[0]
     return Response(
@@ -885,7 +889,7 @@ async def list_journeys(
         "duration_desc": Journey.duration_s.desc(),
     }.get(sort, Journey.started_at.desc())
 
-    return await _paginate(session, stmt.order_by(order), page, JourneyOut)
+    return await _paginate(session, stmt.order_by(order, Journey.id.desc()), page, JourneyOut)
 
 
 @router.get("/journeys/motion-quality")
@@ -1066,29 +1070,14 @@ async def reprocess_journey(journey_id: RowId, body: ReprocessRequest, session: 
 # --------------------------------------------------------------------------------------
 
 
-def _plate_has_visible_observation(min_confidence: float | None = None):
-    """A plate the current analysis still stands behind.
-
-    Lifted out of ``list_plates`` because ``/api/search`` was answering a different
-    question: it applied neither this nor ``dismissed``, so a plate the user had explicitly
-    dismissed, or one hidden by an active reanalysis, came back from search while being
-    absent from the Plates page it links to.
-    """
-    query = (
-        select(PlateObservation.id)
+def _published_observations():
+    return (
+        select(PlateObservation, Recording.filename, Camera.name)
         .join(Recording, Recording.id == PlateObservation.recording_id)
-        .where(
-            PlateObservation.plate_id == Plate.id,
-            # The shared rule, not a hand-rolled copy of it. The inline predicate this
-            # replaced was weaker in two ways every other route cares about: it published
-            # results for a recording that was not finished, and for one the operator had
-            # hidden.
-            visible_revision(Recording.plate_revision),
-        )
+        .join(Plate, Plate.id == PlateObservation.plate_id)
+        .outerjoin(Camera, Camera.id == PlateObservation.camera_id)
+        .where(published_plate_observation())
     )
-    if min_confidence is not None:
-        query = query.where(PlateObservation.ocr_confidence >= min_confidence)
-    return query.exists()
 
 
 @router.get("/plates/quality")
@@ -1191,24 +1180,40 @@ async def list_plates(
     min_confidence: float | None = None,
     sort: str = Query("last_seen_desc"),
 ):
-    rollups = _visible_plate_rollups().subquery()
-    stmt = (
-        select(Plate)
-        .join(rollups, rollups.c.plate_id == Plate.id)
-        .where(Plate.dismissed.is_(False))
+    stmt, count = _published_plates(q, flagged, min_confidence, sort)
+    total = int(await session.scalar(count) or 0)
+    rows = (await session.execute(stmt.offset(page.offset).limit(page.page_size))).all()
+    return Paginated[PlateOut](
+        items=await _plate_results(session, rows),
+        total=total,
+        page=page.page,
+        page_size=page.page_size,
+        pages=page.pages(total),
     )
+
+
+def _published_plates(q=None, flagged=None, min_confidence=None, sort="last_seen_desc"):
+    filters = []
+    if q:
+        pattern = f"%{q.strip().upper().replace(' ', '')}%"
+        filters.append(or_(Plate.normalised_text.like(pattern), Plate.display_text.like(pattern)))
+    if flagged is not None:
+        filters.append(Plate.flagged.is_(flagged))
+
+    # Counting needs only the first matching observation. Narrow the aggregation
+    # to matching identities before computing every visible sighting and date.
+    count = (
+        select(func.count())
+        .select_from(Plate)
+        .where(*filters, plate_has_visible_observation(min_confidence))
+    )
+    grouped = _visible_plate_rollups()
+    if filters:
+        grouped = grouped.where(PlateObservation.plate_id.in_(select(Plate.id).where(*filters)))
+    rollups = grouped.subquery()
+    stmt = select(Plate, rollups).join(rollups, rollups.c.plate_id == Plate.id)
     if min_confidence is not None:
         stmt = stmt.where(rollups.c.confidence >= min_confidence)
-    if q:
-        # Partial matching is the point: "ABC" must find "ABC123". Both the normalised
-        # and the display text are searched, since a plate that failed normalisation is
-        # still findable by what the OCR actually read.
-        pattern = f"%{q.strip().upper().replace(' ', '')}%"
-        stmt = stmt.where(
-            or_(Plate.normalised_text.like(pattern), Plate.display_text.like(pattern))
-        )
-    if flagged is not None:
-        stmt = stmt.where(Plate.flagged.is_(flagged))
     order = {
         "last_seen_desc": rollups.c.last_seen.desc().nullslast(),
         "first_seen_desc": rollups.c.first_seen.desc().nullslast(),
@@ -1216,15 +1221,15 @@ async def list_plates(
         "confidence_desc": rollups.c.confidence.desc(),
         "alpha": Plate.normalised_text.asc(),
     }.get(sort, rollups.c.last_seen.desc().nullslast())
+    return stmt.order_by(order, Plate.id.desc()), count
 
-    page_out = await _paginate(session, stmt.order_by(order, Plate.id.desc()), page, PlateOut)
-    # The crops live on the observations, not on the plate, so the generic paginator
-    # cannot know about them: it validates the ORM row and stops. Without this the Plates
-    # grid showed "no vehicle image" under every card while the images sat on disk and
-    # served perfectly — the detail route filled them in, the list route never did, and
-    # the list is the page with the pictures on it.
-    page_out.items = await _with_representative(session, page_out.items)
-    return page_out
+
+async def _plate_results(session, rows):
+    return await _with_representative(
+        session,
+        [PlateOut.model_validate(row[0]) for row in rows],
+        {row.plate_id: row for row in rows},
+    )
 
 
 async def _best_observations(session, plate_ids: list[int]) -> dict[int, PlateObservation]:
@@ -1250,8 +1255,9 @@ async def _best_observations(session, plate_ids: list[int]) -> dict[int, PlateOb
             .label("rank"),
         )
         .join(Recording, Recording.id == PlateObservation.recording_id)
+        .join(Plate, Plate.id == PlateObservation.plate_id)
         .where(PlateObservation.plate_id.in_(plate_ids))
-        .where(visible_revision(Recording.plate_revision))
+        .where(published_plate_observation())
         .subquery()
     )
     observations = (
@@ -1262,32 +1268,36 @@ async def _best_observations(session, plate_ids: list[int]) -> dict[int, PlateOb
     return {obs.plate_id: obs for obs in observations}
 
 
-async def _with_representative(session, items: list[PlateOut]) -> list[PlateOut]:
-    """Attach each plate's representative crops to an already-built page of results."""
+async def _with_representative(
+    session, items: list[PlateOut], visible_rollups: dict | None = None
+) -> list[PlateOut]:
+    """Only publish crops and totals drawn from visible observations."""
     if not items:
         return items
     plate_ids = [item.id for item in items]
     best = await _best_observations(session, plate_ids)
-    visible_rollups = {
-        row.plate_id: row
-        for row in (
-            await session.execute(
-                _visible_plate_rollups().where(PlateObservation.plate_id.in_(plate_ids))
-            )
-        ).all()
-    }
+    if visible_rollups is None:
+        visible_rollups = {
+            row.plate_id: row
+            for row in (
+                await session.execute(
+                    _visible_plate_rollups().where(PlateObservation.plate_id.in_(plate_ids))
+                )
+            ).all()
+        }
     for item in items:
         observation = best.get(item.id)
         if observation is not None:
             item.representative_crop_path = observation.plate_crop_path
             item.representative_vehicle_path = observation.vehicle_crop_path
         rollup = visible_rollups.get(item.id)
-        if rollup is not None:
-            item.observation_count = int(rollup.observations)
-            item.journey_count = int(rollup.journeys)
-            item.first_seen_at = rollup.first_seen
-            item.last_seen_at = rollup.last_seen
-            item.best_confidence = float(rollup.confidence or 0.0)
+        # The owner can still restore a dismissed plate by ID. Never fall
+        # back to historical counters when it has no published observations.
+        item.observation_count = int(rollup.observations) if rollup else 0
+        item.journey_count = int(rollup.journeys) if rollup else 0
+        item.first_seen_at = rollup.first_seen if rollup else None
+        item.last_seen_at = rollup.last_seen if rollup else None
+        item.best_confidence = float(rollup.confidence) if rollup else 0.0
     return items
 
 
@@ -1303,7 +1313,8 @@ def _visible_plate_rollups():
             func.max(PlateObservation.ocr_confidence).label("confidence"),
         )
         .join(Recording, Recording.id == PlateObservation.recording_id)
-        .where(visible_revision(Recording.plate_revision))
+        .join(Plate, Plate.id == PlateObservation.plate_id)
+        .where(published_plate_observation())
         .group_by(PlateObservation.plate_id)
     )
 
@@ -1324,28 +1335,12 @@ async def get_plate(plate_id: RowId, session: SessionDep):
 @router.get("/plates/{plate_id}/observations", response_model=Paginated[PlateObservationOut])
 async def get_plate_observations(plate_id: RowId, session: SessionDep, page: PaginationDep):
     base = (
-        select(PlateObservation, Recording.filename, Camera.name)
-        .join(Recording, Recording.id == PlateObservation.recording_id)
-        .outerjoin(Camera, Camera.id == PlateObservation.camera_id)
-        .where(
-            PlateObservation.plate_id == plate_id,
-            # The shared rule, like every other published list.
-            visible_revision(Recording.plate_revision),
-        )
-        .order_by(PlateObservation.captured_at.desc().nullslast())
+        _published_observations()
+        .where(PlateObservation.plate_id == plate_id)
+        .order_by(PlateObservation.captured_at.desc().nullslast(), PlateObservation.id.desc())
     )
     total = int(
-        (
-            await session.execute(
-                select(func.count(PlateObservation.id))
-                .join(Recording, Recording.id == PlateObservation.recording_id)
-                .where(
-                    PlateObservation.plate_id == plate_id,
-                    visible_revision(Recording.plate_revision),
-                )
-            )
-        ).scalar()
-        or 0
+        await session.scalar(select(func.count()).select_from(base.order_by(None).subquery())) or 0
     )
     rows = (await session.execute(base.offset(page.offset).limit(page.page_size))).all()
 
@@ -1393,55 +1388,42 @@ async def _recount_plate(session, plate: Plate) -> None:
 
 
 async def _move_plate_observations(session, source_id: int, target: Plate) -> None:
-    """Re-point one plate's observations at another, collapsing duplicates.
-
-    Two queries, not one per row. This used to run a `SELECT` inside the loop looking for a
-    matching observation on the target -- a plate seen a few hundred times made a few
-    hundred round trips out of one button press. Worse, that lookup ended in
-    `scalar_one_or_none()`, and `tracked_object_id` is nullable with `ON DELETE SET NULL`:
-    two observations in one recording whose tracks had been deleted both matched `IS NULL`,
-    and the merge answered 500. Building the index once removes both.
-    """
-    observations = list(
-        (
-            await session.execute(
-                select(PlateObservation).where(PlateObservation.plate_id == source_id)
-            )
+    """Move complete observations, merging votes only for the same known track."""
+    rows = (
+        await session.scalars(
+            select(PlateObservation)
+            .where(PlateObservation.plate_id.in_((source_id, target.id)))
+            .order_by(PlateObservation.id)
+            .with_for_update()
         )
-        .scalars()
-        .all()
-    )
-    existing: dict[tuple[int | None, int | None], PlateObservation] = {}
-    for row in (
-        (
-            await session.execute(
-                select(PlateObservation).where(PlateObservation.plate_id == target.id)
-            )
-        )
-        .scalars()
-        .all()
-    ):
-        # First one wins, which is the same row `scalar_one_or_none` would have returned
-        # had there only ever been one.
-        existing.setdefault((row.recording_id, row.tracked_object_id), row)
-
-    for observation in observations:
-        key = (observation.recording_id, observation.tracked_object_id)
-        duplicate = existing.get(key)
+    ).all()
+    # ON DELETE SET NULL erases a track link. Two such sightings in a clip
+    # can be at entirely different times, so their null IDs prove nothing.
+    existing = {
+        (row.recording_id, row.tracked_object_id): row
+        for row in rows
+        if row.plate_id == target.id and row.tracked_object_id is not None
+    }
+    moving = []
+    for observation in rows:
+        if observation.plate_id != source_id:
+            continue
+        duplicate = existing.get((observation.recording_id, observation.tracked_object_id))
         if duplicate is not None:
-            if observation.ocr_confidence > duplicate.ocr_confidence:
-                duplicate.raw_text = observation.raw_text
-                duplicate.ocr_confidence = observation.ocr_confidence
-                duplicate.plate_crop_path = observation.plate_crop_path
-                duplicate.vehicle_crop_path = observation.vehicle_crop_path
-            duplicate.vote_count += observation.vote_count
-            await session.delete(observation)
-        else:
-            observation.plate_id = target.id
-            observation.normalised_text = target.normalised_text
-            # Now a target observation itself, so a later source row with the same key
-            # collapses onto it rather than being moved alongside it.
-            existing[key] = observation
+            if duplicate.ocr_confidence >= observation.ocr_confidence:
+                duplicate.vote_count += observation.vote_count
+                await session.delete(observation)
+                continue
+            observation.vote_count += duplicate.vote_count
+            await session.delete(duplicate)
+        moving.append(observation)
+
+    # Remove losing destination rows before re-keying the winners. The unique
+    # track constraint is immediate, and ORM updates normally precede deletes.
+    await session.flush()
+    for observation in moving:
+        observation.plate_id = target.id
+        observation.normalised_text = target.normalised_text
 
 
 @router.post("/plates/{plate_id}/correct", response_model=PlateOut)
@@ -1506,12 +1488,12 @@ async def merge_plate(plate_id: RowId, body: PlateMergeRequest, session: Session
 _VEHICLE_CLASSES = ("car", "truck", "bus", "motorcycle")
 
 
-def _sighting_out(track: TrackedObject, plate: Plate | None) -> VehicleOut:
+def _sighting_out(track: TrackedObject, plate: PlateOut | None) -> VehicleOut:
     """One tracked object rendered as a vehicle sighting."""
     return VehicleOut(
         id=track.id,
         class_label=track.class_label,
-        primary_plate=PlateOut.model_validate(plate) if plate is not None else None,
+        primary_plate=plate,
         # make/model/colour stay null: nothing in this pipeline classifies them, and
         # inventing them would be worse than leaving the fields empty.
         recording_id=track.recording_id,
@@ -1525,7 +1507,7 @@ def _sighting_out(track: TrackedObject, plate: Plate | None) -> VehicleOut:
     )
 
 
-async def _plates_for_tracks(session, track_ids: list[int]) -> dict[int, Plate]:
+async def _plates_for_tracks(session, track_ids: list[int]) -> dict[int, PlateOut]:
     """The plate read on each track, where one was."""
     if not track_ids:
         return {}
@@ -1533,14 +1515,20 @@ async def _plates_for_tracks(session, track_ids: list[int]) -> dict[int, Plate]:
         await session.execute(
             select(PlateObservation.tracked_object_id, Plate)
             .join(Plate, Plate.id == PlateObservation.plate_id)
-            .where(PlateObservation.tracked_object_id.in_(track_ids))
+            .join(Recording, Recording.id == PlateObservation.recording_id)
+            .where(PlateObservation.tracked_object_id.in_(track_ids), published_plate_observation())
             .order_by(PlateObservation.ocr_confidence.desc(), PlateObservation.id)
         )
     ).all()
     # Highest confidence first, so the first row seen for a track is the one to keep.
-    found: dict[int, Plate] = {}
+    found: dict[int, PlateOut] = {}
+    plates: dict[int, PlateOut] = {}
     for track_id, plate in rows:
-        found.setdefault(track_id, plate)
+        if track_id not in found:
+            if plate.id not in plates:
+                plates[plate.id] = PlateOut.model_validate(plate)
+            found[track_id] = plates[plate.id]
+    await _with_representative(session, list(plates.values()))
     return found
 
 
@@ -1585,16 +1573,17 @@ async def list_vehicles(
         stmt = stmt.where(TrackedObject.first_seen_at >= _day_start(date_from))
     if date_to:
         stmt = stmt.where(_before_end_of(TrackedObject.first_seen_at, date_to))
-    if has_plate:
-        # From the plate side: a few thousand reads rather than an existence probe for
-        # each of a million sightings (2 s -> 0.05 s for the count).
-        stmt = stmt.where(TrackedObject.id.in_(select(PlateObservation.tracked_object_id)))
-    elif has_plate is not None:
-        stmt = stmt.where(
-            ~select(PlateObservation.id)
-            .where(PlateObservation.tracked_object_id == TrackedObject.id)
-            .exists()
+    if has_plate is not None:
+        # Discard unlinked reads before NOT IN. A single NULL would otherwise
+        # prevent every unplated sighting from matching.
+        plate_tracks = (
+            select(PlateObservation.tracked_object_id)
+            .join(Recording, Recording.id == PlateObservation.recording_id)
+            .join(Plate, Plate.id == PlateObservation.plate_id)
+            .where(PlateObservation.tracked_object_id.is_not(None), published_plate_observation())
         )
+        plated = TrackedObject.id.in_(plate_tracks)
+        stmt = stmt.where(plated if has_plate else ~plated)
 
     total = int(
         (
@@ -1909,27 +1898,8 @@ async def search(session: SessionDep, q: str = Query(..., min_length=1)):
     term = q.strip()
     results = SearchResults()
 
-    plate_pattern = f"%{term.upper().replace(' ', '')}%"
-    results.plates = [
-        PlateOut.model_validate(p)
-        for p in (
-            await session.execute(
-                select(Plate)
-                .where(
-                    # The same two gates the Plates page applies, so search cannot surface
-                    # a plate that page refuses to list.
-                    Plate.dismissed.is_(False),
-                    _plate_has_visible_observation(),
-                    or_(
-                        Plate.normalised_text.like(plate_pattern),
-                        Plate.display_text.like(plate_pattern),
-                    ),
-                )
-                .order_by(Plate.last_seen_at.desc().nullslast())
-                .limit(20)
-            )
-        ).scalars()
-    ]
+    plates, _ = _published_plates(q=term)
+    results.plates = await _plate_results(session, (await session.execute(plates.limit(20))).all())
 
     results.recordings = [
         RecordingOut.model_validate(r)

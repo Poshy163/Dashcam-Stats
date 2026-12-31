@@ -10,7 +10,9 @@ import { listPage } from '@/lib/listFilters'
 
 const reasonLabels: Record<string, string> = {
   analysis_pending: 'Analysis unfinished',
-  analysis_outdated: 'Analysis needs updating',
+  analysis_outdated: 'Older telemetry revision',
+  reviewed_legacy: 'Reviewed legacy data',
+  repair_needed: 'Repair needed',
   no_samples: 'No telemetry samples',
   gps_no_fix: 'Camera reported no fix',
   gps_unreadable: 'GPS text unreadable',
@@ -67,15 +69,30 @@ export default function TelemetryHealth() {
         <StatTile label="No-fix recordings" value={data.noFix} hint="Every sample reports no GPS fix" />
         <StatTile label="Pending recordings" value={data.pending} tone={data.pending ? 'busy' : 'default'} />
       </div>
-      <p className="text-sm text-content-muted">
-        Degraded can mean missing GPS samples, telemetry warnings or analysis that needs updating.
-        One warning can affect a recording even when every sample has a position.
-        {' '}{data.outdatedRecordings} recordings need updated analysis; {data.emptyRecordings} current analyses contain no samples.
-      </p>
+      <section className="card space-y-3 p-4" aria-label="Telemetry review">
+        <h2 className="font-medium">Review and repairs</h2>
+        <p className="text-sm text-content-muted">
+          {data.outdatedRecordings.toLocaleString()} recordings use earlier telemetry rules.
+          A completed review can leave the original revision in place. The degraded count also
+          includes gaps and warnings. Reprocessing telemetry repeats later analysis stages.
+        </p>
+        <div className="flex flex-wrap gap-2">
+          {([
+            ['no_samples', data.emptyRecordings, 'Current analyses with no samples'],
+            ['repair_needed', data.repairNeededRecordings, 'Repair needed'],
+            ['reviewed_legacy', data.reviewedLegacyRecordings, 'Reviewed legacy data'],
+          ] as const).map(([filter, count, label]) => count != null && (
+            <button key={filter} className="btn text-xs aria-pressed:border-accent" aria-pressed={reason === filter}
+              onClick={() => update('reason', reason === filter ? '' : filter)}>
+              {label} · {count.toLocaleString()}
+            </button>
+          ))}
+        </div>
+      </section>
 
       <div className="card space-y-3 p-4">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
-          <h2 className="font-medium">GPS sample coverage</h2>
+          <h2 className="font-medium">GPS sample coverage · {coverage.recordings.toLocaleString()} current analyses with samples</h2>
           <span className="tabular text-sm">{coveragePercent} · {coverage.acceptedPoints.toLocaleString()} / {coverage.totalPoints.toLocaleString()} samples have positions</span>
         </div>
         <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
@@ -86,8 +103,7 @@ export default function TelemetryHealth() {
         </div>
         <p className="text-xs text-content-muted">
           No-fix samples: {coverage.noFixPoints.toLocaleString()} · unreadable GPS samples: {coverage.ocrUnreadablePoints.toLocaleString()} · rejected samples: {coverage.rejectedPoints.toLocaleString()}.
-          {' '}Coverage uses {coverage.recordings.toLocaleString()} current, finished analyses containing samples.
-          Accepted positions include repairs and interpolation; this measures coverage, not position accuracy.
+          Accepted positions include repairs and interpolation. Accuracy can still vary.
           Warnings can concern timestamps, speed, OCR or repaired GPS.
         </p>
         <p className="text-xs text-content-muted">
@@ -108,13 +124,14 @@ export default function TelemetryHealth() {
       ) : (
         <div className="card overflow-x-auto">
           <p className="px-3 py-3 text-xs text-content-muted">
-            Showing {data.issues.length} of {data.issueTotal.toLocaleString()} matching recordings needing attention, ordered by longest GPS gap, then warning count.
+            Showing {data.issues.length} of {data.issueTotal.toLocaleString()} matching recordings, ordered by longest GPS gap, then warning count.
           </p>
           <table className="w-full min-w-[52rem] text-sm">
             <thead className="border-b border-border text-left text-xs text-content-muted">
               <tr>
                 <th className="p-2 font-medium">Recording</th>
                 <th className="p-2 font-medium">Status</th>
+                <th className="p-2 font-medium">Revision and review</th>
                 <th className="p-2 font-medium">GPS positions / samples</th>
                 <th className="p-2 font-medium">Gap runs</th>
                 <th className="p-2 font-medium">Longest</th>
@@ -133,6 +150,7 @@ export default function TelemetryHealth() {
                     </Link>
                   </td>
                   <td className="p-2 capitalize text-content-muted">{item.status.replace('_', ' ')}</td>
+                  <td className="p-2 text-xs text-content-muted">{item.revision ?? 'Unknown revision'} · {item.reviewState?.replaceAll('_', ' ') ?? 'No review recorded'}</td>
                   <td className="tabular p-2">{item.fixes}/{item.points}</td>
                   <td className="tabular p-2">{item.gaps}</td>
                   <td className="tabular p-2">{item.longestGapS.toFixed(0)}s</td>

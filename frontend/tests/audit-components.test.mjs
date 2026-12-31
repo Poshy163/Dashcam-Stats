@@ -210,9 +210,11 @@ test('settings reset cannot race a save, and edits made while saving survive suc
 test('telemetry polling returns from an empty removed page without claiming the library is healthy', async t => {
   const coverage = { totalPoints: 0, acceptedPoints: 0, fullCoverageRecordings: 0, gapRecordings: 0, warningOnlyRecordings: 0, problemSamples: 0, warningRecordings: 0, noFixPoints: 0, ocrUnreadablePoints: 0, rejectedPoints: 0, recordings: 0 }
   const issue = { recordingId: 1, filename: 'Issue remains.mp4', status: 'degraded', fixes: 0, points: 0, gaps: 0, longestGapS: 0, recovered: 0, problems: 0, reasons: ['no_samples'], realGpsLoss: 0, ocrUnreadable: 0, rejected: 0, startedAt: null }
-  const summary = { recordings: 30, healthy: 0, degraded: 30, noFix: 0, pending: 0, outdatedRecordings: 0, emptyRecordings: 30, totalGaps: 0, pairedRecoveries: 0, gpsCoverage: coverage, issueTotal: 30, issuePages: 1 }
+  const summary = { recordings: 30, healthy: 0, degraded: 30, noFix: 0, pending: 0, outdatedRecordings: 20, reviewed_legacy_recordings: 20, repair_needed_recordings: 0, emptyRecordings: 10, totalGaps: 0, pairedRecoveries: 0, gpsCoverage: coverage, issueTotal: 30, issuePages: 1 }
   const oldFetch = globalThis.fetch
+  const requests = []
   globalThis.fetch = async url => {
+    requests.push(url)
     const query = new URL(url, 'http://localhost').searchParams
     const page = Number(query.get('page') ?? 1)
     const filtered = query.has('reason')
@@ -228,6 +230,15 @@ test('telemetry polling returns from an empty removed page without claiming the 
   assert.equal(location.search, '')
   assert.match(JSON.stringify(root.toJSON()), /Issue remains.mp4/)
   assert.doesNotMatch(JSON.stringify(root.toJSON()), /Telemetry looks healthy/)
+  assert.doesNotMatch(JSON.stringify(root.toJSON()), /recordings need updated analysis/)
+  for (const [label, count, reason] of [['Reviewed legacy data', 20, 'reviewed_legacy'], ['Repair needed', 0, 'repair_needed'], ['Current analyses with no samples', 10, 'no_samples']]) {
+    const button = root.root.findAllByType('button').find(node => node.children.includes(label))
+    assert.equal(button.children.at(-1), String(count))
+    await act(async () => button.props.onClick())
+    await settle()
+    assert.equal(location.search, '?reason=' + reason)
+    assert.equal(requests.at(-1), '/api/telemetry/quality?page=1&page_size=50&reason=' + reason)
+  }
   await act(async () => root.root.findByType('select').props.onChange({ target: { value: 'gps_no_fix' } }))
   await settle()
   assert.match(JSON.stringify(root.toJSON()), /No issues match these filters/)
