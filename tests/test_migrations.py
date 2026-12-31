@@ -36,6 +36,38 @@ async def standalone_migration_engine(app_config):
 
 
 class TestMigrations:
+    def test_attempt_migration_preserves_active_queue_and_previous_results(self, app_config):
+        import sqlite3
+        from contextlib import closing
+
+        from alembic import command
+
+        from app.db.session import alembic_config
+
+        config = alembic_config()
+        command.upgrade(config, "0037")
+        with closing(sqlite3.connect(app_config.db_path)) as conn, conn:
+            conn.execute(
+                "INSERT INTO processing_jobs "
+                "(id, state, kind, queued_at, worker_id, priority, attempts, max_attempts, progress, result) "
+                "VALUES (1,'RUNNING','PROCESS','2026-12-31 12:00:00','old',100,2,4,0.5,?)",
+                (json.dumps({"contention_retries": 1}),),
+            )
+        command.upgrade(config, "0038")
+        with closing(sqlite3.connect(app_config.db_path)) as conn:
+            row = conn.execute(
+                "SELECT state,worker_id,progress,attempts,result,attempt_id FROM processing_jobs"
+            ).fetchone()
+            assert row == ("RUNNING", "old", 0.5, 2, json.dumps({"contention_retries": 1}), None)
+        command.downgrade(config, "0037")
+        with closing(sqlite3.connect(app_config.db_path)) as conn:
+            assert (
+                conn.execute(
+                    "SELECT state,worker_id,progress,attempts,result FROM processing_jobs"
+                ).fetchone()
+                == row[:-1]
+            )
+
     def test_footage_receive_rate_preserves_old_history_through_upgrade_and_downgrade(
         self, app_config
     ):

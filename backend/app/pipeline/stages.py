@@ -94,6 +94,7 @@ from app.osd import (
 )
 from app.osd.reasons import GpsQuality, GpsReason
 from app.pipeline.plate_repair import stamp_validation, validation_key
+from app.pipeline.revisions import INVALIDATED_REVISION
 from app.pipeline.telemetry_quality import (
     mark_stale_paired_copies,
     quality_rollup,
@@ -1167,28 +1168,34 @@ async def stage_telemetry(
         if rows:
             await session.execute(TelemetryPoint.__table__.insert(), rows)
 
+        # Dependent locations describe the previous points. Invalidate them in
+        # the very transaction replacing those points, even on a crash immediately
+        # after write_with_retry returns.
+        recording.detection_revision = recording.plate_revision = INVALIDATED_REVISION
+        recording.detection_state = recording.plate_state = StageState.PENDING
+        recording.vehicle_count = recording.plate_count = 0
+        recording.telemetry_point_count = len(rows)
+        stored_fixes = [row for row in rows if row["has_fix"]]
+        recording.gps_point_count = len(stored_fixes)
+        recording.has_gps = bool(stored_fixes)
+        recording.distance_m = result.distance_m or None
+        recording.avg_speed_kmh = result.avg_speed_kmh
+        recording.max_speed_kmh = result.max_speed_kmh
+        recording.start_lat = stored_fixes[0]["lat"] if stored_fixes else None
+        recording.start_lon = stored_fixes[0]["lon"] if stored_fixes else None
+
+        gaps, longest_gap, problem_count, no_fix_count, ocr_gap_count, rejected_count = (
+            quality_rollup(rows)
+        )
+        recording.gps_gap_count = gaps
+        recording.gps_longest_gap_s = longest_gap
+        recording.telemetry_problem_count = problem_count
+        recording.gps_no_fix_count = no_fix_count
+        recording.gps_ocr_gap_count = ocr_gap_count
+        recording.gps_rejected_count = rejected_count
+        recording.gps_recovered_count = 0
+
     await write_with_retry(session, write, what=f"store telemetry for {recording.filename}")
-
-    recording.telemetry_point_count = len(rows)
-    stored_fixes = [row for row in rows if row["has_fix"]]
-    recording.gps_point_count = len(stored_fixes)
-    recording.has_gps = bool(stored_fixes)
-    recording.distance_m = result.distance_m or None
-    recording.avg_speed_kmh = result.avg_speed_kmh
-    recording.max_speed_kmh = result.max_speed_kmh
-    recording.start_lat = stored_fixes[0]["lat"] if stored_fixes else None
-    recording.start_lon = stored_fixes[0]["lon"] if stored_fixes else None
-
-    gaps, longest_gap, problem_count, no_fix_count, ocr_gap_count, rejected_count = quality_rollup(
-        rows
-    )
-    recording.gps_gap_count = gaps
-    recording.gps_longest_gap_s = longest_gap
-    recording.telemetry_problem_count = problem_count
-    recording.gps_no_fix_count = no_fix_count
-    recording.gps_ocr_gap_count = ocr_gap_count
-    recording.gps_rejected_count = rejected_count
-    recording.gps_recovered_count = 0
 
     if bool(settings.get_nowait("events.detect_harsh_braking")):
         speeds = [
@@ -1693,9 +1700,13 @@ async def stage_detect(
                     )
                 )
 
+        recording.plate_revision = INVALIDATED_REVISION
+        recording.plate_state = StageState.PENDING
+        recording.plate_count = 0
+        recording.vehicle_count = len(tracks)
+
     await write_with_retry(session, write, what=f"store detections for {recording.filename}")
 
-    recording.vehicle_count = len(tracks)
     recording.detection_state = StageState.DONE
     if unlocated:
         log.info(

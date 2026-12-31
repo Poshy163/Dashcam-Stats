@@ -11,7 +11,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.settings_service import SettingsService, get_settings_service
 from app.db.session import get_session
 
-SessionDep = Annotated[AsyncSession, Depends(get_session)]
+# Commit (or fail) before HTTP success is sent. No streaming body uses the session.
+SessionDep = Annotated[AsyncSession, Depends(get_session, scope="function")]
 
 
 def settings_dep() -> SettingsService:

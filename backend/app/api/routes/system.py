@@ -56,12 +56,12 @@ from app.db.backup import (
     create_backup,
 )
 from app.db.models import (
-    BULK_PRIORITY,
-    JobKind,
+    JobState,
     Journey,
     LogEntry,
     Plate,
     PlateObservation,
+    ProcessingJob,
     Recording,
     RecordingState,
     RetentionRun,
@@ -71,13 +71,13 @@ from app.db.models import (
 )
 from app.db.session import current_revision
 from app.ingest import carplay_timing, temperature_capture, temperature_history
-from app.pipeline.orchestrator import expand_stages, invalidate_recordings
-from app.pipeline.revisions import outdated_stages
+from app.pipeline.orchestrator import expand_stages
 from app.retention import current_usage, evaluate_safety, plan_idle, plan_parked
 from app.retention import execute as run_retention
 from app.retention import plan as plan_retention
 from app.scanner.discovery import Scanner
 from app.workers import queue, remote
+from app.workers.bulk import targeted_reprocess
 from app.workers.worker import ProcessingStillRunningError
 
 log = get_logger(__name__)
@@ -249,11 +249,21 @@ async def get_status(session: SessionDep):
         )
 
     rollup = await _recording_rollup(session)
-    newest_point, newest_track = (
+    newest_point, newest_track, waiting_replacements = (
         await session.execute(
             select(
                 select(func.max(TelemetryPoint.id)).scalar_subquery(),
                 select(func.max(TrackedObject.id)).scalar_subquery(),
+                # A queued reanalysis keeps its published recording COMPLETED until
+                # the worker verifies the input. Count that pending work once.
+                select(func.count(ProcessingJob.recording_id.distinct()))
+                .join(Recording, Recording.id == ProcessingJob.recording_id)
+                .where(
+                    ProcessingJob.state == JobState.QUEUED,
+                    Recording.state == RecordingState.COMPLETED,
+                    queue.available_recording(),
+                )
+                .scalar_subquery(),
             )
         )
     ).one()
@@ -338,7 +348,8 @@ async def get_status(session: SessionDep):
         completed=counts.get("completed", 0),
         pending=counts.get("discovered", 0)
         + counts.get("metadata_extracted", 0)
-        + counts.get("queued", 0),
+        + counts.get("queued", 0)
+        + waiting_replacements,
         processing=counts.get("processing", 0),
         failed=counts.get("failed", 0),
         invalid=counts.get("invalid", 0),
@@ -513,68 +524,23 @@ async def reprocess_all(body: ReprocessAllRequest, session: SessionDep):
             "paused": queue.is_paused(),
         }
 
-    stmt = select(Recording).where(
-        Recording.ignored.is_(False),
-        Recording.file_missing.is_(False),
-        # A file with no bytes in it, or with no video stream, cannot be processed by any
-        # number of attempts. Including it here is what let three zero-byte segments
-        # reappear in the failure list after every bulk requeue, each one with a fresh
-        # four attempts against a file that will never produce a frame. Reprocessing one
-        # deliberately is still possible per recording, which is where that belongs.
-        Recording.state != RecordingState.INVALID,
+    return await targeted_reprocess(
+        session, stages=body.stages, only_failed=body.only_failed, only_outdated=body.only_outdated
     )
-    if body.only_failed:
-        stmt = stmt.where(Recording.state == RecordingState.FAILED)
-    else:
-        # This action is explicitly "reprocess existing footage". A newly discovered file
-        # has no old analysis to invalidate; including it cancels its priority-100 process
-        # job and replaces it with a priority-200 bulk job. On the live queue that left
-        # hundreds of new clips (and therefore their thumbnails) waiting behind the whole
-        # library reanalysis.
-        stmt = stmt.where(Recording.processed_at.is_not(None))
 
-    candidates = list((await session.execute(stmt)).scalars())
-    work: list[tuple[Recording, list[str]]] = []
-    if body.only_outdated:
-        requested = expand_stages(body.stages)
-        for recording in candidates:
-            stale = [name for name in requested if name in outdated_stages(recording)]
-            if stale:
-                work.append((recording, stale))
-    else:
-        work = [(recording, body.stages) for recording in candidates]
 
-    selected: set[str] = set()
-    if not body.only_outdated:
-        selected.update(
-            await invalidate_recordings(
-                session, [recording.id for recording, _ in work], body.stages
-            )
-        )
-    else:
-        grouped: dict[tuple[str, ...], list[int]] = {}
-        for recording, stages in work:
-            grouped.setdefault(tuple(stages), []).append(recording.id)
-        for stages, recording_ids in grouped.items():
-            selected.update(await invalidate_recordings(session, recording_ids, list(stages)))
-    for recording, stages in work:
-        await queue.enqueue(
-            session,
-            recording.id,
-            kind=JobKind.REPROCESS,
-            stages=stages,
-            priority=BULK_PRIORITY,
-            force=True,
-        )
-
-    log.info(
-        "queued bulk reprocess",
-        recordings=len(work),
+@router.post("/reprocess/preview")
+async def preview_reprocess(body: ReprocessAllRequest, session: SessionDep):
+    """A separate read-only route keeps older servers from mistaking a preview for a run."""
+    if not (body.only_failed or body.only_outdated):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Select a targeted repair.")
+    return await targeted_reprocess(
+        session,
         stages=body.stages,
         only_failed=body.only_failed,
         only_outdated=body.only_outdated,
+        preview=True,
     )
-    return {"queued": len(work), "stages": list(expand_stages(list(selected)))}
 
 
 # --------------------------------------------------------------------------------------

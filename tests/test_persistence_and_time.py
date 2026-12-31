@@ -40,7 +40,8 @@ async def client(db_session):
 
 
 @pytest.fixture
-async def recording(db_session):
+async def recording(db_session, temp_dirs):
+    (temp_dirs[1] / "20260804174353_camera_0.ts").write_bytes(b"x" * 2048)
     async with session_scope() as session:
         rec = Recording(
             rel_path="20260804174353_camera_0.ts",

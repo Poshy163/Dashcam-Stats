@@ -10,12 +10,14 @@ workers racing for the same row cannot both win.
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from uuid import uuid4
 
-from sqlalchemy import func, or_, select, true, update
+from sqlalchemy import and_, func, or_, select, true, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -270,6 +272,83 @@ def resume() -> None:
     log.info("processing queue resumed")
 
 
+UNAVAILABLE = (
+    RecordingState.DELETED,
+    RecordingState.IGNORED,
+    RecordingState.SETTLING,
+)
+
+
+def available_recording():
+    """Only settled, visible recordings from the scanner's current generation."""
+    return and_(
+        Recording.ignored.is_(False),
+        Recording.file_missing.is_(False),
+        Recording.state.not_in(UNAVAILABLE),
+        or_(
+            Recording.fingerprint_size_bytes.is_(None),
+            Recording.fingerprint_size_bytes == Recording.size_bytes,
+        ),
+        or_(
+            Recording.fingerprint_mtime_ns.is_(None),
+            Recording.fingerprint_mtime_ns == Recording.mtime_ns,
+        ),
+    )
+
+
+async def source_available(recording: Recording) -> bool:
+    """Verify the source outside a write transaction before disturbing published history."""
+    from app.core.paths import PathTraversalError, resolve_footage_path
+
+    if (
+        recording.file_missing
+        or recording.ignored
+        or recording.state in UNAVAILABLE
+        or recording.fingerprint_size_bytes not in (None, recording.size_bytes)
+        or recording.fingerprint_mtime_ns not in (None, recording.mtime_ns)
+    ):
+        return False
+    rel_path, size, mtime = recording.rel_path, recording.size_bytes, recording.mtime_ns
+
+    def matches():
+        import stat
+
+        try:
+            info = resolve_footage_path(rel_path).stat()
+            return (
+                stat.S_ISREG(info.st_mode)
+                and info.st_size == size
+                and (not mtime or info.st_mtime_ns == mtime)
+            )
+        except (OSError, PathTraversalError, ValueError):
+            return False
+
+    return await asyncio.to_thread(matches)
+
+
+def retry_values(now: datetime) -> dict:
+    """Reset all attempt diagnostics together, including contention retry accounting."""
+    return {
+        "state": JobState.QUEUED,
+        "attempts": 0,
+        "attempt_id": None,
+        "queued_at": now,
+        "not_before": None,
+        "error_message": None,
+        "worker_id": None,
+        "finished_at": None,
+        "result": None,
+        "started_at": None,
+        "heartbeat_at": None,
+        "progress": 0.0,
+        "stage_current": None,
+        "speed_realtime": None,
+        "decoder": None,
+        "inference_device": None,
+        "resource_state": None,
+    }
+
+
 async def enqueue(
     session: AsyncSession,
     recording_id: int | None,
@@ -288,6 +367,10 @@ async def enqueue(
     """
     inherited_review = None
     if recording_id is not None:
+        if not await session.scalar(
+            select(Recording.id).where(Recording.id == recording_id, available_recording())
+        ):
+            return None
         if not force:
             existing = (
                 (
@@ -400,7 +483,6 @@ async def claim_next(
         )
         .exists()
     )
-    visible_recordings = select(Recording.id).where(Recording.ignored.is_(False))
 
     # Oldest footage first, by the moment the camera recorded it.
     #
@@ -430,7 +512,7 @@ async def claim_next(
             ),
             or_(
                 ProcessingJob.recording_id.is_(None),
-                ProcessingJob.recording_id.in_(visible_recordings),
+                available_recording(),
             ),
         )
         .order_by(
@@ -455,16 +537,20 @@ async def claim_next(
     # Racy by construction, and harmlessly so: the claim below is still the same single
     # atomic UPDATE, so a stale "yes" costs one zero-row UPDATE and a stale "no" costs one
     # more idle interval before the job is picked up.
-    runnable = (
-        await session.execute(
-            select(ProcessingJob.id)
-            .where(
-                ProcessingJob.state == JobState.QUEUED,
-                (ProcessingJob.not_before.is_(None)) | (ProcessingJob.not_before <= now),
-            )
-            .limit(1)
+    runnable = await session.scalar(
+        select(ProcessingJob.id)
+        .where(
+            ProcessingJob.state == JobState.QUEUED,
+            or_(ProcessingJob.not_before.is_(None), ProcessingJob.not_before <= now),
+            or_(
+                ProcessingJob.recording_id.is_(None),
+                select(Recording.id)
+                .where(Recording.id == ProcessingJob.recording_id, available_recording())
+                .exists(),
+            ),
         )
-    ).scalar_one_or_none()
+        .limit(1)
+    )
     # Operator pause or a footage transfer may have started while the read was in
     # flight. Once the atomic claim is submitted, the worker owns that attempt.
     if runnable is None or is_paused() or backup_priority_active():
@@ -480,6 +566,7 @@ async def claim_next(
             .values(
                 state=JobState.RUNNING,
                 worker_id=worker_id,
+                attempt_id=uuid4().hex,
                 started_at=now,
                 heartbeat_at=now,
                 attempts=ProcessingJob.attempts + 1,
@@ -501,7 +588,7 @@ async def claim_next(
         return None
 
     await session.flush()
-    job = await session.get(ProcessingJob, claimed)
+    job = await session.get(ProcessingJob, claimed, populate_existing=True)
     if job is not None and job.recording_id is not None:
         # A retry is active work, not a current failure. Keeping the previous attempt's
         # text on both rows made the Queue and recording pages claim ffprobe was failing
@@ -519,6 +606,7 @@ async def heartbeat(
     session: AsyncSession,
     job_id: int,
     *,
+    attempt_id: str | None = None,
     progress: float | None = None,
     stage: str | None = None,
     speed: float | None = None,
@@ -545,15 +633,35 @@ async def heartbeat(
     if resource is not None:
         values["resource_state"] = resource
 
-    await session.execute(
+    result = await session.execute(
         update(ProcessingJob)
-        .where(ProcessingJob.id == job_id, ProcessingJob.state == JobState.RUNNING)
+        .where(*attempt_conditions(job_id, attempt_id))
         .values(**values)
         .execution_options(synchronize_session=False)
     )
+    if result.rowcount:
+        return JobState.RUNNING
+    state = await session.scalar(select(ProcessingJob.state).where(ProcessingJob.id == job_id))
+    return None if state == JobState.RUNNING else state
+
+
+def attempt_conditions(job_id: int, attempt_id: str | None):
     return (
-        await session.execute(select(ProcessingJob.state).where(ProcessingJob.id == job_id))
-    ).scalar_one_or_none()
+        ProcessingJob.id == job_id,
+        ProcessingJob.state == JobState.RUNNING,
+        ProcessingJob.attempt_id == attempt_id,
+    )
+
+
+async def lock_attempt(session: AsyncSession, job_id: int, attempt_id: str | None) -> bool:
+    """Serialize the outcome with reclaim, cancellation and a new claim on both engines."""
+    result = await session.execute(
+        update(ProcessingJob)
+        .where(*attempt_conditions(job_id, attempt_id))
+        .values(heartbeat_at=datetime.now(UTC))
+        .execution_options(synchronize_session=False)
+    )
+    return bool(result.rowcount)
 
 
 async def complete(
@@ -575,6 +683,8 @@ async def complete(
     and ``decoder`` on 195 — so the Queue page had columns for throughput, decoder and
     inference device that were blank for every recording ever processed.
     """
+    if not await lock_attempt(session, job.id, job.attempt_id):
+        return
     job.state = JobState.COMPLETED
     job.finished_at = datetime.now(UTC)
     job.progress = 1.0
@@ -626,6 +736,7 @@ async def _follow_up_after_thumbnail(session: AsyncSession, job: ProcessingJob) 
         # use for it itself, and this is where it was being kept for.
         stages=list(job.stages) if job.stages else None,
         priority=BULK_PRIORITY,
+        preserve_recording_state=recording.state == RecordingState.COMPLETED,
     )
 
 
@@ -650,6 +761,8 @@ async def fail(
     A separate ceiling stops that becoming an unbounded loop -- see
     ``MAX_CONTENTION_RETRIES``.
     """
+    if not await lock_attempt(session, job.id, job.attempt_id):
+        return
     job.error_message = message[:2000]
     job.finished_at = datetime.now(UTC)
     job.stage_current = None
@@ -791,9 +904,18 @@ async def cancel(session: AsyncSession, job_id: int) -> bool:
     job = await session.get(ProcessingJob, job_id)
     if job is None or job.state not in (JobState.QUEUED, JobState.RUNNING):
         return False
-    job.state = JobState.CANCELLED
-    job.finished_at = datetime.now(UTC)
-    job.worker_id = None
+    result = await session.execute(
+        update(ProcessingJob)
+        .where(
+            ProcessingJob.id == job_id,
+            ProcessingJob.state == job.state,
+            ProcessingJob.attempt_id == job.attempt_id,
+        )
+        .values(state=JobState.CANCELLED, finished_at=datetime.now(UTC), worker_id=None)
+        .execution_options(synchronize_session="fetch")
+    )
+    if not result.rowcount:
+        return False
 
     if job.recording_id is not None:
         # Only when nothing else is still working on it -- a bulk reprocess can leave a
@@ -842,7 +964,44 @@ async def retry_failed(session: AsyncSession) -> int:
     the most recent view of what the recording still needs, and the older row stays FAILED
     as the record of what happened rather than becoming a second decode of the same file.
     """
-    visible_recordings = select(Recording.id).where(Recording.ignored.is_(False))
+    # The ordinary API and this bulk action both require a currently readable
+    # source. Finish slow share checks before taking a writer or parent row lock.
+    columns = (
+        Recording.id,
+        Recording.rel_path,
+        Recording.ignored,
+        Recording.file_missing,
+        Recording.state,
+        Recording.size_bytes,
+        Recording.mtime_ns,
+        Recording.fingerprint,
+        Recording.fingerprint_size_bytes,
+        Recording.fingerprint_mtime_ns,
+    )
+    candidates = select(*columns).where(
+        available_recording(),
+        select(ProcessingJob.id)
+        .where(ProcessingJob.recording_id == Recording.id, ProcessingJob.state == JobState.FAILED)
+        .exists(),
+    )
+    verified = {}
+    for row in await session.execute(candidates):
+        if await source_available(row):
+            verified[row.id] = row
+
+    if session.get_bind().dialect.name == "sqlite":
+        # A caller may already have written in this transaction. Acquire the
+        # writer without changing a row if it hasn't done so yet.
+        await session.execute(update(ProcessingJob).where(False).values(progress=0))
+    available = []
+    verified_ids = sorted(verified)
+    for start in range(0, len(verified_ids), 400):
+        batch = verified_ids[start : start + 400]
+        current = await session.execute(
+            candidates.where(Recording.id.in_(batch)).order_by(Recording.id).with_for_update()
+        )
+        available.extend(row.id for row in current if verified[row.id] == row)
+
     live = ProcessingJob.__table__.alias("live")
     already_live = (
         select(live.c.id)
@@ -864,33 +1023,25 @@ async def retry_failed(session: AsyncSession) -> int:
         )
         .exists()
     )
-    result = await session.execute(
-        update(ProcessingJob)
-        .where(
-            ProcessingJob.state == JobState.FAILED,
-            ~already_live,
-            ~superseded,
-            or_(
-                ProcessingJob.recording_id.is_(None),
-                ProcessingJob.recording_id.in_(visible_recordings),
-            ),
+    retried = 0
+    for start in range(0, max(1, len(available)), 400):
+        allowed = ProcessingJob.recording_id.in_(available[start : start + 400])
+        if start == 0:
+            allowed = or_(ProcessingJob.recording_id.is_(None), allowed)
+        result = await session.execute(
+            update(ProcessingJob)
+            .where(
+                ProcessingJob.state == JobState.FAILED,
+                ~already_live,
+                ~superseded,
+                allowed,
+            )
+            .values(**retry_values(datetime.now(UTC)))
+            .execution_options(synchronize_session=False)
         )
-        .values(
-            state=JobState.QUEUED,
-            attempts=0,
-            not_before=None,
-            error_message=None,
-            worker_id=None,
-            finished_at=None,
-            # Including the free-retry budget the queue grants for database contention:
-            # "retry" from the UI means start again, not resume with whatever allowances
-            # the previous run had already spent.
-            result=None,
-        )
-        .execution_options(synchronize_session=False)
-    )
+        retried += int(result.rowcount or 0)
     await session.flush()
-    return int(result.rowcount or 0)
+    return retried
 
 
 async def reconcile_legacy_contention_failures(session: AsyncSession) -> tuple[int, int]:

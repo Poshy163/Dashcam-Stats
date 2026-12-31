@@ -618,7 +618,8 @@ class TestRetryFailedDoesNotStackAJobAgainstItself:
     two FAILED rows and no live one -- and a single UPDATE flipped both to QUEUED.
     """
 
-    async def test_only_the_newest_failure_is_requeued(self, db_session):
+    async def test_only_the_newest_failure_is_requeued(self, db_session, temp_dirs):
+        (temp_dirs[1] / "double-failure.ts").write_bytes(b"x" * 1024)
         recording_id = await make_recording(db_session, "double-failure.ts")
         older = ProcessingJob(
             recording_id=recording_id,
@@ -653,8 +654,10 @@ class TestRetryFailedDoesNotStackAJobAgainstItself:
         ).scalar()
         assert live == 1
 
-    async def test_separate_recordings_are_still_both_retried(self, db_session):
+    async def test_separate_recordings_are_still_both_retried(self, db_session, temp_dirs):
         """The guard is per recording, not a global "one at a time"."""
+        for name in ("a.ts", "b.ts"):
+            (temp_dirs[1] / name).write_bytes(b"x" * 1024)
         first = await make_recording(db_session, "a.ts")
         second = await make_recording(db_session, "b.ts")
         db_session.add_all(

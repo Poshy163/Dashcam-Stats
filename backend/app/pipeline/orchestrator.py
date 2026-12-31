@@ -63,6 +63,10 @@ _STAGE_DEPENDENTS: dict[str, tuple[str, ...]] = {
 }
 
 
+class PublicationAborted(Exception):
+    """The worker has lost its claim or its input. Never record this as stage failure."""
+
+
 def _with_dependents(stages: set[str]) -> set[str]:
     """Close a stage selection over everything its results feed."""
     resolved = set(stages)
@@ -397,6 +401,16 @@ async def run_stages(
                 # queue drain, with a model that had failed to compile, into a library
                 # marked analysed and invisible to "reprocess outdated".
                 setattr(recording, REVISION_FIELDS[name], CURRENT_REVISIONS[name])
+                # Switch visibility atomically with the replacement rows. A queue
+                # pause, failure before publish or missing mount keeps the old data.
+                # Once upstream data changes, downstream links cease to be valid.
+                for dependent in _STAGE_DEPENDENTS.get(name, ()):
+                    setattr(recording, REVISION_FIELDS[dependent], INVALIDATED_REVISION)
+                    setattr(recording, _STAGE_FIELDS[dependent], StageState.PENDING)
+                    if dependent == "detection":
+                        recording.vehicle_count = 0
+                    elif dependent == "plates":
+                        recording.plate_count = 0
             if stage_complete:
                 stage_complete(result)
             log.info(
@@ -412,6 +426,8 @@ async def run_stages(
             if name != "summarise":
                 await session.flush()
                 await commit_with_retry(session, what=f"commit stage {name}")
+        except PublicationAborted:
+            raise
         except StageError as exc:
             recording = await _revive(session, report.recording_id) or recording
             if attr:

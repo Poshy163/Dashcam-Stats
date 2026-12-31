@@ -45,7 +45,7 @@ from app.db.models import (
     Recording,
     RecordingState,
 )
-from app.pipeline.orchestrator import invalidate_recordings
+from app.pipeline.orchestrator import expand_stages
 from app.pipeline.stages import thumbnail_is_usable
 from app.workers import queue
 from app.workers.worker import get_worker_pool
@@ -161,8 +161,7 @@ async def _reset_under_barrier(
             await session.execute(
                 select(Recording)
                 .where(
-                    Recording.ignored.is_(False),
-                    Recording.file_missing.is_(False),
+                    queue.available_recording(),
                     # Neither of these is work that is waiting. An INVALID file cannot be
                     # processed by any number of attempts -- including it is what let three
                     # zero-byte segments reappear in the failure list after every bulk
@@ -191,12 +190,10 @@ async def _reset_under_barrier(
         _needs_thumbnail, [(r.id, r.thumbnail_path) for r in recordings]
     )
 
-    # 6. Retire the analysis that is about to be redone, so nothing serves stale results
-    #    while the new run repopulates them.
-    selected: set[str] = set()
-    for batch in _batched(ids):
-        selected.update(await invalidate_recordings(session, batch, stages))
-    summary.stages = tuple(sorted(selected)) if selected else summary.stages
+    # 6. Keep published evidence until the worker verifies this source and
+    # replaces a stage. An offline mount must never invalidate an entire library.
+    if recordings:
+        summary.stages = expand_stages(stages)
 
     # 7. One job per recording. Not two: a recording waiting for a thumbnail is not also
     #    waiting for analysis, it is waiting for the thumbnail, and its analysis job is
@@ -216,6 +213,7 @@ async def _reset_under_barrier(
                 # creates when it finishes.
                 stages=stages if analysed else None,
                 priority=THUMBNAIL_PRIORITY,
+                preserve_recording_state=recording.state == RecordingState.COMPLETED,
             )
             summary.thumbnails += 1
             continue
@@ -228,19 +226,16 @@ async def _reset_under_barrier(
             # read. None means "whatever this recording still needs".
             stages=stages if analysed else None,
             priority=BULK_PRIORITY,
+            preserve_recording_state=recording.state == RecordingState.COMPLETED,
         )
         summary.analysis += 1
 
-    # 8. Put the recordings themselves back to a clean waiting state. `enqueue` already
-    #    moves most of them, but not one left PROCESSING by a worker that has just been
-    #    stopped -- which is exactly the row that would otherwise go on reporting a run that
-    #    is not happening. The error text goes with it: it describes an attempt that has
-    #    been superseded, and leaving it puts a stale fault on a recording that has not been
-    #    tried yet.
+    # 8. Hand back interrupted jobs. Completed sources keep their published
+    # state until the replacement actually starts with a verified input.
     for batch in _batched(ids):
         await session.execute(
             update(Recording)
-            .where(Recording.id.in_(batch))
+            .where(Recording.id.in_(batch), Recording.state != RecordingState.COMPLETED)
             .values(state=RecordingState.QUEUED, error_message=None)
             .execution_options(synchronize_session=False)
         )

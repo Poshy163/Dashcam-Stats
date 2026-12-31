@@ -146,7 +146,7 @@ class RecordingLog:
 
 
 @pytest.fixture
-async def job(db_session):
+async def job(db_session, request):
     recording = Recording(
         rel_path="outcome.ts",
         filename="outcome.ts",
@@ -162,6 +162,7 @@ async def job(db_session):
         created = await queue.enqueue(session, recording.id)
         claimed = await queue.claim_next(session, "test-worker")
         assert claimed is not None and claimed.id == created.id
+        request.instance.attempt_id = claimed.attempt_id
         return claimed.id
 
 
@@ -178,7 +179,9 @@ class TestRecordingTheOutcome:
     async def test_persistent_summary_contention_requeues_only_summary(self, job):
         report = _report(ok=False)
         report.transient = report.retry_summary_only = True
-        active = ActiveJob(job_id=job, recording_id=1, filename="outcome.ts")
+        active = ActiveJob(
+            job_id=job, recording_id=1, filename="outcome.ts", attempt_id=self.attempt_id
+        )
         assert await WorkerPool()._finish(job, active, report=report)
         async with session_scope() as session:
             row = await session.get(ProcessingJob, job)
@@ -189,7 +192,9 @@ class TestRecordingTheOutcome:
         requested: list[int] = []
         monkeypatch.setattr("app.workers.worker._request_idle_cleanup", requested.append)
         pool = WorkerPool()
-        active = ActiveJob(job_id=job, recording_id=1, filename="outcome.ts")
+        active = ActiveJob(
+            job_id=job, recording_id=1, filename="outcome.ts", attempt_id=self.attempt_id
+        )
 
         assert await pool._finish(job, active, report=_report())
         assert requested == [1]
@@ -197,7 +202,9 @@ class TestRecordingTheOutcome:
     async def test_a_transient_failure_does_not_lose_the_run(self, job, monkeypatch):
         """The whole point: a lock at the wrong moment must not discard finished work."""
         pool = WorkerPool()
-        active = ActiveJob(job_id=job, recording_id=1, filename="outcome.ts")
+        active = ActiveJob(
+            job_id=job, recording_id=1, filename="outcome.ts", attempt_id=self.attempt_id
+        )
 
         attempts = {"count": 0}
         real_complete = queue.complete
@@ -220,7 +227,9 @@ class TestRecordingTheOutcome:
     async def test_a_job_that_stays_locked_out_says_so_loudly(self, job, monkeypatch):
         """Out of retries, the row is stranded. That must be explained, not swallowed."""
         pool = WorkerPool()
-        active = ActiveJob(job_id=job, recording_id=1, filename="outcome.ts")
+        active = ActiveJob(
+            job_id=job, recording_id=1, filename="outcome.ts", attempt_id=self.attempt_id
+        )
 
         async def always_locked(session, j, result, **kwargs):
             raise OSError("database is locked")
@@ -244,7 +253,9 @@ class TestRecordingTheOutcome:
             assert await queue.cancel(session, job)
 
         pool = WorkerPool()
-        active = ActiveJob(job_id=job, recording_id=1, filename="outcome.ts")
+        active = ActiveJob(
+            job_id=job, recording_id=1, filename="outcome.ts", attempt_id=self.attempt_id
+        )
         await pool._finish(job, active, report=_report())
 
         async with session_scope() as session:
@@ -258,7 +269,9 @@ class TestRecordingTheOutcome:
             assert await queue.cancel(session, job)
 
         pool = WorkerPool()
-        active = ActiveJob(job_id=job, recording_id=1, filename="outcome.ts")
+        active = ActiveJob(
+            job_id=job, recording_id=1, filename="outcome.ts", attempt_id=self.attempt_id
+        )
         await pool._finish(job, active, report=_report(ok=False))
 
         async with session_scope() as session:
@@ -274,7 +287,9 @@ class TestCancellingRunningWork:
         """
         monkeypatch.setattr("app.workers.worker._HEARTBEAT_INTERVAL_S", 0.02)
         pool = WorkerPool()
-        active = ActiveJob(job_id=job, recording_id=1, filename="outcome.ts")
+        active = ActiveJob(
+            job_id=job, recording_id=1, filename="outcome.ts", attempt_id=self.attempt_id
+        )
 
         started = asyncio.Event()
 
@@ -321,7 +336,9 @@ class TestHeartbeatVisibility:
         monkeypatch.setattr("app.workers.worker.log", recorded)
 
         pool = WorkerPool()
-        active = ActiveJob(job_id=job, recording_id=1, filename="outcome.ts")
+        active = ActiveJob(
+            job_id=job, recording_id=1, filename="outcome.ts", attempt_id=self.attempt_id
+        )
         beat = asyncio.create_task(pool._heartbeat(active))
         await asyncio.sleep(0.2)
         beat.cancel()

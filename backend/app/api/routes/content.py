@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from datetime import UTC, date, datetime, timedelta
@@ -10,8 +11,8 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, HTTPException, Query, Response, status
 from fastapi.encoders import jsonable_encoder
 from pydantic import BeforeValidator
-from sqlalchemy import and_, case, func, or_, select, tuple_, union_all
-from sqlalchemy.orm import aliased, selectinload
+from sqlalchemy import and_, case, func, or_, select, tuple_, union_all, update
+from sqlalchemy.orm import aliased, load_only, selectinload
 
 from app.ai.normalise_au import normalise
 from app.api.deps import MAX_PAGE, PaginationDep, RowId, RowIdFilter, SessionDep
@@ -49,6 +50,7 @@ from app.api.visibility import (
     visible_revision,
 )
 from app.core.logging import get_logger
+from app.core.paths import resolve_footage_path
 from app.core.settings_service import get_settings_service, local_zone
 from app.db.models import (
     Camera,
@@ -68,8 +70,9 @@ from app.db.models import (
 )
 from app.journeys.builder import JourneyBuilder
 from app.journeys.track import gps_distance_partial, single_track
+from app.media.hevc_store import publication_lock
 from app.pipeline.devices import device_summary, stage_devices
-from app.pipeline.orchestrator import invalidate_recordings
+from app.pipeline.orchestrator import expand_stages
 from app.pipeline.revisions import CURRENT_REVISIONS, INVALIDATED_REVISION
 from app.workers import queue
 
@@ -383,39 +386,128 @@ def _observation_out(obs: PlateObservation, filename: str | None, camera: str | 
     return data
 
 
+def _source_rows():
+    # A lengthy journey can contain hundreds of full probe documents. Only
+    # the source generation and availability fields participate in this edit.
+    return select(Recording).options(
+        load_only(
+            Recording.id,
+            Recording.rel_path,
+            Recording.state,
+            Recording.file_missing,
+            Recording.ignored,
+            Recording.size_bytes,
+            Recording.mtime_ns,
+            Recording.fingerprint,
+            Recording.fingerprint_size_bytes,
+            Recording.fingerprint_mtime_ns,
+            Recording.journey_id,
+        )
+    )
+
+
+def _recording_generation(recording: Recording):
+    return (
+        recording.rel_path,
+        recording.size_bytes,
+        recording.mtime_ns,
+        recording.fingerprint,
+        recording.journey_id,
+    )
+
+
+async def _ready_sources(session, recordings):
+    """Verify the files before locking, then recheck their database generation."""
+    expected = {}
+    for recording in recordings:
+        if await queue.source_available(recording):
+            expected[recording.id] = _recording_generation(recording)
+    if not expected:
+        return []
+
+    # Fence the final checks and the queue writes. PostgreSQL serialises retries
+    # of different jobs for the same recording on the parent row. SQLite has
+    # no row locks, so start its write transaction only after all file I/O.
+    if session.get_bind().dialect.name == "sqlite":
+        await (await session.connection()).exec_driver_sql("BEGIN IMMEDIATE")
+    current = await session.scalars(
+        _source_rows()
+        .where(Recording.id.in_(expected), queue.available_recording())
+        .order_by(Recording.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    return [r for r in current if _recording_generation(r) == expected[r.id]]
+
+
+async def _queue_reprocess(session, recording, stages, priority):
+    # The worker verifies the source before changing published results.
+    # A paused queue or a disconnected mount must leave published history intact.
+    return await queue.enqueue(
+        session,
+        recording.id,
+        kind=JobKind.REPROCESS,
+        stages=stages,
+        priority=priority,
+        force=True,
+        preserve_recording_state=recording.state == RecordingState.COMPLETED,
+    )
+
+
 @router.post("/recordings/{recording_id}/reprocess")
 async def reprocess_recording(recording_id: RowId, body: ReprocessRequest, session: SessionDep):
-    recording = await session.get(Recording, recording_id)
+    recording = await session.scalar(_source_rows().where(Recording.id == recording_id))
     if recording is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Recording not found")
-
-    selected = await invalidate_recordings(session, [recording_id], body.stages)
-    job = await queue.enqueue(
-        session,
-        recording_id,
-        kind=JobKind.REPROCESS,
-        stages=body.stages,
-        priority=50,
-        force=True,
-    )
-    return {"job_id": job.id if job else None, "stages": list(selected)}
+    ready = await _ready_sources(session, [recording])
+    job = await _queue_reprocess(session, ready[0], body.stages, 50) if ready else None
+    if job is None:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "Recording is hidden, unavailable or has changed. Rescan before reprocessing.",
+        )
+    return {
+        "job_id": job.id,
+        "stages": list(expand_stages(body.stages)),
+        "paused": queue.is_paused(),
+    }
 
 
 @router.patch("/recordings/{recording_id}/event", response_model=RecordingOut)
 async def patch_recording_event(
     recording_id: RowId, body: RecordingEventPatch, session: SessionDep
 ):
-    recording = await session.get(Recording, recording_id, options=[selectinload(Recording.camera)])
-    if recording is None:
+    rel_path = await session.scalar(select(Recording.rel_path).where(Recording.id == recording_id))
+    if rel_path is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Recording not found")
-    if body.protected is not None:
-        recording.protected = body.protected
-    if "event_type" in body.model_fields_set:
-        recording.event_type = body.event_type.strip() if body.event_type else None
-    if "event_notes" in body.model_fields_set:
-        recording.event_notes = body.event_notes.strip() if body.event_notes else None
-    await session.flush()
-    return RecordingOut.model_validate(recording)
+    target = await asyncio.to_thread(resolve_footage_path, rel_path)
+    try:
+        # Deletion and file publication use this same non-blocking lock. Keep
+        # it until the saved protection is visible to the next lock holder.
+        with publication_lock(target):
+            recording = await session.scalar(
+                select(Recording)
+                .options(selectinload(Recording.camera))
+                .where(Recording.id == recording_id, Recording.rel_path == rel_path)
+                .execution_options(populate_existing=True)
+            )
+            if recording is None or (
+                body.protected and not await queue.source_available(recording)
+            ):
+                raise HTTPException(
+                    status.HTTP_409_CONFLICT, "Recording is unavailable or changed."
+                )
+            if body.protected is not None:
+                recording.protected = body.protected
+            if "event_type" in body.model_fields_set:
+                recording.event_type = body.event_type.strip() if body.event_type else None
+            if "event_notes" in body.model_fields_set:
+                recording.event_notes = body.event_notes.strip() if body.event_notes else None
+            result = RecordingOut.model_validate(recording)
+            await session.commit()
+            return result
+    except TimeoutError as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, "Recording is busy. Please retry.") from exc
 
 
 #: Rows the Telemetry Health page lists. The counts above it are exact; this is the table.
@@ -952,28 +1044,21 @@ async def split_journey(journey_id: RowId, body: SplitRequest, session: SessionD
 
 @router.post("/journeys/{journey_id}/reprocess")
 async def reprocess_journey(journey_id: RowId, body: ReprocessRequest, session: SessionDep):
+    if not await session.scalar(select(Journey.id).where(Journey.id == journey_id)):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Journey not found")
     recordings = (
-        (
-            await session.execute(
-                select(Recording.id).where(
-                    Recording.journey_id == journey_id, Recording.ignored.is_(False)
-                )
-            )
-        )
-        .scalars()
-        .all()
-    )
-    selected = await invalidate_recordings(session, list(recordings), body.stages)
-    for recording_id in recordings:
-        await queue.enqueue(
-            session,
-            recording_id,
-            kind=JobKind.REPROCESS,
-            stages=body.stages,
-            priority=60,
-            force=True,
-        )
-    return {"queued": len(recordings), "stages": list(selected)}
+        await session.scalars(_source_rows().where(Recording.journey_id == journey_id))
+    ).all()
+    queued = 0
+    for recording in await _ready_sources(session, recordings):
+        if await _queue_reprocess(session, recording, body.stages, 60) is not None:
+            queued += 1
+    return {
+        "queued": queued,
+        "skipped": len(recordings) - queued,
+        "stages": list(expand_stages(body.stages)),
+        "paused": queue.is_paused(),
+    }
 
 
 # --------------------------------------------------------------------------------------
@@ -1757,46 +1842,45 @@ async def retry_job(job_id: RowId, session: SessionDep):
     job = await session.get(ProcessingJob, job_id)
     if job is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Job not found")
-    if job.recording_id is not None:
-        recording = await session.get(Recording, job.recording_id)
-        if recording is not None and recording.ignored:
-            raise HTTPException(status.HTTP_409_CONFLICT, "Recording is blacklisted")
-        # Refusing to stack, exactly as `queue.enqueue` does. A recording can legitimately
-        # hold a failed job beside a live one -- a thumbnail that could not be made leaves
-        # its FAILED row next to the analysis job it correctly created -- and requeuing the
-        # failed one then has that recording decoded twice for no benefit.
-        live = (
-            (
-                await session.execute(
-                    select(ProcessingJob).where(
-                        ProcessingJob.recording_id == job.recording_id,
-                        ProcessingJob.id != job.id,
-                        ProcessingJob.state.in_([JobState.QUEUED, JobState.RUNNING]),
-                    )
-                )
-            )
-            .scalars()
-            .first()
+    retryable = (JobState.FAILED, JobState.CANCELLED)
+    if job.state not in retryable:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "Only failed or cancelled jobs can be retried."
         )
-        if live is not None:
-            # 409, not a 200 carrying a different job's body. The two refusals either side
-            # of this raise, and answering "here you are" while leaving the requested job
-            # failed and untouched is the one shape a caller cannot act on.
+    if job.recording_id is not None:
+        recording = await session.scalar(_source_rows().where(Recording.id == job.recording_id))
+        if recording is None or not await _ready_sources(session, [recording]):
             raise HTTPException(
-                status.HTTP_409_CONFLICT,
-                "This recording already has a queued or running job.",
+                status.HTTP_409_CONFLICT, "Recording is hidden, unavailable or has changed."
             )
-    job.state = "queued"
-    job.attempts = 0
-    job.not_before = None
-    job.error_message = None
-    job.worker_id = None
-    # A clean slate includes the free-retry budget the queue grants for database
-    # contention. Leaving it behind meant a job that had once been unlucky started its
-    # manual retry with fewer of them than a job that had not.
-    job.result = None
-    await session.flush()
-    return JobOut.model_validate(job)
+
+    sibling = aliased(ProcessingJob)
+    live = (
+        select(sibling.id)
+        .where(
+            sibling.recording_id == ProcessingJob.recording_id,
+            sibling.id != ProcessingJob.id,
+            sibling.state.in_((JobState.QUEUED, JobState.RUNNING)),
+        )
+        .exists()
+    )
+    retried = await session.scalar(
+        update(ProcessingJob)
+        .where(
+            ProcessingJob.id == job_id,
+            ProcessingJob.recording_id == job.recording_id,
+            ProcessingJob.state.in_(retryable),
+            ~live,
+        )
+        .values(**queue.retry_values(datetime.now(UTC)))
+        .returning(ProcessingJob)
+        .execution_options(synchronize_session=False, populate_existing=True)
+    )
+    if retried is None:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "The job changed or this recording already has active work."
+        )
+    return JobOut.model_validate(retried)
 
 
 # `response_model=None` is load-bearing, not decoration. FastAPI infers the response model

@@ -487,4 +487,4 @@ async def test_smart_reprocess_queues_only_the_requested_outdated_stage(client, 
     await db_session.refresh(current)
     await db_session.refresh(outdated)
     assert current.telemetry_revision == CURRENT_REVISIONS["telemetry"]
-    assert outdated.telemetry_revision == INVALIDATED_REVISION
+    assert outdated.telemetry_revision == "telemetry-v1"  # retained until replacement

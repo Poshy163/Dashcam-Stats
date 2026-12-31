@@ -1017,7 +1017,7 @@ export const api = {
     split: (id: number, atRecordingId: number) =>
       post<Journey[]>(`/journeys/${id}/split`, { atRecordingId }),
     reprocess: (id: number, stages: string[]) =>
-      post<{ queued: number }>(`/journeys/${id}/reprocess`, { stages }),
+      post<{ queued: number; skipped: number; paused?: boolean }>(`/journeys/${id}/reprocess`, { stages }),
   },
 
   plates: {

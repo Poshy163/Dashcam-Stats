@@ -8,8 +8,12 @@ export interface PlayableClip {
   timelineEndS: number
 }
 
+export function historyOnly(recording: Recording): boolean {
+  return recording.fileMissing || recording.ignored || recording.state === 'deleted' || recording.state === 'ignored'
+}
+
 function playableDuration(recording: Recording): number {
-  if (recording.fileMissing || !recording.startedAt) return 0
+  if (historyOnly(recording) || !recording.startedAt) return 0
   const duration = recording.durationS ?? (
     recording.endedAt
       ? (Date.parse(recording.endedAt) - Date.parse(recording.startedAt)) / 1000

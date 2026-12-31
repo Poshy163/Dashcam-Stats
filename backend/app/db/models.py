@@ -807,6 +807,8 @@ class ProcessingJob(Base):
     inference_device: Mapped[str | None] = mapped_column(String(32), nullable=True)
     resource_state: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
+    # A process can reclaim the same job, even with the same worker name.
+    attempt_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     worker_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     # Lets a crashed worker's claim be reclaimed after a heartbeat timeout.
     heartbeat_at: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True)

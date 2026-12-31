@@ -14,6 +14,9 @@ import os
 import time
 import uuid
 from dataclasses import dataclass, field
+from datetime import timedelta
+
+from sqlalchemy import event, update
 
 from app.core import roles
 from app.core.logging import get_logger, log_context
@@ -24,7 +27,7 @@ from app.db.retry import is_locked_error
 from app.db.session import session_scope
 from app.hardware.detect import detect_hardware_async
 from app.pipeline.devices import device_summary
-from app.pipeline.orchestrator import RunReport, pending_stages, run_stages
+from app.pipeline.orchestrator import PublicationAborted, RunReport, pending_stages, run_stages
 from app.pipeline.stages import StageError, StageResult, ensure_thumbnail
 from app.workers import queue
 
@@ -90,6 +93,7 @@ class ActiveJob:
     inference_device: str | None = None
     #: Set once the job has been cancelled in the database, so the run can be stopped.
     cancelled: bool = False
+    attempt_id: str | None = None
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -103,6 +107,71 @@ class ActiveJob:
             "decoder": self.decoder,
             "inference_device": self.inference_device,
         }
+
+
+class LostAttempt(PublicationAborted):
+    """This run is no longer authorised to publish results."""
+
+
+class SourceUnavailable(PublicationAborted):
+    """The share is unavailable or the scanner has seen a different generation."""
+
+
+def guard_publication(session, active: ActiveJob, recording: Recording) -> None:
+    """Fence every stage transaction, including intermediate and final commits.
+
+    The conditional write takes the job lock only at publication, never over a decode.
+    A failed guard aborts the transaction, including flushed child rows. A reclaim that
+    races a successful guard must wait for that transaction to finish.
+    """
+    job_id, attempt_id = active.job_id, active.attempt_id
+    rel_path = recording.rel_path
+    recording_id, size, mtime, fingerprint = (
+        recording.id,
+        recording.size_bytes,
+        recording.mtime_ns,
+        recording.fingerprint,
+    )
+
+    @event.listens_for(session.sync_session, "before_commit")
+    def verify_attempt(sync_session):
+        if sync_session.in_nested_transaction():
+            return
+        connection = sync_session.connection()
+        owned = connection.execute(
+            update(ProcessingJob)
+            .where(*queue.attempt_conditions(job_id, attempt_id))
+            .values(heartbeat_at=utcnow())
+        )
+        if not owned.rowcount:
+            raise LostAttempt
+        # A source swap while decoding must roll back the stage just like a reclaim.
+        # A worker may itself have hidden or retired this generation after a
+        # damage verdict. Ordinary stage writes always require a visible input.
+        visible = (
+            (Recording.ignored == recording.ignored)
+            & (Recording.file_missing == recording.file_missing)
+            if sync_session.info.get("damage_transition")
+            else queue.available_recording()
+        )
+        current = connection.execute(
+            Recording.__table__.select()
+            .with_only_columns(Recording.id)
+            .where(
+                Recording.id == recording_id,
+                visible,
+                Recording.rel_path == rel_path,
+                Recording.size_bytes == size,
+                Recording.mtime_ns == mtime,
+                Recording.fingerprint == fingerprint,
+            )
+            .with_for_update()
+        ).first()
+        if current is None:
+            raise SourceUnavailable
+
+    # The irreversible path checks ownership after all expensive share reads.
+    session.info["before_damage_unlink"] = verify_attempt
 
 
 class WorkerPool:
@@ -270,7 +339,9 @@ class WorkerPool:
                     if job is not None:
                         # Register before releasing the barrier: reset cannot cancel a
                         # committed claim while its owner is still invisible to abort.
-                        active = ActiveJob(job_id, recording_id, filename)
+                        active = ActiveJob(
+                            job_id, recording_id, filename, attempt_id=job.attempt_id
+                        )
                         self._active[job_id] = active
                         run = asyncio.create_task(
                             self._run_job(job_id, recording_id, kind, stages, filename)
@@ -370,6 +441,36 @@ class WorkerPool:
                     raise
                 log.info("job cancelled", job_id=job_id, file=filename)
                 return
+            except LostAttempt:
+                log.info("job ownership changed", job_id=job_id)
+                return
+            except SourceUnavailable:
+                async with session_scope() as session:
+                    deferred = await session.execute(
+                        update(ProcessingJob)
+                        .where(*queue.attempt_conditions(job_id, active.attempt_id))
+                        .values(
+                            state=JobState.QUEUED,
+                            worker_id=None,
+                            attempt_id=None,
+                            attempts=ProcessingJob.attempts - 1,
+                            progress=0.0,
+                            stage_current=None,
+                            not_before=utcnow() + timedelta(minutes=2),
+                            error_message="Waiting for the recording source to settle or return",
+                        )
+                    )
+                    if deferred.rowcount and recording_id is not None:
+                        await session.execute(
+                            update(Recording)
+                            .where(
+                                Recording.id == recording_id,
+                                Recording.state == RecordingState.PROCESSING,
+                                queue.available_recording(),
+                            )
+                            .values(state=RecordingState.QUEUED)
+                        )
+                return
             except Exception as exc:
                 # An exception that escapes the run has to be recorded as an outcome, not
                 # allowed to unwind past `_finish`.
@@ -435,6 +536,9 @@ class WorkerPool:
             recording = await session.get(Recording, recording_id)
             if recording is None:
                 return None
+            if not await queue.source_available(recording):
+                raise SourceUnavailable
+            guard_publication(session, active, recording)
 
             active.stage = "thumbnail"
             report = RunReport(recording_id=recording_id)
@@ -463,6 +567,9 @@ class WorkerPool:
             recording = await session.get(Recording, recording_id)
             if recording is None:
                 return None
+            if not await queue.source_available(recording):
+                raise SourceUnavailable
+            guard_publication(session, active, recording)
 
             selected = stages or list(pending_stages(recording)) or None
 
@@ -492,7 +599,10 @@ class WorkerPool:
             # Metadata inspection can discover playable-but-damaged footage, while a
             # permanent stage failure identifies an unusable source. Apply the user's
             # policy only after the run has stopped reading the file.
+            previous_visibility = recording.ignored, recording.file_missing
             await apply_damaged_policy(session, recording)
+            if (recording.ignored, recording.file_missing) != previous_visibility:
+                session.info["damage_transition"] = True
 
             # Flush the recording's own outcome here, in the session that owns it. Left
             # dirty, it was flushed later by the first query of the bookkeeping below --
@@ -536,14 +646,10 @@ class WorkerPool:
             try:
                 completed_analysis_id: int | None = None
                 async with session_scope() as session:
+                    if not await queue.lock_attempt(session, job_id, active.attempt_id):
+                        log.info("job cancelled or reclaimed before outcome", job_id=job_id)
+                        return False
                     job = await session.get(ProcessingJob, job_id)
-                    if job is None:
-                        return False
-                    if job.state == JobState.CANCELLED:
-                        # Someone asked for this to stop. Writing the result now would
-                        # resurrect it -- as COMPLETED, or as QUEUED with a retry pending.
-                        log.info("job was cancelled; not recording its outcome", job_id=job_id)
-                        return False
                     if fail is not None:
                         await queue.fail(
                             session, job, fail, permanent=permanent, transient=transient
@@ -635,6 +741,7 @@ class WorkerPool:
                     state = await queue.heartbeat(
                         session,
                         active.job_id,
+                        attempt_id=active.attempt_id,
                         progress=active.progress,
                         stage=active.stage,
                         speed=active.speed_realtime,
@@ -645,7 +752,7 @@ class WorkerPool:
                         ),
                     )
                 consecutive_failures = 0
-                if state == JobState.CANCELLED and not active.cancelled:
+                if state != JobState.RUNNING and not active.cancelled:
                     active.cancelled = True
                     task = self._work.get(active.job_id)
                     if task is not None:

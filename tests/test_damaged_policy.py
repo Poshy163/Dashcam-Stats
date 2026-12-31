@@ -155,8 +155,9 @@ class TestRecordingVisibility:
         assert search["recordings"] == []
 
     async def test_blacklisted_failures_leave_queue_but_lock_failures_remain(
-        self, client, db_session
+        self, client, db_session, temp_dirs
     ):
+        (temp_dirs[1] / "locked.ts").write_bytes(b"x" * 1024)
         empty = await _recording(db_session, "empty.ts", state=RecordingState.INVALID)
         await apply_damaged_policy(db_session, empty, action="hide")
         locked = await _recording(db_session, "locked.ts", state=RecordingState.FAILED)

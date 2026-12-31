@@ -500,6 +500,9 @@ class TestTheThumbnailPassAgainstRealFootage:
         # Deliberately without a duration: this is what an unprobed recording looks like,
         # and the pass has to cope rather than probe for one.
         recording = await make_recording(db_session, front_clip.name, hours=1, thumbnail=None)
+        stat = (app_config.footage_dir / front_clip.name).stat()
+        recording.size_bytes = stat.st_size
+        recording.mtime_ns = stat.st_mtime_ns
         await db_session.commit()
         return recording
 
@@ -538,7 +541,9 @@ class TestTheThumbnailPassAgainstRealFootage:
             job = await queue.claim_next(session, "w1")
         assert job.kind is JobKind.THUMBNAIL
 
-        active = ActiveJob(job_id=job.id, recording_id=clip.id, filename=clip.filename)
+        active = ActiveJob(
+            job_id=job.id, recording_id=clip.id, filename=clip.filename, attempt_id=job.attempt_id
+        )
         report = await WorkerPool()._make_thumbnail(clip.id, active)
 
         assert report.ok and [s.name for s in report.stages] == ["thumbnail"]
@@ -548,7 +553,8 @@ class TestTheThumbnailPassAgainstRealFootage:
             assert stored.thumbnail_path
             assert resolve_media_path(stored.thumbnail_path).is_file()
             # The pass makes a picture and claims nothing else about the recording.
-            assert stored.state is RecordingState.QUEUED
+            # Published history remains accessible while the replacement waits.
+            assert stored.state is RecordingState.COMPLETED
             assert stored.processed_at is None or stored.processed_at == clip.processed_at
             assert stored.metadata_state is StageState.PENDING
 

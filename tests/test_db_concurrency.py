@@ -268,7 +268,9 @@ class TestJobDiagnosticsArePersisted:
             job = await queue.claim_next(session, "w1")
             assert job is not None
             job_id = job.id
-            await queue.heartbeat(session, job_id, decoder="vaapi", progress=0.5)
+            await queue.heartbeat(
+                session, job_id, attempt_id=job.attempt_id, decoder="vaapi", progress=0.5
+            )
 
         async with session_scope() as session:
             job = await session.get(ProcessingJob, job_id)

@@ -1,25 +1,16 @@
 import { useCallback, useMemo, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 
-import { api, type OBDSeriesSample } from '@/lib/api'
+import { api } from '@/lib/api'
+import { playbackSignals } from '@/lib/playbackTelemetry'
 import { formatClock, formatDateTime, formatDuration, formatSpeed } from '@/lib/format'
 import { buildPlayableTimeline, playbackAtTimestamp } from '@/lib/journeyPlayback'
 import { ErrorState } from '@/components/ui'
 import { RecordingVideo } from '@/components/RecordingVideo'
 import type { JourneyDetail, Recording } from '@/lib/types'
 
-function sampleAt(samples: OBDSeriesSample[], timestampMs: number): OBDSeriesSample | null {
-  let low = 0
-  let high = samples.length - 1
-  while (low <= high) {
-    const middle = (low + high) >> 1
-    if (Date.parse(samples[middle]!.t) <= timestampMs) low = middle + 1
-    else high = middle - 1
-  }
-  if (high < 0) return null
-  const sample = samples[high]!
-  // Do not hold a value through an OBD outage and make it look live.
-  return timestampMs - Date.parse(sample.t) <= 10_000 ? sample : null
+function lastReading(ageS: number | null) {
+  return ageS == null ? '—' : `— (last ${ageS.toFixed(1)}s ago)`
 }
 
 function roleName(recording: Recording): string {
@@ -56,8 +47,7 @@ export default function JourneyPlayer({ journey, driveId }: { journey: JourneyDe
   const [playbackError, setPlaybackError] = useState(false)
   const segment = timeline[clipIndex]
   const clip = segment?.recording
-  // Keep the exact samples needed for this clip and the 10-second lookback used by
-  // sampleAt. Fetching a whole multi-hour drive for each player wastes memory and time.
+  // A bounded lookback lets a valid observation carry across a clip boundary.
   const windowStart = segment ? new Date(segment.startedAtMs - 10_000).toISOString() : undefined
   const windowEnd = segment ? new Date(segment.startedAtMs + segment.durationS * 1000).toISOString() : undefined
 
@@ -68,8 +58,8 @@ export default function JourneyPlayer({ journey, driveId }: { journey: JourneyDe
     staleTime: 300_000,
   })
   const obd = useMemo(
-    () => sampleAt(series.data?.samples ?? [], absoluteTimestampMs),
-    [absoluteTimestampMs, series.data?.samples],
+    () => playbackSignals(series.data, absoluteTimestampMs),
+    [absoluteTimestampMs, series.data],
   )
 
   const seekFootage = useCallback((target: number, play = true) => {
@@ -106,6 +96,11 @@ export default function JourneyPlayer({ journey, driveId }: { journey: JourneyDe
   }
 
   if (!clip || !segment) return null
+  const updatePosition = (element: HTMLVideoElement) => {
+    const offset = Math.min(segment.durationS, element.currentTime)
+    setElapsed(Math.min(duration, segment.timelineStartS + offset))
+    setAbsoluteTimestampMs(segment.startedAtMs + offset * 1000)
+  }
 
   return (
     <section className="card overflow-hidden" aria-label="Journey footage">
@@ -145,14 +140,13 @@ export default function JourneyPlayer({ journey, driveId }: { journey: JourneyDe
             if (continuePlaying) void event.currentTarget.play().catch(() => undefined)
           }}
           onError={() => setPlaybackError(true)}
-          onTimeUpdate={(event) => {
-            const offset = Math.min(segment.durationS, event.currentTarget.currentTime)
-            setElapsed(Math.min(duration, segment.timelineStartS + offset))
-            setAbsoluteTimestampMs(segment.startedAtMs + offset * 1000)
-          }}
-          onEnded={() => {
+          onTimeUpdate={(event) => updatePosition(event.currentTarget)}
+          onPause={(event) => updatePosition(event.currentTarget)}
+          onSeeked={(event) => updatePosition(event.currentTarget)}
+          onEnded={(event) => {
             if (clipIndex < timeline.length - 1) seekFootage(segment.timelineEndS + 0.001)
             else {
+              updatePosition(event.currentTarget)
               setContinuePlaying(false)
               setElapsed(duration)
             }
@@ -162,13 +156,15 @@ export default function JourneyPlayer({ journey, driveId }: { journey: JourneyDe
           <span className="rounded-md bg-black/75 px-2 py-1 text-xs font-semibold text-white">{roleName(clip)}</span>
           <span className="rounded-md bg-black/75 px-2 py-1 text-xs tabular text-white">clip {clipIndex + 1} / {timeline.length}</span>
         </div>
-        {driveId && (
-          <div className="absolute bottom-14 right-3 min-w-36 rounded-xl border border-white/20 bg-black/80 p-3 text-white backdrop-blur-sm">
-            <div className="text-3xl font-bold tabular">{obd?.vehicleSpeedKmh != null ? formatSpeed(obd.vehicleSpeedKmh) : '—'}</div>
-            <div className="mt-1 flex gap-3 text-xs text-white/70">
-              <span>{series.isLoading ? 'Loading OBD…' : obd?.engineRpm != null ? `${Math.round(obd.engineRpm).toLocaleString()} rpm` : 'No live OBD sample'}</span>
-              {obd?.engineLoadPct != null && <span>{Math.round(obd.engineLoadPct)}% load</span>}
-            </div>
+        {driveId && !playbackError && !series.isError && (
+          <div className="pointer-events-none border border-white/20 bg-black/80 p-2 text-xs text-white sm:absolute sm:bottom-14 sm:right-3 sm:rounded-xl sm:p-3">
+            {series.isLoading ? 'Loading OBD…' : (
+              <>
+                <div className="font-bold tabular">{obd.speed.value != null ? <span className="text-2xl">{formatSpeed(obd.speed.value)}</span> : `Speed ${lastReading(obd.speed.ageS)}`}</div>
+                <div className="mt-1 text-white/80">{obd.rpm.value != null ? `${Math.round(obd.rpm.value).toLocaleString()} rpm` : `RPM ${lastReading(obd.rpm.ageS)}`}</div>
+                <div className="text-white/80">{obd.load.value != null ? `${Math.round(obd.load.value)}% load` : `Load ${lastReading(obd.load.ageS)}`}</div>
+              </>
+            )}
           </div>
         )}
       </div>

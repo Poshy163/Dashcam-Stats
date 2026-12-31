@@ -1,6 +1,7 @@
 """Ignored failed recordings can leave QUEUED rows which analysis will never claim."""
 
 import threading
+from datetime import timedelta
 
 from sqlalchemy import select
 
@@ -11,6 +12,48 @@ from app.hardware.ffmpeg import ProbeResult
 from app.media import hevc_archive as archive
 from app.media.hevc_codec import CodecReport
 from app.scanner.discovery import Scanner
+
+
+async def test_deferred_jobs_yield_until_runnable_but_running_jobs_always_preempt(db_session):
+    rec = Recording(
+        rel_path="clip.ts",
+        filename="clip.ts",
+        state=RecordingState.QUEUED,
+        size_bytes=10,
+        mtime_ns=5,
+        fingerprint_size_bytes=10,
+        fingerprint_mtime_ns=5,
+    )
+    db_session.add(rec)
+    await db_session.flush()
+    job = ProcessingJob(recording_id=rec.id, state=JobState.QUEUED)
+    db_session.add(job)
+
+    async def pending():
+        await db_session.flush()
+        return await db_session.scalar(archive._analysis_pending())
+
+    assert await pending()
+    for field, unavailable in (
+        ("file_missing", True),
+        ("state", RecordingState.DELETED),
+        ("state", RecordingState.SETTLING),
+        ("mtime_ns", 6),
+        ("size_bytes", 11),
+    ):
+        prior = getattr(rec, field)
+        setattr(rec, field, unavailable)
+        assert not await pending()
+        job.state = JobState.RUNNING
+        assert await pending()
+        job.state = JobState.QUEUED
+        setattr(rec, field, prior)
+    job.not_before = utcnow() + timedelta(minutes=2)
+    assert not await pending()
+    job.not_before = utcnow() - timedelta(seconds=1)
+    assert await pending()
+    job.recording_id = None
+    assert await pending()
 
 
 async def test_ignored_queued_jobs_do_not_starve_other_recordings(
@@ -59,9 +102,12 @@ async def test_ignored_queued_jobs_do_not_starve_other_recordings(
 
     # A pending job for the candidate itself still excludes that recording.
     ignored[0].ignored = True
-    own_job = ProcessingJob(recording_id=ready.id, state=JobState.QUEUED)
+    own_job = ProcessingJob(
+        recording_id=ready.id, state=JobState.QUEUED, not_before=utcnow() + timedelta(minutes=2)
+    )
     db_session.add(own_job)
     await db_session.commit()
+    assert not (await status())["analysis_active"]
     assert (await status())["eligible"] == 0
     assert not await archive.process_one(stop)
     own_job.state = JobState.COMPLETED

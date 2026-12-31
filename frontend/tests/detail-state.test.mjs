@@ -13,7 +13,7 @@ const directory = await mkdtemp(fileURLToPath(new URL('../node_modules/.detail-s
 after(() => rm(directory, { recursive: true, force: true }))
 await build({
   stdin: {
-    contents: `export { default as PlateDetail } from '@/pages/PlateDetail'; export { default as JourneyDetail } from '@/pages/JourneyDetail'; export { default as RecordingViewer } from '@/pages/RecordingViewer'; export { RecordingVideo } from '@/components/RecordingVideo'; export { default as RouteMap } from '@/components/RouteMap';`,
+    contents: `export { default as PlateDetail } from '@/pages/PlateDetail'; export { default as JourneyDetail } from '@/pages/JourneyDetail'; export { default as RecordingViewer } from '@/pages/RecordingViewer'; export { RecordingVideo } from '@/components/RecordingVideo'; export { default as RouteMap } from '@/components/RouteMap'; export { playbackSignals } from '@/lib/playbackTelemetry';`,
     resolveDir: fileURLToPath(new URL('..', import.meta.url)), loader: 'tsx',
   },
   outfile: path.join(directory, 'details.mjs'), bundle: true, format: 'esm', platform: 'node', jsx: 'automatic',
@@ -32,7 +32,7 @@ await build({
     },
   }],
 })
-const { PlateDetail, JourneyDetail, RecordingViewer, RecordingVideo, RouteMap } = await import(pathToFileURL(path.join(directory, 'details.mjs')).href)
+const { PlateDetail, JourneyDetail, RecordingViewer, RecordingVideo, RouteMap, playbackSignals } = await import(pathToFileURL(path.join(directory, 'details.mjs')).href)
 
 test('recording playback retries codec errors once and seeks back to the original position', async t => {
   let root, errors = 0, plays = 0
@@ -98,13 +98,14 @@ async function settle() {
 const plate = id => ({ id, display_text: `PLATE${id}`, best_confidence: 0.95, notes: `Saved notes for plate ${id}`, observation_count: 60, journey_count: 2, flagged: false, dismissed: false })
 const sighting = text => ({ id: 44, recording_id: 11, normalised_text: text, raw_text: text, captured_at: '2026-10-19T01:00:00Z', ocr_confidence: 0.9, detection_confidence: 0.9, t_offset_s: 0, lat: null, lon: null })
 
-async function mountDetail(t, { Component = PlateDetail, route = '/plates/:id', initial = '/plates/1', patchFails = false, correctionId = 2, correctionResponse, mergeResponse, observationsFor = () => [] } = {}) {
+async function mountDetail(t, { Component = PlateDetail, route = '/plates/:id', initial = '/plates/1', patchFails = false, correctionId = 2, correctionResponse, mergeResponse, observationsFor = () => [], respond, video } = {}) {
   const requests = []
   const oldFetch = globalThis.fetch
   globalThis.fetch = async (url, init) => {
     const request = new URL(url, 'http://localhost')
     requests.push({ url: request, init })
     if (request.pathname === '/api/settings/display') return new Response('{}')
+    if (respond) return respond(request.pathname, init)
     const match = request.pathname.match(/^\/api\/plates\/(\d+)(?:\/(observations|correct|merge))?$/)
     assert.ok(match, `Unexpected request: ${url}`)
     if (match[2] === 'observations') return new Response(JSON.stringify({ items: await observationsFor(Number(match[1])), page: Number(request.searchParams.get('page') ?? 1), pages: 3, total: 60, page_size: 25 }))
@@ -124,11 +125,11 @@ async function mountDetail(t, { Component = PlateDetail, route = '/plates/:id', 
   await act(async () => {
     root = create(React.createElement(QueryClientProvider, { client }, React.createElement(MemoryRouter, { initialEntries: [initial] },
       React.createElement(Observer), React.createElement(Routes, null, React.createElement(Route, { path: route, element: React.createElement(Component) })),
-    )))
+    )), { createNodeMock: element => element.type === 'video' ? video : null })
   })
   await settle()
   return {
-    root, requests,
+    root, requests, client,
     get pathname() { return location.pathname },
     input: label => root.root.findByProps({ 'aria-label': label }),
     button: label => root.root.findAllByType('button').find(button => button.children.join('') === label),
@@ -138,6 +139,115 @@ async function mountDetail(t, { Component = PlateDetail, route = '/plates/:id', 
     async click(label) { await act(async () => this.button(label).props.onClick()); await settle() },
   }
 }
+
+const clip = { id: 1, filename: 'front.ts', started_at: '2026-09-30T00:00:00Z', duration_s: 60, state: 'completed',
+  protected: false, warnings: [], size_bytes: 12345, detection_state: 'done', telemetry_state: 'done', plate_state: 'done' }
+const point = { t_offset_s: 12, speed_kmh: 92, has_fix: false, quality: {} }
+
+async function mountRecording(t, respond) {
+  const previous = globalThis.window
+  globalThis.window = { addEventListener() {}, removeEventListener() {} }
+  const video = { currentTime: 0, duration: 60, error: { code: 2 } }
+  const view = await mountDetail(t, { Component: RecordingViewer, initial: '/recordings/1', route: '/recordings/:id', video,
+    respond: (url, init) => {
+      if (url.endsWith('/telemetry')) return Response.json([point])
+      if (url.endsWith('/neighbours')) return Response.json({})
+      if (url.endsWith('/detections') || url.endsWith('/plates')) return Response.json([])
+      return respond(url, init)
+    },
+  })
+  t.after(() => { globalThis.window = previous })
+  return { ...view, video, snapshot: () => JSON.stringify(view.root.toJSON()) }
+}
+
+test('history-only clip retains timeline and data export without exposing unavailable footage actions', async t => {
+  const view = await mountRecording(t, () => Response.json({ ...clip, state: 'deleted', file_missing: true }))
+  assert.equal(view.root.root.findAllByType('video').length, 0)
+  assert.ok(view.button('Reprocess').props.disabled)
+  assert.ok(!view.button('Protect clip'))
+  assert.match(view.snapshot(), /History only/)
+  assert.match(view.snapshot(), /export\.json/)
+  assert.doesNotMatch(view.snapshot(), /export\.mp4|Inspect this frame|92 km/)
+  await act(async () => view.root.root.findByType('input').props.onChange({ target: { value: '12' } }))
+  assert.match(view.snapshot(), /92 km/)
+})
+
+test('an earlier read cannot overwrite a confirmed protection update and a failed write never claims success', async t => {
+  let delay, fail = true
+  const view = await mountRecording(t, (url, init) => {
+    if (init.method === 'PATCH') return fail ? Response.json({ detail: 'Write failed' }, { status: 500 })
+      : Response.json({ ...clip, protected: true })
+    return delay ?? Response.json(clip)
+  })
+  await view.click('Protect clip')
+  assert.match(view.snapshot(), /Write failed/)
+  assert.ok(view.button('Protect clip'))
+  fail = false
+  let resolve
+  delay = new Promise(done => { resolve = done })
+  const read = view.client.refetchQueries({ queryKey: ['recording', 1] })
+  await view.click('Protect clip')
+  resolve(Response.json(clip))
+  await read
+  await settle()
+  assert.equal(view.client.getQueryData(['recording', 1]).protected, true)
+  assert.ok(view.button('Protected'))
+})
+
+test('playback uses the real export position and expires a lone observation on rapid seek, pause and end', async t => {
+  const view = await mountRecording(t, () => Response.json(clip))
+  const media = () => view.root.root.findByType('video').props
+  const event = { currentTarget: view.video }
+  assert.match(view.snapshot(), /No telemetry yet/)
+  view.video.currentTime = 12
+  await act(async () => media().onSeeked(event))
+  assert.match(view.snapshot(), /92 km/)
+  view.video.currentTime = 55
+  const link = {}
+  view.root.root.findAllByType('a').find(node => node.props.href?.includes('export.mp4')).props.onClick({ currentTarget: link })
+  assert.match(link.href, /start=30&end=60/)
+  await act(async () => media().onPause(event))
+  assert.match(view.snapshot(), /last sample 43.0s ago/)
+  assert.doesNotMatch(view.snapshot(), /92 km/)
+  view.video.currentTime = 60
+  await act(async () => media().onEnded(event))
+  assert.match(view.snapshot(), /last sample 48.0s ago/)
+  await act(async () => media().onError(event))
+  assert.match(view.snapshot(), /Could not play this recording/)
+  assert.doesNotMatch(view.snapshot(), /export\.mp4/)
+})
+
+test('journey reprocessing keeps the history and reports skipped members and manual pauses', async t => {
+  const history = { ...clip, id: 2, file_missing: true }
+  const data = { ...clip, recordings: [clip, history], route: [], recording_count: 2 }
+  const view = await mountDetail(t, { Component: JourneyDetail, route: '/journeys/:id', initial: '/journeys/1',
+    respond: url => Response.json(url.endsWith('/reprocess') ? { queued: 1, skipped: 1, paused: true } :
+      url.includes('/obd/') ? {} : data) })
+  await view.click('Reprocess available clips')
+  assert.match(JSON.stringify(view.root.toJSON()), /Queued .*1.*Skipped .*1.*Queue paused/)
+  assert.equal(view.pathname, '/journeys/1')
+  await act(async () => view.client.setQueryData(['journey', 1], current => ({ ...current, recordings: [current.recordings[1]] })))
+  await settle()
+  assert.equal(view.button('Reprocess available clips').props.disabled, true)
+})
+
+test('OBD overlays resolve individual response ages and reject stale, missing and timed-out signals', () => {
+  const at = Date.parse(clip.started_at)
+  const row = { t: new Date(at + 2000).toISOString(), ecuDataStatus: 'live', vehicleSpeedKmh: 0, engineRpm: 1300,
+    engineLoadPct: 40, quality: { transport: 'ok', pidResponseAgeMs: { '0D': 1000, '0C': 0, '04': 250 } } }
+  const series = { drive: { gapAnalysis: { pollPlanVersion: 8 } }, samples: [row],
+    signalMetadata: [{ name: 'vehicle_speed', pid: '0D', expectedCadenceS: 1 }] }
+  const read = (ms, extra = []) => playbackSignals({ ...series, samples: [row, ...extra] }, at + ms)
+  assert.equal(read(999).speed.value, null)
+  assert.equal(read(1000).speed.value, 0)
+  assert.equal(read(1750).load.value, 40)
+  assert.equal(read(1750).rpm.value, null)
+  assert.equal(read(2000).rpm.value, 1300)
+  assert.deepEqual(read(3000).speed, { value: null, ageS: 2 })
+  for (const bad of [{ ecuDataStatus: 'last_known' }, { quality: { transport: 'timeout' } }, { quality: { missingPids: [13] } }]) {
+    assert.equal(read(2400, [{ ...row, t: new Date(at + 2200).toISOString(), ...bad }]).speed.value, null)
+  }
+})
 
 test('switching plates clears the previous editor, mutation state and page before the new sightings request', async t => {
   const view = await mountDetail(t, { patchFails: true })

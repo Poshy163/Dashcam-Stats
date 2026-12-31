@@ -80,13 +80,20 @@ def _analysis_jobs():
 
 
 def _analysis_pending():
-    # Ignored recordings can retain queued retries that claim_next will never
-    # take. They must not stall unrelated clips. A running job still owns its
-    # resources even if the recording was hidden after the claim.
+    # Every running attempt owns resources, even after its source disappears.
+    # Waiting work preempts unrelated conversions as soon as it becomes runnable.
+    # _safe_row still reserves the job's own recording throughout any deferral.
+    source_ready = exists().where(
+        Recording.id == ProcessingJob.recording_id, queue.available_recording()
+    )
+    ready = and_(
+        ProcessingJob.not_before.is_(None) | (ProcessingJob.not_before <= utcnow()),
+        ProcessingJob.recording_id.is_(None) | source_ready,
+    )
     return select(
         exists().where(
             _analysis_jobs(),
-            (ProcessingJob.state == JobState.RUNNING) | queue.visible_job(),
+            (ProcessingJob.state == JobState.RUNNING) | ready,
         )
     )
 

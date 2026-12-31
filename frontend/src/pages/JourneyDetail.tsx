@@ -7,7 +7,7 @@ import JourneyPlayer from '@/components/JourneyPlayer'
 import Spinner from '@/components/Spinner'
 import { DerivedHint, EmptyState, ErrorState, PageHeader, StatTile, StateBadge } from '@/components/ui'
 import { api } from '@/lib/api'
-import { availableFootageDurations } from '@/lib/journeyPlayback'
+import { availableFootageDurations, historyOnly } from '@/lib/journeyPlayback'
 import { rowIdFilter } from '@/lib/listFilters'
 import { formatFuelEconomy } from '@/lib/obdFuelEconomy'
 import { useMapSettings } from '@/lib/useMapSettings'
@@ -22,8 +22,8 @@ import {
 
 const REPROCESS_OPTIONS = [
   ['everything', 'Everything'],
-  ['metadata', 'Metadata only'],
-  ['telemetry', 'Telemetry only'],
+  ['metadata', 'From metadata'],
+  ['telemetry', 'From telemetry'],
   ['detection', 'Object detection'],
   ['plates', 'Licence plate detection'],
 ] as const
@@ -60,7 +60,7 @@ function JourneyDetailContent({ journeyId }: { journeyId: number }) {
       // The counts as well as the list. Without this the Queue page we are about to
       // navigate to shows the pre-request figures until its next poll.
       client.invalidateQueries({ queryKey: ['queue-stats'] })
-      navigate('/queue')
+      void client.invalidateQueries({ queryKey: ['journey', journeyId] })
     },
   })
 
@@ -88,6 +88,7 @@ function JourneyDetailContent({ journeyId }: { journeyId: number }) {
   if (!query.data) return null
 
   const journey = query.data
+  const available = journey.recordings.filter(r => !historyOnly(r) && r.state !== 'settling').length
   const footageDurations = availableFootageDurations(journey.recordings)
   const footageSummary = Object.entries(footageDurations)
     .sort(([left], [right]) => CAMERA_ORDER.indexOf(left) - CAMERA_ORDER.indexOf(right))
@@ -107,19 +108,28 @@ function JourneyDetailContent({ journeyId }: { journeyId: number }) {
         subtitle={`${formatTime(journey.startedAt)} → ${formatTime(journey.endedAt)} · Footage available: ${footageSummary || 'none'}`}
         actions={
           <>
-            <select aria-label="Journey analysis stages" className="input w-auto" value={stage} onChange={(e) => setStage(e.target.value)}>
+            <select aria-label="Journey analysis stages" disabled={!available || reprocess.isPending} className="input w-auto" value={stage} onChange={(e) => setStage(e.target.value)}>
               {REPROCESS_OPTIONS.map(([value, label]) => (
                 <option key={value} value={value}>{label}</option>
               ))}
             </select>
-            <button className="btn" onClick={() => reprocess.mutate()} disabled={reprocess.isPending}>
-              Reprocess journey
+            <button className="btn" onClick={() => reprocess.mutate()} disabled={!available || reprocess.isPending}>
+              {reprocess.isPending ? 'Queueing…' : 'Reprocess available clips'}
             </button>
           </>
         }
       />
 
       {reprocess.isError && <ErrorState title="Could not reprocess this journey" error={reprocess.error} />}
+      {available < journey.recordings.length && (
+        <p className="hint">{available.toLocaleString()} of {journey.recordings.length.toLocaleString()} clips available to reprocess. History and unfinished files are skipped.</p>
+      )}
+      {reprocess.data && (
+        <p className="text-sm" role="status">
+          Queued {reprocess.data.queued.toLocaleString()} · Skipped {reprocess.data.skipped?.toLocaleString() ?? 'unknown'}
+          {reprocess.data.paused && ' · Queue paused'} · <Link className="underline" to="/queue">View queue</Link>
+        </p>
+      )}
       {obd.isError && <ErrorState title="Could not find matching engine telemetry" error={obd.error} retry={() => void obd.refetch()} />}
 
       {journey.motionJson && journey.motionJson.status !== 'moving' && (
@@ -291,6 +301,7 @@ function JourneyDetailContent({ journeyId }: { journeyId: number }) {
               <span className="tabular text-xs text-content-muted">{formatDateTime(recording.startedAt)}</span>
               <span className="tabular text-xs text-content-muted">{formatDuration(recording.durationS)}</span>
               <span className="tabular text-xs text-content-muted">{recording.plateCount} plates</span>
+              {historyOnly(recording) && <span className="text-xs text-state-warn">History only</span>}
               <StateBadge state={recording.state} />
             </Link>
           ))}

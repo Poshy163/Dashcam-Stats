@@ -13,6 +13,8 @@ import {
 } from '@/components/ui'
 import { api, mediaUrl } from '@/lib/api'
 import { clipWindow } from '@/lib/clipWindow'
+import { historyOnly } from '@/lib/journeyPlayback'
+import { recordingTelemetry } from '@/lib/playbackTelemetry'
 import { cn } from '@/lib/cn'
 import {
   formatBytes,
@@ -22,13 +24,13 @@ import {
   formatDuration,
   formatSpeed,
 } from '@/lib/format'
-import type { RecordingNeighbour, StageState, TelemetryPoint } from '@/lib/types'
+import type { RecordingNeighbour, StageState } from '@/lib/types'
 import { rowIdFilter } from '@/lib/listFilters'
 
 const REPROCESS_OPTIONS = [
   ['everything', 'Everything'],
-  ['metadata', 'Metadata only'],
-  ['telemetry', 'Telemetry only'],
+  ['metadata', 'From metadata'],
+  ['telemetry', 'From telemetry'],
   ['detection', 'Object detection'],
   ['plates', 'Licence plate detection'],
 ] as const
@@ -36,9 +38,10 @@ const REPROCESS_OPTIONS = [
 const EXPORT_CLIP_SECONDS = 30
 const SEEK_STEP_SECONDS = 5
 
-function isTypingTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false
-  return target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)
+function isInteractiveTarget(target: EventTarget | null): boolean {
+  return target instanceof Element && !!target.closest(
+    'input, textarea, select, button, a, video, summary, [contenteditable], [role="button"], [role="slider"]',
+  )
 }
 
 function NeighbourLink({ neighbour, direction, loading }: { neighbour: RecordingNeighbour | null | undefined; direction: 'previous' | 'next'; loading: boolean }) {
@@ -69,28 +72,6 @@ const CLASS_COLOUR: Record<string, string> = {
   motorcycle: 'bg-state-ok text-slate-950',
   bicycle: 'bg-state-ok text-slate-950',
   person: 'bg-state-error text-white',
-}
-
-/** Latest telemetry sample at or before `t`. Binary search: this runs on every player tick.
- *
- * The overlay is piecewise constant for a second. Choosing the mathematically nearest row
- * switches to the next row half a second early, so the telemetry card can say 09:42:57
- * while the pixels in the player still plainly say 09:42:56.
- */
-function findPoint(points: TelemetryPoint[], t: number): TelemetryPoint | null {
-  if (points.length === 0) return null
-  let low = 0
-  let high = points.length - 1
-  while (low <= high) {
-    const mid = (low + high) >> 1
-    const point = points[mid]!
-    if (point.tOffsetS <= t) {
-      low = mid + 1
-    } else {
-      high = mid - 1
-    }
-  }
-  return high >= 0 ? points[high]! : points[0]!
 }
 
 /**
@@ -341,6 +322,8 @@ function RecordingViewerContent({ recordingId }: { recordingId: number }) {
   const client = useQueryClient()
   const videoRef = useRef<HTMLVideoElement>(null)
   const [currentTime, setCurrentTime] = useState(0)
+  const [playbackFailed, setPlaybackFailed] = useState(false)
+  const lastUpdate = useRef(0)
   const [stage, setStage] = useState<string>('everything')
 
   // `?debug=1` opens the overlay reader and scrolls to it; `&t=` picks the frame. That
@@ -389,12 +372,23 @@ function RecordingViewerContent({ recordingId }: { recordingId: number }) {
   const updateEvent = useMutation({
     mutationFn: (patch: { protected?: boolean; eventType?: string | null }) =>
       api.recordings.updateEvent(recordingId, patch),
-    onSuccess: (updated) => client.setQueryData(['recording', recordingId], updated),
+    onSuccess: async (updated) => {
+      const key = ['recording', recordingId]
+      // A background read can have started before the protection write committed.
+      await client.cancelQueries({ queryKey: key, exact: true })
+      client.setQueryData(key, updated)
+      for (const root of ['recordings', 'journey', 'search', 'retention']) {
+        void client.invalidateQueries({ queryKey: [root] })
+      }
+    },
   })
 
   const seek = useCallback((t: number) => {
     const video = videoRef.current
-    if (!video) return
+    if (!video) {
+      setCurrentTime(Math.max(0, t))
+      return
+    }
     video.currentTime = Math.max(0, t)
     void video.play().catch(() => undefined)
   }, [])
@@ -402,29 +396,22 @@ function RecordingViewerContent({ recordingId }: { recordingId: number }) {
   // Deep links from plate sightings and journey maps carry ?t=<seconds>.
   const requestedTime = Number(params.get('t') ?? NaN)
   useEffect(() => {
-    if (Number.isFinite(requestedTime) && videoRef.current) {
-      videoRef.current.currentTime = requestedTime
+    if (Number.isFinite(requestedTime)) {
+      if (videoRef.current) videoRef.current.currentTime = Math.max(0, requestedTime)
+      else setCurrentTime(Math.max(0, requestedTime))
     }
   }, [requestedTime, recording.data?.id])
 
-  // The browser fires timeupdate several times a second; throttling keeps React from
-  // re-rendering the whole panel on every frame.
-  useEffect(() => {
-    const video = videoRef.current
-    if (!video) return
-    let last = 0
-    const onTime = () => {
-      const now = performance.now()
-      if (now - last < 250) return
-      last = now
-      setCurrentTime(video.currentTime)
-    }
-    video.addEventListener('timeupdate', onTime)
-    return () => video.removeEventListener('timeupdate', onTime)
-  }, [recording.data?.id])
+  // Throttle routine playback only. A seek, pause or end must always be exact.
+  const updateTime = (video: HTMLVideoElement, final = false) => {
+    const now = performance.now()
+    if (!final && now - lastUpdate.current < 250) return
+    lastUpdate.current = now
+    setCurrentTime(video.currentTime)
+  }
 
-  const point = useMemo(
-    () => findPoint(telemetry.data ?? [], currentTime),
+  const { point, ageS } = useMemo(
+    () => recordingTelemetry(telemetry.data ?? [], currentTime),
     [telemetry.data, currentTime],
   )
 
@@ -435,7 +422,7 @@ function RecordingViewerContent({ recordingId }: { recordingId: number }) {
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return
-      if (isTypingTarget(event.target)) return
+      if (isInteractiveTarget(event.target)) return
       const video = videoRef.current
       switch (event.key) {
         case 'ArrowLeft':
@@ -473,9 +460,14 @@ function RecordingViewerContent({ recordingId }: { recordingId: number }) {
   if (!recording.data) return null
 
   const r = recording.data
+  const history = historyOnly(r)
+  const unavailable = history || r.state === 'settling'
   const duration = r.durationS ?? 0
   const tracks = detections.data ?? []
-  const exportWindow = clipWindow(currentTime, EXPORT_CLIP_SECONDS, r.durationS)
+  const exportUrl = (time: number) => {
+    const range = clipWindow(time, EXPORT_CLIP_SECONDS, r.durationS)
+    return api.recordings.exportClipUrl(r.id, range.start, range.end)
+  }
 
   return (
     <div className="space-y-4">
@@ -496,27 +488,29 @@ function RecordingViewerContent({ recordingId }: { recordingId: number }) {
         }
         actions={
           <>
-            <button
+            {!history && <button
               className={cn('btn', r.protected && 'btn-primary')}
+              aria-pressed={r.protected}
               onClick={() => updateEvent.mutate({ protected: !r.protected })}
               disabled={updateEvent.isPending}
             >
               {r.protected ? 'Protected' : 'Protect clip'}
-            </button>
-            <a
+            </button>}
+            {!history && !playbackFailed && <a
               className="btn"
-              href={api.recordings.exportClipUrl(r.id, exportWindow.start, exportWindow.end)}
+              href={exportUrl(currentTime)}
+              onClick={event => { event.currentTarget.href = exportUrl(videoRef.current?.currentTime ?? currentTime) }}
               title="Download 30 seconds around the current playback position"
             >
               Export 30s
-            </a>
+            </a>}
             <a className="btn" href={api.recordings.exportMetadataUrl(r.id)}>GPS + plate data</a>
-            <select aria-label="Recording analysis stages" className="input w-auto" value={stage} onChange={(e) => setStage(e.target.value)}>
+            <select disabled={unavailable || reprocess.isPending} aria-label="Recording analysis stages" className="input w-auto" value={stage} onChange={(e) => setStage(e.target.value)}>
               {REPROCESS_OPTIONS.map(([value, label]) => (
                 <option key={value} value={value}>{label}</option>
               ))}
             </select>
-            <button className="btn" onClick={() => reprocess.mutate()} disabled={reprocess.isPending}>
+            <button className="btn" onClick={() => reprocess.mutate()} disabled={unavailable || reprocess.isPending}>
               Reprocess
             </button>
           </>
@@ -530,8 +524,8 @@ function RecordingViewerContent({ recordingId }: { recordingId: number }) {
         <div className="card flex items-center gap-3 border-state-warn/40 p-3 text-sm">
           <span className="font-medium text-state-warn">Event detected:</span>
           <span>{r.eventType.replaceAll('_', ' ')}</span>
-          {!r.protected && (
-            <button className="btn ml-auto text-xs" onClick={() => updateEvent.mutate({ protected: true })}>
+          {!history && !r.protected && (
+            <button className="btn ml-auto text-xs" disabled={updateEvent.isPending} onClick={() => updateEvent.mutate({ protected: true })}>
               Keep permanently
             </button>
           )}
@@ -572,9 +566,17 @@ function RecordingViewerContent({ recordingId }: { recordingId: number }) {
             </span>
             <NeighbourLink neighbour={neighbours.data?.next} direction="next" loading={neighbours.isPending} />
           </nav>
-          {r.fileMissing ? (
-            <div className="card flex aspect-video items-center justify-center text-sm text-content-muted">
-              This recording is no longer on disk.
+          {neighbours.isError && <ErrorState title="Could not load adjacent clips" error={neighbours.error} retry={() => void neighbours.refetch()} />}
+          {history ? (
+            <div className="card space-y-2 p-4 text-sm">
+              <h2 className="font-semibold">History only</h2>
+              <p>{r.fileMissing ? 'This recording is no longer on disk.' : 'This recording is unavailable.'} You can still review saved analysis and export its data.</p>
+              {duration > 0 && (
+                <label className="block">Review saved timeline · {formatClock(currentTime)}
+                  <input type="range" className="block w-full" min={0} max={duration} step={0.1}
+                    value={currentTime} onChange={event => setCurrentTime(Number(event.target.value))} />
+                </label>
+              )}
             </div>
           ) : (
             <RecordingVideo
@@ -586,7 +588,17 @@ function RecordingViewerContent({ recordingId }: { recordingId: number }) {
               controls
               preload="metadata"
               playsInline
+              onTimeUpdate={event => updateTime(event.currentTarget)}
+              onPause={event => updateTime(event.currentTarget, true)}
+              onSeeked={event => updateTime(event.currentTarget, true)}
+              onEnded={event => updateTime(event.currentTarget, true)}
+              onLoadedMetadata={() => setPlaybackFailed(false)}
+              onError={() => setPlaybackFailed(true)}
             />
+          )}
+          {playbackFailed && !history && (
+            <ErrorState title="Could not play this recording" error={new Error('The video could not be loaded or decoded.')}
+              retry={() => videoRef.current?.load()} />
           )}
 
           <section className="card p-3">
@@ -677,6 +689,7 @@ function RecordingViewerContent({ recordingId }: { recordingId: number }) {
               <ErrorState title="Could not load telemetry" error={telemetry.error} retry={() => void telemetry.refetch()} />
             ) : telemetry.data && telemetry.data.length > 0 ? (
               <div className="space-y-3">
+                {!point && <p className="hint">{ageS == null ? 'No telemetry yet at this position.' : `Telemetry gap · last sample ${ageS.toFixed(1)}s ago.`}</p>}
                 <div className="rounded-xl border border-accent/40 bg-surface-sunken/80 p-3 flex items-center justify-between shadow-inner">
                   <div>
                     <span className="font-mono text-2xs uppercase tracking-wider text-content-muted">Vehicle Speed</span>
@@ -764,12 +777,12 @@ function RecordingViewerContent({ recordingId }: { recordingId: number }) {
             )}
           </section>
 
-          <OsdDebugPanel
+          {!history && <OsdDebugPanel
             recordingId={r.id}
             time={currentTime}
             autoOpen={wantsDebug}
             openAt={debugAt}
-          />
+          />}
 
           <section className="card p-3">
             <h2 className="mb-2 text-sm font-semibold">Details</h2>
