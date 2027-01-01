@@ -22,10 +22,13 @@ import time
 from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import event
 from sqlalchemy.engine import Engine
+from sqlalchemy.orm import Session
+from sqlalchemy.pool import Pool
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -47,6 +50,12 @@ UNMATCHED = "(unmatched)"
 # Only fixed names are accepted. These also go into the worker heartbeat.
 _DURATIONS = (
     "sqlite_writer",
+    "footage_walk",
+    "scan_full",
+    "scan_targeted",
+    "scan_maintenance",
+    "archive_batch",
+    "archive_retry",
     "radio_checkpoint",
     "commit_queue_wait",
     "publish_batch",
@@ -87,6 +96,18 @@ class DurationStats:
 class _RequestTiming:
     db_s: float = 0.0
     queries: int = 0
+    before_checkout: float | None = None
+    checkout_s: float = 0.0
+    stream_fetch_s: float = 0.0
+    shape_s: float = 0.0
+    first_byte_s: float | None = None
+    send_s: float = 0.0
+
+
+SLOW_REQUEST_S = 1.0
+_STAGE_NAMES = frozenset(
+    {"scan_full", "scan_targeted", "scan_maintenance", "archive_batch", "archive_retry"}
+)
 
 
 _current: contextvars.ContextVar[_RequestTiming | None] = contextvars.ContextVar(
@@ -149,6 +170,8 @@ class Metrics:
 
     def reset(self) -> None:
         self.started_at = time.time()
+        self.slow: deque[dict] = deque(maxlen=64)
+        self.active: dict[str, int] = {}
         self.routes: dict[tuple[str, str], RouteStats] = {}
         self.lag: deque[float] = deque(maxlen=LAG_SAMPLES)
         self.lag_max_s = 0.0
@@ -168,6 +191,30 @@ class Metrics:
         if stats is None:
             stats = self.routes[(method, route)] = RouteStats()
         stats.add(elapsed_s, timing, status)
+        if elapsed_s >= SLOW_REQUEST_S:
+            # Bounded and template-only. Never retain URLs, IDs, bind values,
+            # credentials or payloads. Checkout includes any connection setup.
+            self.slow.appendleft(
+                {
+                    "ended_at": datetime.now(UTC).isoformat(),
+                    "route": route,
+                    "method": method
+                    if method in {"GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"}
+                    else "OTHER",
+                    "status": status,
+                    "total_ms": _ms(elapsed_s),
+                    "first_byte_ms": _ms(timing.first_byte_s)
+                    if timing.first_byte_s is not None
+                    else None,
+                    "checkout_ms": _ms(timing.checkout_s),
+                    "sql_ms": _ms(timing.db_s),
+                    "queries": timing.queries,
+                    "stream_fetch_ms": _ms(timing.stream_fetch_s),
+                    "sample_format_ms": _ms(timing.shape_s),
+                    "send_ms": _ms(timing.send_s),
+                    "worker_stages_at_end": _worker_stages(),
+                }
+            )
 
     def record_lag(self, lag_s: float) -> None:
         lag_s = max(0.0, lag_s)
@@ -207,6 +254,8 @@ class Metrics:
             "since": self.started_at,
             "uptime_s": round(time.time() - self.started_at, 1),
             "routes": routes,
+            "slow_requests": list(self.slow),
+            "active_stages": sorted(self.active),
             # Two windows, named, because they answer different questions: is the loop
             # stalling *now* (the last ten minutes of samples), and has it ever stalled
             # since start. One unlabelled block mixing them made an overnight worst case
@@ -252,10 +301,59 @@ def get_metrics() -> Metrics:
 @contextmanager
 def timed_operation(name: str):
     started = time.perf_counter()
+    if name in _STAGE_NAMES:
+        _metrics.active[name] = _metrics.active.get(name, 0) + 1
     try:
         yield
     finally:
+        if name in _STAGE_NAMES:
+            count = _metrics.active.get(name, 0)
+            if count <= 1:
+                _metrics.active.pop(name, None)
+            else:
+                _metrics.active[name] = count - 1
         _metrics.record_duration(name, time.perf_counter() - started)
+
+
+def _worker_stages() -> list[str] | None:
+    """Read only the last reported, fixed workload labels on a slow request."""
+    from app.core import roles
+    from app.workers.remote import heartbeat
+
+    if roles.runs_analysis():
+        return sorted(_metrics.active)
+    try:
+        stages = (heartbeat() or {}).get("metrics", {}).get("active_stages")
+        return sorted(_STAGE_NAMES.intersection(stages)) if isinstance(stages, list) else None
+    except (OSError, TypeError, ValueError, AttributeError):
+        return None
+
+
+async def timed_stream(rows):
+    """Server-side cursors fetch after execute. Exclude work done by the consumer."""
+    timing = _current.get()
+    iterator = aiter(rows)
+    while True:
+        start = time.perf_counter()
+        try:
+            row = await anext(iterator)
+        except StopAsyncIteration:
+            break
+        finally:
+            if timing is not None:
+                timing.stream_fetch_s += time.perf_counter() - start
+        yield row
+
+
+@contextmanager
+def timed_sample_format():
+    timing = _current.get()
+    start = time.perf_counter()
+    try:
+        yield
+    finally:
+        if timing is not None:
+            timing.shape_s += time.perf_counter() - start
 
 
 # ------------------------------------------------------------------------------------
@@ -263,8 +361,22 @@ def timed_operation(name: str):
 # ------------------------------------------------------------------------------------
 
 
+def _before_orm_execute(state) -> None:
+    timing = _current.get()
+    if timing is not None:
+        timing.before_checkout = time.perf_counter()
+
+
+def _pool_checkout(connection, record, proxy) -> None:
+    timing = _current.get()
+    if timing is not None and timing.before_checkout is not None:
+        timing.checkout_s += time.perf_counter() - timing.before_checkout
+        timing.before_checkout = None
+
+
 def _before_cursor_execute(conn, cursor, statement, parameters, context, executemany) -> None:
     if context is not None and _current.get() is not None:
+        _current.get().before_checkout = None
         context._dashcam_started = time.perf_counter()
 
 
@@ -284,6 +396,8 @@ def _after_cursor_execute(conn, cursor, statement, parameters, context, executem
 def install_sql_timing() -> None:
     """Attribute SQL time to the request that issued it. Idempotent."""
     if not event.contains(Engine, "before_cursor_execute", _before_cursor_execute):
+        event.listen(Session, "do_orm_execute", _before_orm_execute)
+        event.listen(Pool, "checkout", _pool_checkout)
         event.listen(Engine, "before_cursor_execute", _before_cursor_execute)
         event.listen(Engine, "after_cursor_execute", _after_cursor_execute)
 
@@ -328,12 +442,17 @@ class RequestTimingMiddleware:
             if message["type"] == "http.response.start":
                 status = int(message["status"])
                 elapsed = time.perf_counter() - started
+                timing.first_byte_s = elapsed
                 MutableHeaders(scope=message).append(
                     "Server-Timing",
                     f"app;dur={elapsed * 1000:.1f}, "
                     f'db;dur={timing.db_s * 1000:.1f};desc="{timing.queries} queries"',
                 )
-            await send(message)
+            before = time.perf_counter()
+            try:
+                await send(message)
+            finally:
+                timing.send_s += time.perf_counter() - before
 
         try:
             await self.app(scope, receive, send_with_timing)

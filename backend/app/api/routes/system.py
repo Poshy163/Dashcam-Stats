@@ -70,7 +70,9 @@ from app.db.backup import (
     RestoreTooLarge,
     RestoreUpload,
     RestoreValidationUnavailable,
-    create_backup,
+    create_download,
+    download_snapshot,
+    recent_downloads,
 )
 from app.db.models import (
     JobState,
@@ -1237,28 +1239,48 @@ async def system_database(session: SessionDep):
         "row_counts": counts,
         "restore_max_bytes": config.restore_max_bytes,
         "local_backups": await asyncio.to_thread(local_backup_inventory),
+        "downloads": await asyncio.to_thread(recent_downloads),
     }
 
 
-@router.get("/system/database/backup", response_model=None)
-async def download_database_backup():
+@router.post("/system/database/backup")
+async def prepare_database_backup():
     if get_config().database_url:
         raise HTTPException(
             status.HTTP_409_CONFLICT, "Backups require the built-in SQLite database"
         )
     try:
-        path = await asyncio.to_thread(create_backup)
+        return await create_download()
     except (FileNotFoundError, ValueError) as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from None
     except OSError:
         raise HTTPException(
             507, "The backup could not be stored; check free disk space and permissions"
         ) from None
+
+
+@router.head("/system/database/backup/{snapshot_id}", response_model=None)
+@router.get("/system/database/backup/{snapshot_id}", response_model=None)
+async def download_database_backup(snapshot_id: str):
+    """Use Starlette's range and If-Range handling on a stable export."""
+    if get_config().database_url:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "Backups require the built-in SQLite database"
+        )
+    try:
+        path, info, metadata = await asyncio.to_thread(download_snapshot, snapshot_id)
+    except (OSError, ValueError, OverflowError):
+        raise HTTPException(404, "Database snapshot unavailable or changed") from None
     return FileResponse(
         path,
         media_type="application/vnd.sqlite3",
         filename=path.name,
-        headers={"Cache-Control": "private, no-store"},
+        stat_result=info,
+        headers={
+            "Cache-Control": "private, no-store",
+            "ETag": f'"{metadata["sha256"]}"',
+            "X-Checksum-SHA256": metadata["sha256"],
+        },
     )
 
 

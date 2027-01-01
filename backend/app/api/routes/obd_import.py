@@ -15,6 +15,7 @@ from sqlalchemy.orm import joinedload, load_only
 from app.api.deps import PaginationDep, RowId, SessionDep
 from app.api.geometry import DEFAULT_MAX_GAP_S
 from app.api.visibility import visible_revision
+from app.core.metrics import timed_sample_format, timed_stream
 from app.db.models import (
     Camera,
     CameraRole,
@@ -779,7 +780,7 @@ async def drive_series(
     matched_samples = 0
     result = await session.stream_scalars(query.execution_options(yield_per=512))
     try:
-        async for row in result:
+        async for row in timed_stream(result):
             if row.adapter_voltage_v is not None and (
                 (start is None or row.captured_at >= start)
                 and (end is None or row.captured_at <= end)
@@ -816,6 +817,15 @@ async def drive_series(
     if windowed:
         total_samples = matched_samples
         sampled = sampler is not None
+    with timed_sample_format():
+        rendered_samples = [
+            (
+                _selected_series_sample(getattr(row, "source_row", row), specs)
+                if signals is not None
+                else _series_sample(getattr(row, "source_row", row), specs)
+            )
+            for row in samples
+        ]
     contexts = await recording_gap_context(session, [drive], include_after=True)
     return {
         "drive": _drive(drive, include_quality=True, recording_context=contexts[drive.id]),
@@ -837,14 +847,7 @@ async def drive_series(
         # ran, and -- only if it stopped inside this drive -- what the battery's own
         # resting voltage implies. See :mod:`app.obd.battery` for why they cannot be mixed.
         "battery": await asyncio.to_thread(battery.estimate, voltages),
-        "samples": [
-            (
-                _selected_series_sample(getattr(row, "source_row", row), specs)
-                if signals is not None
-                else _series_sample(getattr(row, "source_row", row), specs)
-            )
-            for row in samples
-        ],
+        "samples": rendered_samples,
         "sampling": {
             "total_sample_count": total_samples,
             "returned_sample_count": len(samples),

@@ -124,7 +124,10 @@ async def test_windows_count_original_skip_during_retry_and_bound_legacy_errors(
     for i in range(9):
         await add("error", 7 + i)
     await db_session.commit()
-    report = (await get_status())["history"]
+    result = await get_status()
+    assert result["cpu_retry"]["arrivals"] == 2  # One active retry and one rewound skip.
+    assert result["cpu_retry"]["decisions"] == 1
+    report = result["history"]
     assert report["last_success_at"] == (now - timedelta(minutes=30)).isoformat()
     assert report["windows"] == [
         {

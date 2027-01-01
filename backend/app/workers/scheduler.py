@@ -20,11 +20,12 @@ from app.api.heat_cells import refresh_heat_cells
 from app.core import roles, shared_state
 from app.core.backup_priority import backup_priority_active
 from app.core.logging import get_logger, prune_logs
+from app.core.metrics import timed_operation
 from app.core.settings_service import get_settings_service
 from app.db.session import session_scope, writer_context
 from app.journeys.builder import JourneyBuilder
 from app.journeys.revalidation import revalidate_motion
-from app.pipeline.plate_repair import queue_plate_repairs
+from app.pipeline.plate_repair import PlateSweep, sweep_plate_repairs
 from app.pipeline.repair import repair_durations
 from app.pipeline.telemetry_repair import REVIEW_BATCH_SIZE, review_telemetry
 from app.retention import execute as run_retention
@@ -50,6 +51,9 @@ _POST_PROCESS_IDLE_QUEUE_LIMIT = 512
 _SETTLING_SCAN_LIMIT = 3
 _SETTLING_SCAN_MIN_DELAY_S = 30.0
 _INGEST_SCAN_DEBOUNCE_S = 2.0
+# Larger batches use the normal full walk. Keep the web-to-worker command
+# and accumulated path set bounded even if many visits coalesce.
+_MAX_INGEST_PATHS = 1024
 
 # Keep the original due time and coalesce further requests while the sender
 # owns the share. A long, continuously refreshed beacon still yields one pass.
@@ -103,14 +107,19 @@ class Scheduler:
         self._tasks: list[TaskState] = []
         self._scanner = Scanner()
         self._pending_idle_recordings: set[int] = set()
+        self._pending_plate_recordings: set[int] = set()
+        self._plate_sweep: PlateSweep | None = None
+        self._plate_sweep_delay = 30.0
         self._post_process_idle_due_at: float | None = None
         self._last_idle_cleanup_at = 0.0
         self._idle_cleanup_overflow_reported = False
         self._settling_scan_due_at: float | None = None
         self._settling_scan_remaining = 0
         self._settling_scan_generation = 0
+        self._settling_paths: frozenset[str] | None = None
         self._ingest_scan_due_at: float | None = None
         self._ingest_scan_generation = 0
+        self._ingest_paths: frozenset[str] | None = frozenset()
         self._telemetry_review_delay = 30.0
         self._telemetry_review_count = 0
         self._observed_map_revision: bytes | None = None
@@ -157,7 +166,8 @@ class Scheduler:
             ),
             TaskState(
                 name="plate-revalidation",
-                interval_s=lambda: _fixed(30.0),
+                interval_s=lambda: _fixed(self._plate_sweep_delay),
+                minimum_interval_s=2.0,
                 enabled=lambda: _flag("plates.auto_revalidate"),
                 run=self._run_plate_revalidation,
             ),
@@ -322,9 +332,33 @@ class Scheduler:
             # per-journey cache and avoid repeating this attempt for the same revision.
             self._finished_map_revision = revision
 
+    def request_plate_check(self, recording_id: int) -> None:
+        # Coalesce newly completed analyses into the next tick. A lost hint
+        # (overflow or restart) is covered by the rotating library sweep.
+        if self._running and recording_id > 0 and len(self._pending_plate_recordings) < 512:
+            self._pending_plate_recordings.add(recording_id)
+
     async def _run_plate_revalidation(self) -> None:
-        async with session_scope() as session:
-            await queue_plate_repairs(session)
+        self._plate_sweep_delay = 30.0
+        if not await _flag("plates.enabled") or not await _flag("plates.auto_revalidate"):
+            return
+        if self._plate_sweep is None:
+            self._plate_sweep = await asyncio.to_thread(PlateSweep.load)
+        recent = tuple(sorted(self._pending_plate_recordings)[:64])
+        self._pending_plate_recordings.difference_update(recent)
+        try:
+            async with session_scope() as session:
+                progress, queued = await sweep_plate_repairs(session, self._plate_sweep, recent)
+        except BaseException:
+            for rid in recent:
+                self.request_plate_check(rid)
+            raise
+        # Never advance the cursor past a rollback. If the checkpoint fails or is
+        # lost, replaying the same slice is safe thanks to the repair stamp.
+        self._plate_sweep = progress
+        if not queued and (progress.catch_up or self._pending_plate_recordings):
+            self._plate_sweep_delay = 2.0
+        await asyncio.to_thread(progress.save)
 
     async def _run_telemetry_review(self) -> None:
         self._telemetry_review_delay = 30.0
@@ -340,10 +374,12 @@ class Scheduler:
     async def _run_scan(self) -> None:
         await self._scan_with_followup(trigger="scheduled")
 
-    def request_ingest_scan(self) -> bool:
+    def request_ingest_scan(self, paths: list[str] | None = None) -> bool:
         """Coalesce completed footage batches on the existing serial scan loop."""
         if not self._running:
             return False
+        if self._ingest_paths is not None:
+            self._ingest_paths = _merge_paths(self._ingest_paths, paths)
         self._ingest_scan_generation += 1
         due = time.monotonic() + _INGEST_SCAN_DEBOUNCE_S
         if self._ingest_scan_due_at is None:
@@ -360,27 +396,41 @@ class Scheduler:
             return False
         # Consume before awaiting settings/the scan so a failure cannot retry every tick.
         self._ingest_scan_due_at = None
+        paths, self._ingest_paths = self._ingest_paths, frozenset()
         if not await get_settings_service().scan_enabled():
             return False
-        await self._scan_with_followup(trigger="ingest")
+        if paths and self._settling_scan_due_at is not None:
+            # This scan starts a new follow-up chain. Include outstanding settling
+            # paths, or perform a full walk if that was the outstanding request.
+            paths = _merge_paths(paths, self._settling_paths)
+        await self._scan_with_followup(trigger="ingest", arrivals=paths)
         return True
 
     async def _scan_with_followup(
-        self, *, trigger: str, generation: int | None = None
+        self,
+        *,
+        trigger: str,
+        generation: int | None = None,
+        arrivals: frozenset[str] | None = None,
     ) -> ScanSummary:
         ingest_generation = self._ingest_scan_generation
-        summary = await self._scanner.scan(trigger=trigger)
+        with timed_operation("scan_full" if arrivals is None else "scan_targeted"):
+            if arrivals is None:
+                summary = await self._scanner.scan(trigger=trigger)
+            else:
+                summary = await self._scanner.scan(trigger=trigger, arrivals=arrivals)
         # A manual walk or a due ingestion pass can cover a deferred scheduled
         # scan. Never clear newer arrivals published during this walk.
-        if self._backup_deferred.pop("scan", None) is not None:
+        if arrivals is None and self._backup_deferred.pop("scan", None) is not None:
             for task in self._tasks:
                 if task.name == "scan":
                     await self._reschedule(task)
         self._backup_deferred.pop("settling-scan", None)
-        if ingest_generation == self._ingest_scan_generation:
+        if arrivals is None and ingest_generation == self._ingest_scan_generation:
             # A scheduled/manual scan can already cover a pending batch. A notification
             # arriving during the walk gets a newer generation and keeps its own deadline.
             self._ingest_scan_due_at = None
+            self._ingest_paths = frozenset()
             self._backup_deferred.pop("ingest-scan", None)
         earlier_due = None
         if generation is None:
@@ -388,7 +438,8 @@ class Scheduler:
             # any further awaits so an older follow-up cannot overwrite its deadline.
             # A regular walk already supplied the next observation. Start its wait
             # again, so a short configured interval does not gain extra scans forever.
-            earlier_due = self._settling_scan_due_at if trigger == "manual" else None
+            earlier_due = self._settling_scan_due_at if trigger in ("manual", "ingest") else None
+            self._settling_paths = arrivals
             self._settling_scan_generation += 1
             generation = self._settling_scan_generation
             self._settling_scan_remaining = _SETTLING_SCAN_LIMIT
@@ -406,8 +457,14 @@ class Scheduler:
             async with session_scope() as session:
                 summary.queued = await queue_unprocessed(session)
 
-        with writer_context("post-scan-maintenance", summary.scan_run_id):
-            await self._post_scan_maintenance(summary)
+        # Ingest just needs new footage queued promptly. Keep library-wide healing
+        # on scheduled and manual walks, whose deadlines partial scans never advance.
+        if arrivals is None:
+            with (
+                writer_context("post-scan-maintenance", summary.scan_run_id),
+                timed_operation("scan_maintenance"),
+            ):
+                await self._post_scan_maintenance(summary)
         return summary
 
     async def _schedule_settling_scan(
@@ -462,7 +519,11 @@ class Scheduler:
             return False
         self._settling_scan_remaining -= 1
         try:
-            await self._scan_with_followup(trigger="scheduled", generation=generation)
+            await self._scan_with_followup(
+                trigger="ingest" if self._settling_paths else "scheduled",
+                generation=generation,
+                arrivals=self._settling_paths,
+            )
         except BaseException:
             if generation == self._settling_scan_generation:
                 self._settling_scan_due_at = None
@@ -709,6 +770,9 @@ class Scheduler:
                 item["deferred_for_backup"] = True
             if item["name"] == "telemetry-ocr-review":
                 item["recordings_checked_since_start"] = self._telemetry_review_count
+            if item["name"] == "plate-revalidation" and self._plate_sweep:
+                item["last_sweep_seconds"] = self._plate_sweep.last_sweep_s
+                item["pending_recent"] = len(self._pending_plate_recordings)
             deadlines = [
                 value
                 for value in (self._settling_scan_due_at, self._ingest_scan_due_at)
@@ -745,16 +809,31 @@ def _runs_here(name: str) -> bool:
     return True
 
 
-def request_ingest_scan() -> bool:
+def _merge_paths(
+    existing: frozenset[str], arrivals: list[str] | frozenset[str] | None
+) -> frozenset[str] | None:
+    """Unknown, oversized or legacy notifications request an ordinary full scan."""
+    if not arrivals or len(arrivals) > _MAX_INGEST_PATHS:
+        return None
+    if any(not isinstance(name, str) or len(name) > 128 for name in arrivals):
+        return None
+    merged = existing.union(arrivals)
+    return merged if len(merged) <= _MAX_INGEST_PATHS else None
+
+
+def request_ingest_scan(paths: list[str] | None = None) -> bool:
     """Notify an already-running scheduler; startup's normal scan covers offline arrivals.
 
     The ingest runs in the web process. When the scheduler that scans is in the worker,
     the request is filed for it there.
     """
     if roles.role() == roles.WEB:
-        shared_state.notify("request_ingest_scan")
+        paths_to_send = _merge_paths(frozenset(), paths)
+        shared_state.notify(
+            "request_ingest_scan", {"paths": sorted(paths_to_send)} if paths_to_send else {}
+        )
         return True
-    return _scheduler.request_ingest_scan() if _scheduler is not None else False
+    return _scheduler.request_ingest_scan(paths) if _scheduler is not None else False
 
 
 def get_scheduler() -> Scheduler:

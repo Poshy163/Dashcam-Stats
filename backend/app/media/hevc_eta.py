@@ -5,6 +5,7 @@ from collections import defaultdict
 
 BETWEEN_CLIPS_S = 1
 CPU_SLOTS = 1
+CPU_WINDOW_HOURS = 2
 ETA_WINDOW = 64
 _MAX_SAMPLE_S = 7200
 
@@ -68,6 +69,25 @@ def _cpu_timings(recent: list[dict], now_s: float) -> tuple[list[float], float]:
         newer_start = start
     # Require at least three decisions before extrapolating their waits.
     return timings, sum(waits) / len(waits) if len(waits) >= 2 else BETWEEN_CLIPS_S
+
+
+def cpu_flow(arrivals: int, decisions: int, outstanding: int, *, running: bool) -> dict:
+    """Use wall time, including holds and interruptions, for the net queue trend.
+
+    Arrivals count original front size misses and decisions count terminal
+    retries. The live eligibility check can exclude a subsequently locked clip.
+    """
+    growth = (arrivals - decisions) / CPU_WINDOW_HOURS
+    seconds = None
+    if running and decisions >= 3 and growth < 0:
+        seconds = math.ceil(outstanding * 3600 / -growth)
+    return {
+        "window_hours": CPU_WINDOW_HOURS,
+        "arrivals": arrivals,
+        "decisions": decisions,
+        "net_per_hour": growth,
+        "drain_eta_seconds": seconds,
+    }
 
 
 def cpu_eta(recent: list[dict], active: list[dict], remaining: int, now_s: float) -> dict:

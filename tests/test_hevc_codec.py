@@ -100,9 +100,7 @@ def test_real_cpu_encode_preserves_q30_timeline_and_streams(
     assert report.frames == (45 if front else 60)
     assert (report.width, report.height) == (320, 180)
     assert report.savings >= 0.10 and report.ssim >= 0.97
-    assert report.verified_digest == (
-        hashlib.sha256(target.read_bytes()).hexdigest() if cpu_retry else None
-    )
+    assert report.verified_digest == hashlib.sha256(target.read_bytes()).hexdigest()
     assert abs(report.duration_s - report.output_duration_s) <= 0.05
     before, after = codec._inspect(source, None), codec._inspect(target, None, encoded=True)
     assert before.video["codec_name"] == "h264" and after.video["codec_name"] == "hevc"
@@ -249,6 +247,98 @@ def test_partial_decode_is_not_a_quality_score(
     monkeypatch.setattr(codec, "_run", lambda *args, **kwargs: b"n:1 All:0.999999 (60.0)\n")
     with pytest.raises(codec.CodecRejected, match="frame_count"):
         codec._quality(tmp_path / "a", tmp_path / "b", 2, None)
+
+
+def test_both_verification_sinks_use_the_native_video_clock(tmp_path, monkeypatch):
+    monkeypatch.setattr(codec, "ffmpeg_path", lambda: "unused")
+    seen = []
+
+    def compare(argv, *args, verification_stage, **kwargs):
+        assert argv[argv.index("-enc_time_base:v") + 1] == "1:90000"
+        assert argv[argv.index("-fps_mode:v") + 1] == "passthrough"
+        assert "-xerror" in argv and argv[-2:] == ["null", "-"]
+        seen.append(verification_stage)
+        return b"n:1 All:0.999999 (60.0)\n"
+
+    monkeypatch.setattr(codec, "_run", compare)
+    source = tmp_path / "clip.ts"
+    assert codec._quality(source, tmp_path / "candidate", 1, None) == 0.999999
+    assert codec._decode_check(source, None, audio=False) == "ok"
+    assert codec._decode_check(source, None, audio=True) == "ok"
+    assert seen == ["quality_check_failed", "verification_failed", "verification_failed"]
+
+
+def test_duplicate_source_timestamps_are_still_rejected(tmp_path, monkeypatch):
+    data = {
+        "format": {"format_name": "mpegts", "duration": "0.08"},
+        "streams": [
+            {
+                "index": 0,
+                "codec_type": "video",
+                "codec_name": "h264",
+                "time_base": "1/90000",
+                "start_pts": 0,
+                "duration_ts": 7200,
+                "pix_fmt": "yuv420p",
+                "width": 640,
+                "height": 360,
+            }
+        ],
+        "packets": [{"stream_index": 0, "pts": 0}] * 2,
+    }
+    monkeypatch.setattr(codec, "ffprobe_path", lambda: "unused")
+    monkeypatch.setattr(codec, "_run", lambda *a, **kw: json.dumps(data).encode())
+    with pytest.raises(codec.CodecRejected, match="invalid_timing"):
+        codec._inspect(tmp_path / "source.ts", None)
+
+
+def test_real_close_but_distinct_pts_survive_both_verification_sinks(ffmpeg_path, tmp_path):
+    """Frames 14 and 15 differ by 500 ticks and round to one nominal frame."""
+    if not shutil.which("ffprobe") or b"libx264" not in subprocess.check_output(
+        [ffmpeg_path, "-v", "error", "-encoders"], timeout=15
+    ):
+        pytest.skip("ffprobe and libx264 required")
+    path = tmp_path / "jitter.ts"
+    subprocess.run(
+        [
+            ffmpeg_path,
+            "-v",
+            "error",
+            "-nostdin",
+            "-xerror",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x90:rate=25:d=2",
+            "-vf",
+            "settb=expr=1/90000,setpts='PTS-if(eq(N,15),3100,0)'",
+            "-fps_mode:v",
+            "passthrough",
+            "-enc_time_base:v",
+            "1:90000",
+            "-c:v",
+            "libx264",
+            "-threads:v",
+            "1",
+            "-profile:v",
+            "baseline",
+            "-crf",
+            "9",
+            "-mpegts_copyts",
+            "1",
+            "-muxdelay",
+            "0",
+            "-f",
+            "mpegts",
+            str(path),
+        ],
+        check=True,
+        timeout=30,
+    )
+    info = codec._inspect(path, None)
+    assert len(info.video_pts) == 50 and info.video_pts[15] - info.video_pts[14] == 500
+    assert codec._decode_check(path, None, audio=False) == "ok"
+    assert codec._quality(path, path, 50, None) == pytest.approx(1.0)
 
 
 def test_a_single_bad_frame_fails_even_when_the_mean_passes(

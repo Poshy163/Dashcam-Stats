@@ -63,7 +63,7 @@ class CodecReport:
     output_duration_s: float
     width: int
     height: int
-    verified_digest: str | None = None
+    verified_digest: str
 
 
 @dataclass(slots=True)
@@ -436,6 +436,10 @@ def _quality(
             "1:a?",
             "-fps_mode:v",
             "passthrough",
+            # The null sink otherwise rounds Q30 timestamps to a nominal
+            # frame period and reports distinct frames as duplicate DTS.
+            "-enc_time_base:v",
+            "1:90000",
             "-threads",
             "1",
             "-f",
@@ -476,6 +480,10 @@ def _decode_check(path: Path, cancel: Cancel, *, audio: bool) -> str:
                 "-map",
                 "0:v:0",
                 *(["-map", "0:a?"] if audio else []),
+                "-fps_mode:v",
+                "passthrough",
+                "-enc_time_base:v",
+                "1:90000",
                 "-threads",
                 "1",
                 "-f",
@@ -504,14 +512,13 @@ def _verify_quality(
     cancel: Cancel,
     *,
     retry_hold: Cancel = None,
-    diagnose: bool = True,
+    diagnose_candidate: bool = True,
 ) -> float:
-    """Only the terminal comparison gets read-only diagnostics. Always re-raise a failure."""
+    """Check the original before re-encoding a failed pair. Always reject a failure."""
     try:
         return _quality(source, target, frames, cancel, retry_hold=retry_hold)
     except VerificationFailed as exc:
-        # The paired path already falls back to the normal encoder.
-        if not diagnose or exc.diagnostic["category"] in ("resource_limit", "signal", "read_error"):
+        if exc.diagnostic["category"] in ("resource_limit", "signal", "read_error"):
             raise
 
         def stop_checks() -> bool:
@@ -521,7 +528,7 @@ def _verify_quality(
             ("source_decode", source, initial),
             ("candidate_decode", target, written),
         ):
-            if stop_checks():
+            if stop_checks() or (key == "candidate_decode" and not diagnose_candidate):
                 break
             try:
                 current = path.lstat()
@@ -576,8 +583,8 @@ def transcode(
         raise ValueError("Invalid archive quality policy")
     if cpu_retry and (vaapi_device is not None or run_gpu is not None or low_power or high_effort):
         raise ValueError("CPU retry cannot use VAAPI")
-    if retry_hold is not None and not cpu_retry:
-        raise ValueError("Only CPU retries can be thermally paused")
+    if retry_hold is not None and (vaapi_device is not None or run_gpu is not None):
+        raise ValueError("Only software encoders can be thermally paused")
     if vaapi_device is not None:
         if not vaapi_device or run_gpu is None:
             raise ValueError("VAAPI requires a device and a gated runner")
@@ -671,8 +678,7 @@ def transcode(
     ]
     # Create exclusively and stream to this descriptor so ffmpeg can never overwrite
     # an existing path, including the source or a symlink to it.
-    verify_digest = cpu_retry or (vaapi_device is not None and low_power)
-    with target.open("x+b" if verify_digest else "xb") as stream:
+    with target.open("x+b") as stream:
         created = os.fstat(stream.fileno())
         try:
             if vaapi_device is not None and run_gpu is not None:
@@ -701,16 +707,14 @@ def transcode(
                 written,
                 cancel,
                 retry_hold=retry_hold,
-                diagnose=not low_power,
+                diagnose_candidate=not low_power,
             )
             if ssim < min_ssim:
                 raise CodecRejected("quality")
-            verified_digest = None
-            if verify_digest:
-                # Hash the same descriptor the encoder wrote, before staging
-                # can hand the candidate to a different filesystem.
-                stream.seek(0)
-                verified_digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            # Every encoder binds its result to the original descriptor before
+            # the caller reopens the path for metadata checks and publication.
+            stream.seek(0)
+            verified_digest = hashlib.file_digest(stream, "sha256").hexdigest()
             final = source.stat()
             current = os.fstat(stream.fileno())
             if (

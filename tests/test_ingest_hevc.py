@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
+import threading
 import uuid
 from contextlib import contextmanager
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
-from app.ingest import adb, duplicate_cleanup, puller
+from app.ingest import adb, duplicate_cleanup, protected_originals, puller
 from app.ingest.models import RemoteFile, UnitInfo
 from app.media import hevc_store
 
@@ -154,6 +157,107 @@ async def test_flattened_camera_incident_keeps_protection_on_repeated_visits(tmp
     assert puller.commit(staging, tmp_path, {SOURCE.name: SOURCE.size}) == [SOURCE.name]
     await puller._remember_locked_sources(tmp_path, [locked], safe)
     assert hevc_store.locked(tmp_path / SOURCE.name)
+
+
+@pytest.mark.parametrize("change", ["receipt", "target", "staging", "redirect", "corrupt"])
+async def test_late_incident_preservation_rejects_changed_or_ambiguous_files(
+    tmp_path, archived, monkeypatch, change
+):
+    locked = replace(SOURCE, directory="/card/DCIM/LockVideo")
+    hevc_store.mark_locked(archived)
+    payload = b"v" * SOURCE.size
+    digest = hashlib.sha256(payload).hexdigest()
+    staging = tmp_path / puller.STAGING_DIRNAME
+    staging.mkdir()
+    source = staging / locked.name
+    source.write_bytes(payload)
+    first = plan(tmp_path, locked)
+    assert first.files == [locked]
+    assert first.backlog_files == 1 and not first.duplicate_candidates
+    original = protected_originals.Original(locked, first.late_locks[locked.name], digest)
+    target = original.path(tmp_path)
+    if change == "receipt":
+        monkeypatch.setattr(hevc_store, "archive_identity", lambda path: None)
+    elif change == "target":
+        archived.write_bytes(b"a changed derivative")
+    elif change == "staging":
+        source.write_bytes(b"x" * SOURCE.size)
+    elif change == "redirect":
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        try:
+            target.parent.symlink_to(elsewhere, target_is_directory=True)
+        except OSError:
+            pytest.skip("symlink creation unavailable")
+    else:
+        target.parent.mkdir()
+        target.write_bytes(b"x" * SOURCE.size)
+
+        async def remote_hash(*args):
+            return digest
+
+        monkeypatch.setattr(adb, "locked_digest", remote_hash)
+        held = await protected_originals.resolve("unit", tmp_path, first, "both", {}, lambda: False)
+        assert held == [locked] and first.backlog_files == 1 and not first.files
+
+    with pytest.raises(OSError):
+        protected_originals.publish(staging, tmp_path, original)
+    assert source.exists()
+    if change == "corrupt":
+        assert target.read_bytes() == b"x" * SOURCE.size
+    else:
+        assert not target.exists()
+
+
+@pytest.mark.parametrize("block", ["stat", "rename"])
+async def test_partial_rescue_keeps_the_loop_responsive_and_owns_inflight_renames(
+    tmp_path, monkeypatch, block
+):
+    info = UnitInfo(address="unit", source=SOURCE.directory)
+    staging = tmp_path / puller.STAGING_DIRNAME
+    staging.mkdir()
+    orphan = replace(SOURCE, name="pre_" + SOURCE.name)
+    staged = staging / orphan.name
+    staged.write_bytes(b"o" * SOURCE.size)
+    entered, release = threading.Event(), threading.Event()
+    owner = threading.get_ident()
+    real = getattr(Path, "exists" if block == "stat" else "rename")
+
+    def delayed(path, *args, **kwargs):
+        if path == (staged if block == "rename" else tmp_path / SOURCE.name):
+            assert threading.get_ident() != owner
+            entered.set()
+            assert release.wait(5)
+        return real(path, *args, **kwargs)
+
+    async def orphans(*args, **kwargs):
+        return [orphan]
+
+    async def move(*args, **kwargs):
+        pass
+
+    monkeypatch.setattr(adb, "list_orphan_partials", orphans)
+    monkeypatch.setattr(puller, "_move", move)
+    monkeypatch.setattr(Path, "exists" if block == "stat" else "rename", delayed)
+    task = asyncio.create_task(
+        puller._rescue_partials(
+            info, staging=staging, footage=tmp_path, host="local", port=0, timeout_s=1, unit_now=100
+        )
+    )
+    try:
+        assert await asyncio.to_thread(entered.wait, 3)
+        if block == "rename":
+            task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+    finally:
+        release.set()
+    if block == "rename":
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        assert (await task)[1] == [SOURCE.name]
+    assert (tmp_path / SOURCE.name).read_bytes() == b"o" * SOURCE.size
 
 
 @pytest.mark.parametrize("during_verification", [False, True])

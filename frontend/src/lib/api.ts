@@ -907,8 +907,16 @@ interface HevcQueueStatus {
   savedBytes: number
   lastReason: string | null
   etaSeconds?: number | null
+  drainEtaSeconds?: number | null
   etaSamples?: number
   clipsPerHour?: number | null
+}
+
+export interface DatabaseSnapshot {
+  id: string
+  sha256: string
+  sizeBytes: number
+  createdAt: string
 }
 
 export interface ArchiveHistory {
@@ -952,6 +960,10 @@ export interface HevcArchiveStatus extends HevcQueueStatus {
   skipReasons?: { reason: string; count: number }[]
   errorReasons?: { reason: string; count: number }[]
   cpuRetry?: HevcQueueStatus & {
+    windowHours?: number
+    arrivals?: number
+    decisions?: number
+    netPerHour?: number
     workerLimit?: number
     temperatureC?: number | null
     thermalState?: 'ready' | 'cooling' | 'sensor_unavailable' | 'idle'
@@ -1222,12 +1234,14 @@ export const api = {
     hardware: () => request<Status['hardware']>('/system/hardware'),
     info: () => request<Record<string, unknown>>('/system/info'),
     database: () => request<Record<string, unknown> & {
+      downloads?: DatabaseSnapshot[]
       localBackups?: { status: 'external' | 'unavailable' } | {
         status: 'available'; count: number; totalBytes: number
         latestModifiedAt: string | null; latestBytes: number | null
       }
     }>('/system/database'),
-    backupUrl: () => '/api/system/database/backup',
+    createBackup: () => post<DatabaseSnapshot>('/system/database/backup'),
+    backupUrl: (id: string) => '/api/system/database/backup/' + encodeURIComponent(id),
     restore: (file: File) =>
       request<{ validated: boolean; restartRequired: boolean; message: string }>('/system/database/restore', {
         method: 'POST',

@@ -8,7 +8,7 @@ Record the schedule, destination, owner, last successful transfer and earliest u
 
 | Item | What to preserve and check |
 | --- | --- |
-| Database | Use **Download database backup** for SQLite. Store the standalone file outside the application host and compare its SHA-256 with the source. Never copy an active database without its WAL. PostgreSQL requires its own native backup and isolated restore procedure. |
+| Database | Choose **Create database backup** in Advanced settings, then **Download database backup** for that snapshot. Repeat a download with the same link. Store the standalone file outside the application host and compare its SHA-256 with the source. Never copy an active database without its WAL. PostgreSQL requires its own native backup and isolated restore procedure. |
 | Settings and access | The database contains settings and private credential records. Restrict access to snapshots. Store the deployed revision, Compose configuration, secret references, mount layout and access recovery material separately. Do not attach them to support logs. |
 | Footage | Back up the library including hidden files, original names, timestamps, protection markers and H.265 receipts. Preserve protected originals independently. Receipts do not contain the original video bytes. |
 | Derived images | Include the media directory with plate and vehicle crops. Recreating crops may depend on a recording which has since been removed. |
@@ -34,3 +34,9 @@ The report gives the copied file hash, schema versions, counts and sample result
 3. Compare recording paths, sizes, timestamps, protection markers and receipt evidence. A row describing H.264 alongside a newer H.265 file needs reconciliation. Never discard the newer file to match the older row. Preserve pinned originals and incomplete swaps for review. Missing files can be historical. Keep their analysis.
 4. Compare journey links, OBD hashes, protected samples and crops. Review new files in a read-only inventory before indexing a writable clone. Rebuild only missing derived data with retained inputs. Do not treat an archive receipt as authority to delete anything on the camera.
 5. Take a second snapshot of the reconciled clone. Plan a controlled cutover with the previous database available for rollback. Verify counts, playback, worker health and backup behaviour before enabling any destructive policy again.
+
+## Resumable SQLite exports
+
+Authenticated `POST /api/system/database/backup` creates and verifies one local snapshot. Concurrent requests to the web process share that job. After a disconnect, refresh Advanced settings or check the `downloads` list in `GET /api/system/database` before starting another. The most recent five prepared downloads are listed. Existing snapshots are retained. Each prepared export has a companion `.download` file binding the recorded file identity to the published checksum.
+
+Use `GET /api/system/database/backup/{id}` with the returned ID for subsequent downloads. The previous unversioned GET has been retired. Download clients can request a byte range with the original ETag in If-Range. Verify the final file against the displayed SHA-256. Copying or changing an export may invalidate the link. A server-side snapshot alone provides no protection against losing the host.

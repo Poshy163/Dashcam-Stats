@@ -24,6 +24,7 @@ from weakref import WeakKeyDictionary
 
 from sqlalchemy import and_, delete, func, inspect, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 
 from app.core.logging import get_logger
 from app.core.settings_service import get_settings_service
@@ -580,6 +581,7 @@ class JourneyBuilder:
                 (
                     await session.execute(
                         select(Recording)
+                        .options(load_only(Recording.id, Recording.start_lat, Recording.start_lon))
                         .where(
                             Recording.started_at.isnot(None),
                             Recording.ignored.is_(False),
@@ -611,8 +613,9 @@ class JourneyBuilder:
         from the front segment recorded at the same instant, so the two were never put in
         the same journey: about 44 real drives became 85, 31 of them holding one recording.
 
-        A window function rather than SQLite's bare-column ``MIN()`` trick, which would pick
-        the right row here and silently pick an arbitrary one on any other database.
+        Seek the first valid fix in the unique (recording_id, t_offset_s) index. Most
+        clips have a fix very early, so ranking every point in the library wastes work.
+        Join by that point's ID to read both coordinates from exactly the same fix.
         """
         if not recordings:
             return 0
@@ -632,34 +635,26 @@ class JourneyBuilder:
         first: dict[int, tuple[float | None, float | None]] = {}
         for start in range(0, len(ids), _ID_CHUNK):
             chunk = ids[start : start + _ID_CHUNK]
-            ranked = (
-                select(
-                    TelemetryPoint.recording_id,
-                    TelemetryPoint.lat,
-                    TelemetryPoint.lon,
-                    func.row_number()
-                    .over(
-                        partition_by=TelemetryPoint.recording_id,
-                        order_by=TelemetryPoint.t_offset_s.asc(),
-                    )
-                    .label("rank"),
-                )
+            earliest = (
+                select(TelemetryPoint.id)
+                .correlate(Recording)
                 .where(
-                    TelemetryPoint.recording_id.in_(chunk),
+                    TelemetryPoint.recording_id == Recording.id,
                     TelemetryPoint.has_fix.is_(True),
                     TelemetryPoint.lat.is_not(None),
                     TelemetryPoint.lon.is_not(None),
                 )
-                .subquery()
+                .order_by(TelemetryPoint.t_offset_s)
+                .limit(1)
+                .scalar_subquery()
             )
-            first.update(
-                {
-                    row.recording_id: (row.lat, row.lon)
-                    for row in (
-                        await session.execute(select(ranked).where(ranked.c.rank == 1))
-                    ).all()
-                }
+            rows = await session.execute(
+                select(Recording.id, TelemetryPoint.lat, TelemetryPoint.lon)
+                .select_from(Recording)
+                .join(TelemetryPoint, TelemetryPoint.id == earliest)
+                .where(Recording.id.in_(chunk))
             )
+            first.update({rid: (lat, lon) for rid, lat, lon in rows})
 
         changed = 0
         for recording in recordings:
@@ -837,20 +832,25 @@ class JourneyBuilder:
         manual_ids = set(
             (await session.execute(select(Journey.id).where(Journey.manual.is_(True)))).scalars()
         )
-        recordings = list(
-            (
-                await session.execute(
-                    select(Recording)
-                    .where(
-                        Recording.started_at.isnot(None),
-                        Recording.ignored.is_(False),
-                        _journey_ready_recording(),
-                    )
-                    .order_by(Recording.started_at.asc(), Recording.id.asc())
-                )
-            ).scalars()
+        # This check only clusters and compares. Avoid retaining every recording's
+        # probe history and ORM state while deciding whether a rebuild is necessary.
+        rows = await session.execute(
+            select(
+                Recording.id,
+                Recording.journey_id,
+                Recording.started_at,
+                Recording.ended_at,
+                Recording.start_lat,
+                Recording.start_lon,
+            )
+            .where(
+                Recording.started_at.isnot(None),
+                Recording.ignored.is_(False),
+                _journey_ready_recording(),
+            )
+            .order_by(Recording.started_at.asc(), Recording.id.asc())
         )
-        movable = [r for r in recordings if r.journey_id not in manual_ids]
+        movable = [r for r in rows if r.journey_id not in manual_ids]
         if not movable:
             return None
 

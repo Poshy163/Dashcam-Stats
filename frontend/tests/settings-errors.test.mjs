@@ -466,6 +466,14 @@ test('Storage shows a separate CPU retry ETA with independent samples, saves and
   assert.doesNotMatch(panel(), /parallel|Intel|retrying|155 clips\/hour/i)
   const updatedAt = view.client.getQueryState(['retention', 'hevc']).dataUpdatedAt
   assert.equal(queue().findByType('time').props.dateTime, new Date(updatedAt + 7200000).toISOString())
+  await show({}, { windowHours: 2, arrivals: 38, decisions: 13, netPerHour: 12.5, drainEtaSeconds: null })
+  assert.match(panel(), /38 potential retries · 13 finished/)
+  assert.match(panel(), /No finish date at this rate/)
+  assert.match(panel(), /Current queue only/)
+  assert.doesNotMatch(panel(), /Estimated finish/)
+  await show({}, { windowHours: 2, arrivals: 3, decisions: 7, netPerHour: -2, drainEtaSeconds: 9000 })
+  assert.match(panel(), /Estimated finish at the recent arrival rate/)
+  assert.equal(queue().findByType('time').props.dateTime, new Date(view.client.getQueryState(['retention','hevc']).dataUpdatedAt + 9000000).toISOString())
   await show({ running: 0, eligible: 0 })
   assert.match(panel(), /Estimated finish/, 'CPU work can outlast the primary queue')
   for (const hold of [{ paused: true }, { backupActive: true }, { analysisActive: true }]) {
@@ -604,4 +612,34 @@ test('late failure does not mark a newer draft invalid and editing one error pre
     { 'scanner.interval_minutes': 0, 'scanner.interval_minutes_extra': 4 },
   ), { 'scanner.interval_minutes_extra': 'scanner.interval_minutes_extra is invalid' })
   assert.deepEqual(clearSettingError({ a: 'invalid a', b: 'invalid b', _: 'request failed' }, 'a'), { b: 'invalid b' })
+})
+
+test('backup creation and immutable downloads are separate actions', async t => {
+  const oldFetch = globalThis.fetch
+  const backup = { id: 'test-abc', size_bytes: 1048576, sha256: 'f'.repeat(64), created_at: '2027-01-01T01:10:00Z' }
+  let created = 0
+  globalThis.fetch = async (url, init) => {
+    if (url === '/api/system/database/backup') {
+      assert.equal(init.method, 'POST')
+      created += 1
+      return Response.json(backup)
+    }
+    return Response.json(url === '/api/system/database'
+      ? { local_backups: { status: 'available', count: 0 }, downloads: created ? [backup] : [] }
+      : {})
+  }
+  t.after(() => { globalThis.fetch = oldFetch })
+  const view = await mount(t, 'advanced')
+  await act(async () => {
+    view.client.setQueryData(['settings'], [{ key: 'advanced', label: 'Advanced', settings: [] }])
+    await new Promise(resolve => setTimeout(resolve, 10))
+  })
+  const section = () => view.root.root.findByProps({ 'aria-label': 'Backup and recovery' })
+  assert.equal(section().findAllByType('a').length, 0)
+  await view.click('Create database backup')
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+  await view.click('Refresh inventory')
+  assert.equal(created, 1)
+  assert.equal(section().findByType('a').props.href, '/api/system/database/backup/test-abc')
+  assert.match(text(section()), /f{64}/)
 })

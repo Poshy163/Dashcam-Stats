@@ -106,7 +106,7 @@ def test_gpu_preserves_range_stream_order_and_timing(
     )
     assert calls == ["source", "encode", "candidate", "verify"]
     assert report.ssim == 0.98 and report.savings == 0.5
-    assert report.verified_digest == (hashlib.sha256(b"h" * 940).hexdigest() if low_power else None)
+    assert report.verified_digest == hashlib.sha256(b"h" * 940).hexdigest()
     assert source.read_bytes() == ORIGINAL
     assert target.read_bytes() == b"h" * 940
 
@@ -164,7 +164,8 @@ def test_device_cannot_bypass_gpu_gate(files):
     assert not files[1].exists()
 
 
-def test_low_power_verification_rejects_changes_under_the_open_descriptor(files, monkeypatch):
+@pytest.mark.parametrize("low_power", [False, True])
+def test_verification_rejects_changes_under_the_open_descriptor(files, monkeypatch, low_power):
     source, target = files
     before = _probe(pix_fmt="yuv420p")
     monkeypatch.setattr(codec, "_inspect", lambda *args, **kwargs: before)
@@ -179,7 +180,7 @@ def test_low_power_verification_rejects_changes_under_the_open_descriptor(files,
         codec.transcode(
             *files,
             vaapi_device=DEVICE,
-            low_power=True,
+            low_power=low_power,
             run_gpu=lambda args, stream: stream.write(b"h" * 940),
         )
     assert source.read_bytes() == ORIGINAL and not target.exists()

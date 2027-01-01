@@ -904,7 +904,7 @@ async def test_expired_defer_next_run_uploads_and_scans_once(prepared_unit, monk
     assert result.state is RunState.OK and unit.path.read_bytes() == unit.payload
     assert puller.get_status().snapshot()["backlog_files"] == 0
     assert puller.get_status().snapshot()["policy_deferred_files"] == 0
-    notify.assert_called_once_with()
+    notify.assert_called_once_with([unit.path.name])
 
 
 async def test_persistent_puller_failure_never_retains_sql_parameter_dump(

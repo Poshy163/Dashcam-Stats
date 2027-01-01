@@ -31,9 +31,27 @@ async def test_real_child_writes_to_exclusive_descriptor(output):
 
 @pytest.mark.parametrize("script", ["raise SystemExit(4)", "import sys; sys.stderr.write('bad')"])
 async def test_nonzero_exit_or_any_diagnostics_reject_the_candidate(output, script):
-    with pytest.raises(RuntimeError, match=r"^ffmpeg_failed$"):
+    with pytest.raises(ffmpeg.ArchiveEncoderFailure, match=r"^ffmpeg_failed$") as exc:
         await ffmpeg.run_archive_encoder([sys.executable, "-c", script], output, lambda: False)
+    assert not exc.value.driver_fault
     assert not ffmpeg.intel_media_lock().live_children()
+
+
+@pytest.mark.parametrize(
+    "message,driver",
+    [
+        (b"Input/output error", False),
+        (b"Resource temporarily unavailable", False),
+        (b"Error while opening encoder: cannot allocate memory", False),
+        (b"Error while decoding stream #0:0", False),
+        (b"[hevc_vaapi] No usable encoding profile found.", True),
+        (b"Failed to initialise VAAPI connection", True),
+    ],
+)
+def test_only_known_encoder_diagnostics_can_disable_hardware(message, driver):
+    error = ffmpeg.ArchiveEncoderFailure(message + b" /private/clip.ts")
+    assert error.driver_fault is driver
+    assert "private" not in repr(error) + repr(vars(error))
 
 
 async def test_idle_only_and_rechecks_cancellation_inside_launch_slot(output, monkeypatch):

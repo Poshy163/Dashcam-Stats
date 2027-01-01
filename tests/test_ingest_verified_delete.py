@@ -29,6 +29,43 @@ def proof() -> adb.VerifiedRemoteFile:
     )
 
 
+async def test_camera_incident_hash_is_bound_to_the_locked_listing(monkeypatch):
+    locked = replace(ITEM, directory="/card/DCIM/LockVideo")
+    calls = []
+    reply = f"{IDENTITY}\n{DIGEST}  -\n"
+
+    async def shell(address, command, **kwargs):
+        calls.append(command)
+        return reply
+
+    monkeypatch.setattr(adb, "shell", shell)
+    assert await adb.locked_digest("unit", ITEM) is None
+    assert await adb.locked_digest("unit", replace(ITEM, also_locked=True)) is None
+    assert not calls
+    assert await adb.locked_digest("unit", locked) == DIGEST
+    assert "cd '/card/DCIM/LockVideo'" in calls[0]
+    assert "sha256sum <&7" in calls[0] and "rm " not in calls[0]
+    assert calls[0].count("/proc/$$/fd/7") == 2
+    assert await adb.locked_digest("unit", replace(locked, mtime=locked.mtime + 1)) is None
+    reply = f"{IDENTITY}\n{DIGEST[:25]}  -\n"
+    assert await adb.locked_digest("unit", locked) is None
+
+
+async def test_card_reclaim_refuses_protected_files_even_with_a_matching_hash(monkeypatch):
+    async def shell(*args, **kwargs):
+        pytest.fail("no deletion command should reach the camera")
+
+    monkeypatch.setattr(adb, "shell", shell)
+    source = "/card/DCIM/LockVideo"
+    locked = replace(ITEM, directory=source)
+    assert not await adb.delete("unit", source, [NAME])
+    assert not await adb.delete_if_unchanged("unit", source, [locked])
+    assert not await adb.delete_if_unchanged("unit", SOURCE, [replace(ITEM, also_locked=True)])
+    assert not await adb.delete_verified_remote_file(
+        "unit", source, locked, replace(proof(), source=source)
+    )
+
+
 async def test_full_hash_proof_pins_fd_and_is_read_only(monkeypatch):
     commands = []
 
@@ -178,6 +215,14 @@ def remote_file(tmp_path):
     path.write_bytes(BODY)
     stat = path.stat()
     return path, RemoteFile(NAME, stat.st_size, int(stat.st_mtime), directory=str(tmp_path))
+
+
+async def test_real_shell_hashes_incident_without_unlink(tmp_path, remote_shell):
+    locked = tmp_path / "LockVideo"
+    locked.mkdir()
+    path, item = remote_file(locked)
+    assert await adb.locked_digest("unit", item) == DIGEST
+    assert path.read_bytes() == BODY
 
 
 async def test_real_shell_full_hash_then_delete(tmp_path, remote_shell):

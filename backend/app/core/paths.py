@@ -41,6 +41,7 @@ __all__ = [
     "is_within",
     "is_writable",
     "library_root",
+    "measure_archive_count",
     "measure_tree",
     "media_root",
     "recording_target",
@@ -340,7 +341,12 @@ def directory_size(
 #: this explicitly rather than waiting it out.
 FOOTAGE_MEASURE_TTL_S = 60.0
 
-_measure_cache: dict[tuple[str, tuple[str, ...]], tuple[float, tuple[int, int]]] = {}
+_TreeKey = tuple[str, tuple[str, ...]]
+_measure_cache: dict[_TreeKey, tuple[float, tuple[int, int]]] = {}
+# Archive replacement preserves a file count, never a byte total. The original
+# measurement time survives swaps so frequent publications cannot extend its TTL.
+_archive_counts: dict[_TreeKey, tuple[float, int, int, int]] = {}
+_walks: dict[tuple[asyncio.AbstractEventLoop, _TreeKey, int], asyncio.Task[tuple[int, int]]] = {}
 
 #: Bumped whenever the tree is known to have changed. A walk that started before the bump
 #: describes a share that no longer exists, so its result is returned to its own caller but
@@ -401,18 +407,92 @@ async def measure_tree(
             return cached[1]
 
     generation = _measure_generation
-    result = await asyncio.to_thread(directory_size, path, wanted or None)
-    if generation == _measure_generation:
-        _measure_cache[key] = (time.monotonic(), result)
-    return result
+
+    async def walk() -> tuple[int, int]:
+        from app.core.metrics import timed_operation
+
+        with timed_operation("footage_walk"):
+            result = await asyncio.to_thread(directory_size, path, wanted or None)
+        if generation == _measure_generation:
+            _measure_cache[key] = (time.monotonic(), result)
+            _archive_counts.pop(key, None)
+        return result
+
+    if max_age_s <= 0:
+        # A destructive decision must always get a new, independent walk.
+        return await walk()
+    token = (asyncio.get_running_loop(), key, generation)
+    task = _walks.get(token)
+    if task is None:
+        task = asyncio.create_task(walk())
+        _walks[token] = task
+
+        def finished(done: asyncio.Task) -> None:
+            _walks.pop(token, None)
+            if not done.cancelled():
+                done.exception()  # All observers may have cancelled already.
+
+        task.add_done_callback(finished)
+    return await asyncio.shield(task)
 
 
-def forget_tree_measurements() -> None:
-    """Drop every cached measurement, because the tree has just been changed."""
+async def measure_archive_count(
+    root: Path, extensions: Iterable[str] | str | None, *, max_age_s: float
+) -> int:
+    """Only archive admission may reuse a count after a verified same-path swap."""
+    wanted = _normalise_extensions(extensions)
+    key = _measure_key(root, wanted)
+    generation = _measure_generation
+    identity = await asyncio.to_thread(root.stat)
+    cached = _archive_counts.get(key)
+    if cached and cached[2:] == (identity.st_dev, identity.st_ino):
+        if generation == _measure_generation and time.monotonic() - cached[0] < max_age_s:
+            return cached[1]
+    # Do not trust a dashboard total from an unidentified mount. Archive walks
+    # share an in-flight request only with other checks of this same root.
+    token = (asyncio.get_running_loop(), key, generation, identity.st_dev, identity.st_ino)
+    task = _count_walks.get(token)
+    if task is None:
+
+        async def measure() -> int:
+            _, count = await measure_tree(root, wanted, max_age_s=0)
+            after = await asyncio.to_thread(root.stat)
+            if not os.path.samestat(identity, after):
+                raise OSError("Footage mount changed during measurement")
+            if generation == _measure_generation:
+                _archive_counts[key] = (time.monotonic(), count, after.st_dev, after.st_ino)
+            return count
+
+        task = asyncio.create_task(measure())
+        _count_walks[token] = task
+
+        def finished(done: asyncio.Task) -> None:
+            _count_walks.pop(token, None)
+            if not done.cancelled():
+                done.exception()
+
+        task.add_done_callback(finished)
+    return await asyncio.shield(task)
+
+
+_count_walks: dict[
+    tuple[asyncio.AbstractEventLoop, _TreeKey, int, int, int], asyncio.Task[int]
+] = {}
+
+
+def forget_tree_measurements(*, preserved_root: Path | str | None = None) -> None:
+    """Only a verified replacement at the same path keeps its original count."""
     global _measure_generation
 
     _measure_generation += 1
     _measure_cache.clear()
+    if preserved_root is None:
+        _archive_counts.clear()
+    else:
+        root = os.path.normpath(str(preserved_root))
+        for key in list(_archive_counts):
+            if key[0] != root:
+                _archive_counts.pop(key)
 
 
 def is_writable(path: Path | str) -> bool:

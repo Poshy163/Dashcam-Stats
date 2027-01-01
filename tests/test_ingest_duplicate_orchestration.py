@@ -288,7 +288,9 @@ async def normal_backup(unit, monkeypatch, *, cleanup_error: bool):
     monkeypatch.setattr(puller, "_clean", lambda staging: events.append("staging-finished"))
     from app.workers import scheduler
 
-    monkeypatch.setattr(scheduler, "request_ingest_scan", lambda: events.append("scan-requested"))
+    monkeypatch.setattr(
+        scheduler, "request_ingest_scan", lambda paths: events.append("scan-requested")
+    )
 
     class Transition:
         def raise_if_lease_lost(self):

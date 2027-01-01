@@ -1,6 +1,7 @@
 """Publication boundaries on a disposable library, including both crash windows."""
 
 import asyncio
+import os
 import threading
 from dataclasses import replace
 from pathlib import Path
@@ -63,7 +64,16 @@ async def source(db_session, temp_dirs, monkeypatch):
         assert path.read_bytes() == BEFORE
         target.write_bytes(AFTER)
         return CodecReport(
-            len(BEFORE), len(AFTER), 1500, 0.991, 1 - len(AFTER) / len(BEFORE), 60, 60, 1920, 1080
+            len(BEFORE),
+            len(AFTER),
+            1500,
+            0.991,
+            1 - len(AFTER) / len(BEFORE),
+            60,
+            60,
+            1920,
+            1080,
+            verified_digest=store.digest(target),
         )
 
     async def inspect(path):
@@ -654,6 +664,149 @@ async def test_temporary_gpu_contention_does_not_promote_pair_to_cpu(pair, monke
     assert calls == [True, True]
     assert (await get_status())["eligible"] == 2
     assert all(path.read_bytes() == BEFORE for path, _ in pair)
+
+
+async def test_temporary_serial_gpu_contention_leaves_work_eligible(
+    source, intel_worker, monkeypatch
+):
+    def busy(path, target, **kwargs):
+        assert kwargs["vaapi_device"]
+        raise RuntimeError("gpu_unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(archive, "transcode", busy)
+        assert not await tick()
+    assert source[0].read_bytes() == BEFORE
+    assert (await get_status())["eligible"] == 1 and archive._intel_device()
+    assert await tick()
+    assert source[0].read_bytes() == AFTER
+
+
+@pytest.mark.parametrize("mode", ["software", "intel", "fallback", "missing"])
+async def test_serial_digest_is_required_after_metadata_probe(
+    source, intel_worker, monkeypatch, mode
+):
+    if mode == "software":
+        await get_settings_service().set("storage.hevc_intel", False)
+    encode, probe = archive.transcode, archive.probe
+    calls = []
+
+    def produce(path, target, **kwargs):
+        calls.append(bool(kwargs.get("vaapi_device")))
+        if mode == "fallback" and calls[-1]:
+            raise CodecRejected("video_layout")
+        result = encode(path, target, **kwargs)
+        return replace(result, verified_digest="") if mode == "missing" else result
+
+    async def change(path):
+        meta = await probe(path)
+        if mode != "missing":
+            path.write_bytes(AFTER[::-1])
+        return meta
+
+    monkeypatch.setattr(archive, "transcode", produce)
+    monkeypatch.setattr(archive, "probe", change)
+    assert not await tick()
+    assert calls == ([True, False] if mode == "fallback" else [mode != "software"])
+    assert source[0].read_bytes() == BEFORE and not store.archive_identity(source[0])
+    assert (await get_status())["eligible"] == 1
+    assert not list(source[0].parent.glob("*.partial"))
+
+
+async def test_non_encoder_timeouts_do_not_disable_intel(pair, monkeypatch):
+    calls = []
+
+    def fail(path, target, **kwargs):
+        calls.append(kwargs["low_power"])
+        if path == pair[0][0]:
+            raise archive.MediaFailure(
+                "ffmpeg_timeout", "source_probe_failed", "timeout", None, 120
+            )
+        if kwargs["low_power"]:
+            raise CodecRejected("size_savings")
+        raise archive.MediaFailure("ffmpeg_timeout", "quality_check_failed", "timeout", None, 600)
+
+    monkeypatch.setattr(archive, "transcode", fail)
+    assert not await tick()
+    assert sorted(calls) == [False, True, True]
+    assert archive._intel_device() and not archive._pair_retry_at
+    status = await get_status()
+    assert {f["stage"] for f in status["history"]["recent_failures"]} == {
+        "source_probe",
+        "comparison",
+    }
+    assert status["errors"] == 2
+    assert all(path.read_bytes() == BEFORE for path, _ in pair)
+
+
+async def test_same_size_candidate_replacement_after_journaling_is_never_published(
+    source, monkeypatch
+):
+    src, _ = source
+    set_state = archive._set_state
+
+    async def replace_after_journal(job, state, detail=None):
+        await set_state(job, state, detail)
+        if state == "publishing":
+            target = store.Swap(src, job.evidence["token"]).target
+            original_stat = target.stat()
+            replacement = target.with_suffix(".tampered")
+            replacement.write_bytes(AFTER[::-1])
+            os.utime(replacement, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+            os.replace(replacement, target)
+
+    monkeypatch.setattr(archive, "_set_state", replace_after_journal)
+    assert not await tick()
+    assert src.read_bytes() == BEFORE and not store.archiving(src)
+    assert (await get_status())["eligible"] == 1
+    assert not list(src.parent.glob("*.partial"))
+
+
+async def test_failed_source_diagnostic_does_not_waste_another_encode(pair, monkeypatch):
+    original = archive.transcode
+    calls = []
+
+    def fail(path, target, **kwargs):
+        calls.append(path)
+        if path == pair[0][0]:
+            error = archive.VerificationFailed("quality_check_failed")
+            error.diagnostic["source_decode"] = "failed"
+            raise error
+        return original(path, target, **kwargs)
+
+    monkeypatch.setattr(archive, "transcode", fail)
+    assert await tick()
+    assert len(calls) == 2 and pair[0][0].read_bytes() == BEFORE
+    assert pair[1][0].read_bytes() == AFTER
+    assert (await get_status())["errors"] == 1
+
+
+async def test_primary_software_fallback_shares_the_thermal_limit_and_cpu_slot(
+    source, intel_worker, monkeypatch
+):
+    await get_settings_service().set("storage.hevc_cpu_retry", True)
+    original = archive.transcode
+    calls = []
+
+    def fallback(path, target, **kwargs):
+        if kwargs.get("vaapi_device"):
+            raise CodecRejected("video_layout")
+        calls.append(path)
+        assert kwargs["retry_hold"] is archive.hevc_thermal.held
+        assert not kwargs["cpu_retry"]
+        assert archive.try_acquire(archive.shared_state.run_dir() / "hevc-x265.lock") is None
+        return original(path, target, **kwargs)
+
+    monkeypatch.setattr(archive, "transcode", fallback)
+    monkeypatch.setattr(archive.hevc_thermal, "held", lambda: True)
+    assert not await tick()
+    assert calls == [] and source[0].read_bytes() == BEFORE
+    monkeypatch.setattr(archive.hevc_thermal, "held", lambda: False)
+    with archive.try_acquire(archive.shared_state.run_dir() / "hevc-x265.lock"):
+        assert not await tick()
+    assert calls == [] and (await get_status())["eligible"] == 1
+    assert await tick()
+    assert calls == [source[0]] and source[0].read_bytes() == AFTER
 
 
 async def test_cpu_retry_yields_to_queued_analysis(pair, monkeypatch):

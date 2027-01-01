@@ -138,3 +138,54 @@ async def test_selective_plate_pages_reuse_all_visible_sightings(client, sort):
             assert item["best_confidence"] == 0.91
             assert item["representative_crop_path"] == f"crop/{name}-1"
     assert names == (["ABC1", "ABC2", "ABC3"] if sort == "alpha" else ["ABC2", "ABC1", "ABC3"])
+
+
+@pytest.mark.sqlite_only
+async def test_vehicle_tail_uses_nearest_end_across_nulls_and_insertions(client):
+    from sqlalchemy import insert
+
+    async with session_scope() as session:
+        rec = Recording(
+            rel_path="visible.ts", filename="visible.ts", state=RecordingState.COMPLETED
+        )
+        session.add(rec)
+        await session.flush()
+        await session.execute(
+            insert(TrackedObject),
+            [
+                {
+                    "id": n,
+                    "recording_id": rec.id,
+                    "track_key": n,
+                    "class_label": "car",
+                    "first_seen_offset_s": 0,
+                    "last_seen_offset_s": 1,
+                    "first_seen_at": None if n <= 3 else WHEN,
+                    "crop_path": "visible.jpg",
+                }
+                for n in range(1, 10004)
+            ],
+        )
+
+    async def ids(n):
+        return [item["id"] for item in (await page(client, "/api/vehicles", n))["items"]]
+
+    assert await ids(2) == [10001, 10000]
+    assert await ids(5001) == [3, 2]
+    assert await ids(5002) == [1]
+    assert await ids(5003) == []
+    async with session_scope() as session:
+        session.add(
+            TrackedObject(
+                id=10004,
+                recording_id=rec.id,
+                track_key=10004,
+                class_label="truck",
+                first_seen_offset_s=0,
+                last_seen_offset_s=1,
+                first_seen_at=WHEN,
+                crop_path="another.jpg",
+            )
+        )
+    assert await ids(5001) == [4, 3]
+    assert await ids(5002) == [2, 1]

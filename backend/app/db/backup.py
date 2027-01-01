@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 import os
 import re
@@ -254,6 +256,111 @@ def _create_snapshot(target: Path, *, checkpoint: bool = False) -> Path:
 def create_backup() -> Path:
     stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S-%f")
     return _create_snapshot(backup_dir() / f"dashcam-{stamp}.db")
+
+
+_DOWNLOAD_ID = re.compile(r"[0-9]{8}-[0-9]{6}-[0-9]{6}-[0-9a-f]{64}")
+_creating: dict[tuple[asyncio.AbstractEventLoop, Path], asyncio.Task] = {}
+
+
+def _identity(info: os.stat_result) -> list[int]:
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_size:
+        raise FileNotFoundError
+    # Windows lstat and fstat disagree on ctime after atomic rename.
+    changed = info.st_birthtime_ns if os.name == "nt" else info.st_ctime_ns
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, changed]
+
+
+def _download(root: Path, key: str) -> tuple[Path, os.stat_result, dict]:
+    # Only explicit, checksummed exports are addressable. Never turn a path,
+    # migration backup or staged restore supplied by a client into a download.
+    if not _DOWNLOAD_ID.fullmatch(key) or not stat.S_ISDIR(root.lstat().st_mode):
+        raise FileNotFoundError
+    stamp, digest = key.rsplit("-", 1)
+    path = root / f"dashcam-{stamp}.db"
+    manifest = root / f"{key}.download"
+    info = path.lstat()
+    marker = manifest.lstat()
+    if (
+        not stat.S_ISREG(marker.st_mode)
+        or marker.st_size > 512
+        or _identity(info) != json.loads(manifest.read_bytes())
+    ):
+        raise FileNotFoundError
+    return (
+        path,
+        info,
+        {
+            "id": key,
+            "sha256": digest,
+            "size_bytes": info.st_size,
+            "created_at": datetime.fromtimestamp(info.st_mtime, UTC),
+        },
+    )
+
+
+def download_snapshot(key: str) -> tuple[Path, os.stat_result, dict]:
+    return _download(get_config().data_dir / "backups", key)
+
+
+def recent_downloads() -> list[dict]:
+    config = get_config()
+    root = config.data_dir / "backups"
+    result = []
+    try:
+        if config.database_url or not stat.S_ISDIR(root.lstat().st_mode):
+            return []
+        for marker in sorted(root.glob("*.download"), reverse=True):
+            try:
+                result.append(_download(root, marker.stem)[2])
+            except (ValueError, OverflowError, OSError):
+                continue
+            if len(result) >= 5:
+                break
+    except OSError:
+        return []
+    return result
+
+
+def _publish_download() -> dict:
+    root = backup_dir()
+    if not stat.S_ISDIR(root.lstat().st_mode):
+        raise OSError("Invalid backup directory")
+    path = create_backup()
+    before = _identity(path.lstat())
+    with path.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if before != _identity(os.fstat(stream.fileno())) or before != _identity(path.lstat()):
+            raise OSError("Snapshot changed during hashing")
+    key = f"{path.stem.removeprefix('dashcam-')}-{digest}"
+    fd, name = tempfile.mkstemp(dir=root)
+    tmp = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as manifest:
+            manifest.write(json.dumps(before).encode("ascii"))
+            manifest.flush()
+            os.fsync(manifest.fileno())
+        os.replace(tmp, root / f"{key}.download")
+        _sync_directory(root)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return _download(root, key)[2]
+
+
+async def create_download() -> dict:
+    """One web process coalesces callers, including after a client disconnect."""
+    key = (asyncio.get_running_loop(), get_config().data_dir)
+    task = _creating.get(key)
+    if task is None:
+        task = asyncio.create_task(asyncio.to_thread(_publish_download))
+        _creating[key] = task
+
+        def finished(done: asyncio.Task) -> None:
+            _creating.pop(key, None)
+            if not done.cancelled():
+                done.exception()
+
+        task.add_done_callback(finished)
+    return await asyncio.shield(task)
 
 
 def create_pre_migration_backup(from_revision: str, to_revision: str) -> Path:

@@ -51,7 +51,14 @@ def _request_idle_cleanup(recording_id: int) -> None:
     """
     from app.workers.scheduler import get_scheduler
 
-    get_scheduler().request_idle_cleanup(recording_id)
+    if roles.is_cpu_assist():
+        from app.core import shared_state
+
+        shared_state.notify("request_plate_check", {"recording_id": recording_id})
+        return
+    scheduler = get_scheduler()
+    scheduler.request_idle_cleanup(recording_id)
+    scheduler.request_plate_check(recording_id)
 
 
 #: How often a running job reports progress. Frequent enough for a live UI, rare enough

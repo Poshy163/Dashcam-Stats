@@ -101,7 +101,7 @@ async def test_completed_or_partial_footage_notifies_once_after_committing(
     result = await puller.run_pull(info=unit.info)
     assert result.state is (RunState.OK if complete else RunState.PARTIAL)
     assert unit.path.read_bytes() == unit.payload
-    notify.assert_called_once_with()
+    notify.assert_called_once_with([unit.path.name])
 
 
 async def test_no_committed_footage_does_not_request_scan(prepared_unit, monkeypatch):
@@ -118,3 +118,65 @@ def test_shutdown_scheduler_does_not_start_background_work(scheduled, monkeypatc
     assert not module.request_ingest_scan()
     monkeypatch.setattr(module, "_scheduler", scheduled.scheduler)
     assert not module.request_ingest_scan()
+
+
+async def test_targeted_scans_coalesce_without_consuming_pending_full_walk(scheduled):
+    scheduler = scheduled.scheduler
+    scheduler._running = True
+    scheduler._backup_deferred["scan"] = 98
+    scheduler.request_ingest_scan(["a.ts", "b.ts"])
+    scheduler.request_ingest_scan(["b.ts", "c.ts"])
+    scheduled.clock.now = 102
+    assert await scheduler._run_due_ingest_scan()
+    expected = frozenset(["a.ts", "b.ts", "c.ts"])
+    scheduled.scan.assert_awaited_once_with(trigger="ingest", arrivals=expected)
+    assert scheduler._backup_deferred["scan"] == 98
+    assert scheduler._settling_scan_due_at == 192
+    scheduler.request_ingest_scan(["d.ts"])
+    scheduled.clock.now = 104
+    assert await scheduler._run_due_ingest_scan()
+    assert scheduler._settling_scan_due_at == 192
+    scheduled.clock.now = 192
+    scheduler.request_ingest_scan(["late.ts"])
+    assert await scheduler._run_due_settling_scan()
+    scheduled.scan.assert_awaited_with(trigger="ingest", arrivals=expected | {"d.ts"})
+    assert scheduler._ingest_scan_due_at == 194
+    scheduler._post_scan_maintenance.assert_not_awaited()
+    assert scheduled.queued.await_count == 3
+    await scheduler._run_scan()
+    scheduled.scan.assert_awaited_with(trigger="scheduled")
+    scheduler._post_scan_maintenance.assert_awaited_once()
+    assert scheduler._ingest_scan_due_at is None
+    assert scheduler._settling_paths is None
+
+
+async def test_unknown_or_oversized_handoff_keeps_full_reconciliation(scheduled, monkeypatch):
+    scheduler = scheduled.scheduler
+    scheduler._running = True
+    monkeypatch.setattr(module, "_MAX_INGEST_PATHS", 2)
+    scheduler.request_ingest_scan(["a.ts"])
+    scheduler.request_ingest_scan(["b.ts", "c.ts"])
+    scheduler.request_ingest_scan(["d.ts"])
+    scheduled.clock.now = 102
+    assert await scheduler._run_due_ingest_scan()
+    scheduled.scan.assert_awaited_once_with(trigger="ingest")
+    scheduler._post_scan_maintenance.assert_awaited_once()
+
+
+async def test_targeted_scan_handoff_reaches_the_other_process(scheduled, monkeypatch):
+    import asyncio
+
+    from app.workers import process
+
+    scheduler = scheduled.scheduler
+    scheduler._running = True
+    monkeypatch.setattr(process, "get_scheduler", lambda: scheduler)
+    monkeypatch.setattr(module.roles, "role", lambda: module.roles.WEB)
+    notify = Mock()
+    monkeypatch.setattr(module.shared_state, "notify", notify)
+    assert module.request_ingest_scan(["b.ts", "a.ts", "b.ts"])
+    notify.assert_called_once_with("request_ingest_scan", {"paths": ["a.ts", "b.ts"]})
+    handler = process.command_handlers(asyncio.Event())["request_ingest_scan"]
+    assert await handler(notify.call_args.args[1])
+    assert await scheduler._run_due_ingest_scan(now=102)
+    scheduled.scan.assert_awaited_once_with(trigger="ingest", arrivals=frozenset(["a.ts", "b.ts"]))

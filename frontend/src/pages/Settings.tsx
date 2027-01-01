@@ -131,6 +131,11 @@ export default function Settings() {
     onSuccess: refreshQueueAndAnalysis,
   })
   const restore = useMutation({ mutationFn: api.system.restore })
+  const createBackup = useMutation({
+    mutationFn: api.system.createBackup,
+    retry: false,
+    onSuccess: () => { void client.invalidateQueries({ queryKey: ['system-database'] }) },
+  })
   // Two mutations, because they are two different actions and the panel used to offer only
   // the first under a label that read as the second. "Run Now" called /retention/plan,
   // which evaluates and deletes nothing — so with deletion switched on, a user who pressed
@@ -160,6 +165,9 @@ export default function Settings() {
     enabled: active === 'advanced',
   })
   const snapshots = database.isError ? undefined : database.data?.localBackups
+  const downloads = database.data?.downloads ?? []
+  const availableDownloads = createBackup.data && !downloads.some(d => d.id === createBackup.data?.id)
+    ? [createBackup.data, ...downloads] : downloads
   const systemInfo = useQuery({ queryKey: ['system-info'], queryFn: api.system.info, enabled: active === 'advanced' })
 
   if (query.isLoading) return <Spinner label="Loading settings…" className="py-24" />
@@ -525,7 +533,10 @@ export default function Settings() {
                     <p className="hint">Uploading a valid database schedules it to replace the current database on the next container restart. The current database is saved first.</p>
                     {typeof database.data?.restoreMaxBytes === 'number' && <p className="hint">Maximum restore upload: {formatBytes(database.data.restoreMaxBytes, 2, 'iec')}.</p>}
                     <div className="mt-2 flex flex-wrap items-center gap-2">
-                      <a className="btn" href={api.system.backupUrl()}>Download database backup</a>
+                      <button type="button" className="btn" disabled={createBackup.isPending || restore.isPending}
+                        onClick={() => createBackup.mutate()}>
+                        {createBackup.isPending ? 'Preparing and verifying…' : 'Create database backup'}
+                      </button>
                       <label className="btn cursor-pointer focus-within:ring-2 focus-within:ring-accent">
                         Stage restore for next restart…
                         <input
@@ -544,6 +555,22 @@ export default function Settings() {
                         />
                       </label>
                     </div>
+                    <p className="hint">Each new backup uses local disk space. Repeat or resume a download from the same link. Refresh the inventory after a connection interruption.</p>
+                    {createBackup.isError && <p role="alert" className="text-sm text-state-error">{createBackup.error.message}</p>}
+                    {availableDownloads.length > 0 && (
+                      <section aria-label="Recent downloads" className="space-y-2">
+                        <h4 className="text-sm font-semibold">Recent backups ready to download</h4>
+                        {availableDownloads.map(d => (
+                          <div key={d.id} className="rounded-md bg-surface-sunken p-3">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-sm">{formatDateTime(d.createdAt)} · {formatBytes(d.sizeBytes, 2, 'iec')}</span>
+                              <a className="btn" href={api.system.backupUrl(d.id)}>Download database backup</a>
+                            </div>
+                            <p className="hint mt-2">SHA-256 <code className="break-all select-all">{d.sha256}</code></p>
+                          </div>
+                        ))}
+                      </section>
+                    )}
                     {restore.isPending && <p className="hint mt-2">Validating and staging the restore…</p>}
                     {restore.data && <p className="mt-2 text-sm text-state-ok">{restore.data.message}</p>}
                     {restore.isError && <p className="mt-2 text-sm text-state-error">{restore.error.message}</p>}
@@ -1134,7 +1161,8 @@ function ArchiveEstimate({ status, updatedAt, retry = false }: {
   }
   if (etaSeconds == null) return <p className="hint">Estimating time remaining…</p>
   const active = status.running > 0 && !status.paused && !status.backupActive && !status.analysisActive
-  const finish = new Date(updatedAt + etaSeconds * 1000)
+  const finishSeconds = retry && status.drainEtaSeconds !== undefined ? status.drainEtaSeconds : etaSeconds
+  const finish = finishSeconds == null ? null : new Date(updatedAt + finishSeconds * 1000)
   const encoder = etaEncoder === 'hevc_vaapi' ? 'Intel VAAPI ' : etaEncoder === 'libx265' ? 'CPU x265 ' : ''
   const sample = etaParallel
     ? `${etaSamples.toLocaleString()} clips in ${etaBatches.toLocaleString()} recent parallel batches`
@@ -1142,12 +1170,12 @@ function ArchiveEstimate({ status, updatedAt, retry = false }: {
   return (
     <div className="space-y-1">
       <p className="text-sm font-medium">
-        Estimated processing time left · {archiveDuration(etaSeconds)}
+        {retry && status.drainEtaSeconds !== undefined ? 'Current queue only' : 'Estimated processing time left'} · {archiveDuration(etaSeconds)}
         {clipsPerHour != null && ` · ${clipsPerHour.toLocaleString(undefined, { maximumFractionDigits: 1 })} clips/hour`}
       </p>
-      {active && (
+      {active && finish && (
         <p className="text-sm">
-          Estimated finish · <time dateTime={finish.toISOString()}>{finish.toLocaleString(undefined, {
+          Estimated finish{retry && status.drainEtaSeconds !== undefined ? ' at the recent arrival rate' : ''} · <time dateTime={finish.toISOString()}>{finish.toLocaleString(undefined, {
             timeZone: display?.timezone, weekday: 'short', day: 'numeric', month: 'short',
             hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
           })}</time>
@@ -1271,7 +1299,7 @@ function ArchiveReasons({ status }: { status: HevcArchiveStatus }) {
 
 function CpuRetryPanel({ status, updatedAt }: { status: HevcArchiveStatus; updatedAt: number }) {
   if (!status.cpuRetry) return null
-  const { workerLimit, temperatureC, thermalState, pauseC, resumeC } = status.cpuRetry
+  const { workerLimit, temperatureC, thermalState, pauseC, resumeC, arrivals, decisions, windowHours, netPerHour } = status.cpuRetry
   // Only the pause signals are shared. Intel batches and their timings belong to the main queue.
   const retry: HevcArchiveStatus = {
     ...status.cpuRetry,
@@ -1306,6 +1334,17 @@ function CpuRetryPanel({ status, updatedAt }: { status: HevcArchiveStatus; updat
         Archive totals include these results. The estimate covers only the current retry queue.
       </p>
       <ArchiveCounters status={retry} held={!!thermalHold} />
+      {retry.enabled && windowHours != null && arrivals != null && decisions != null && netPerHour != null && (
+        <div className="rounded-md bg-surface-sunken px-3 py-2 text-xs">
+          <p className="tabular">Last {windowHours} hours · {arrivals.toLocaleString()} potential retries · {decisions.toLocaleString()} finished</p>
+          <p className="mt-1 text-content-muted">
+            {netPerHour > 0 ? 'Demand exceeds completions by ' + netPerHour.toLocaleString(undefined, { maximumFractionDigits: 1 }) + ' clips per hour. No finish date at this rate.'
+              : netPerHour < 0 ? 'Finishing ' + Math.abs(netPerHour).toLocaleString(undefined, { maximumFractionDigits: 1 }) + ' more clips per hour than are arriving.'
+              : 'Arrivals and completions are balanced.'}
+          </p>
+        </div>
+      )}
+
       {!thermalHold && <ArchiveEstimate status={retry} updatedAt={updatedAt} retry />}
       {retry.lastReason && (
         <p className="hint break-words">Latest retry note · {archiveNote(retry.lastReason)}</p>

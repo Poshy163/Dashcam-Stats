@@ -151,7 +151,7 @@ _SAFE_URL = re.compile(
 
 
 def is_safe_name(name: str) -> bool:
-    return bool(_SAFE_NAME.match(name)) and ".." not in name
+    return bool(_SAFE_NAME.fullmatch(name)) and ".." not in name
 
 
 def is_safe_url(url: str) -> bool:
@@ -680,6 +680,15 @@ async def inventory(address: str, source: str) -> list[RemoteFile]:
 LOCKED_DIRNAME = "LockVideo"
 
 
+def _locked_directory(path: str) -> bool:
+    return path.rstrip("/").rsplit("/", 1)[-1] == LOCKED_DIRNAME
+
+
+def camera_locked(item: RemoteFile, default_directory: str = "") -> bool:
+    """A recording seen in either locked listing must never be reclaimed."""
+    return item.also_locked or _locked_directory(item.directory or default_directory)
+
+
 async def resolve_locked(address: str, source: str) -> str:
     """The unit's locked-recording directory, or "" if it has none.
 
@@ -1172,7 +1181,7 @@ async def delete(address: str, source: str, names: list[str]) -> int:
     the card turns a targeted delete into a broad one -- ``a b.ts`` removes two files, and
     a name containing ``*`` removes everything matching it.
     """
-    if not names:
+    if not names or _locked_directory(source):
         return 0
     await shell(address, f"cd '{source}' && rm -f {_quoted_list(names)}")
     return len(names)
@@ -1186,7 +1195,7 @@ async def delete_if_unchanged(address: str, source: str, items: list[RemoteFile]
     server never received. Each comparison and unlink execute in one remote shell so no
     extra control round trip is needed per file. A changed or vanished file is retained.
     """
-    if not items:
+    if not items or _locked_directory(source):
         return 0
     if any(ch in source for ch in "'\r\n"):
         raise AdbError(
@@ -1195,12 +1204,16 @@ async def delete_if_unchanged(address: str, source: str, items: list[RemoteFile]
 
     clauses: list[str] = []
     for item in items:
+        if camera_locked(item):
+            continue
         name = _checked(item.name)
         expected = f"{item.size}|{item.mtime}"
         clauses.append(
             f"[ \"$(stat -c '%s|%Y' '{name}' 2>/dev/null)\" = '{expected}' ] "
             f"&& rm -f '{name}' && echo deleted"
         )
+    if not clauses:
+        return 0
     # The explicit exit is load-bearing: without it, a failed ``cd`` followed by the
     # semicolon-separated later clauses would inspect and delete in the shell's original
     # directory. Failure returns no deletion acknowledgements and therefore retains all.
@@ -1277,6 +1290,35 @@ def _pinned_remote_unchanged(name: str) -> str:
     )
 
 
+async def locked_digest(address: str, item: RemoteFile, *, timeout: float = 15.0) -> str | None:
+    """Read a complete incident checksum, never a deletion token.
+
+    A name in both directories is ambiguous. Do not authenticate the ordinary
+    file as a substitute for the driver-protected one.
+    """
+    if item.also_locked or not camera_locked(item) or not math.isfinite(timeout) or timeout <= 0:
+        return None
+    source, name = _verified_remote_inputs(item.directory, item)
+    command = (
+        f"cd '{source}' || exit 0; "
+        + _pinned_remote_probe(name)
+        + "sum=$(sha256sum <&7 2>/dev/null) || exit 0; "
+        + _pinned_remote_unchanged(name)
+        + ' && printf \'%s\\n%s\\n\' "$before" "$sum"; exit 0'
+    )
+    try:
+        reply = await shell(address, command, timeout=timeout)
+    except (AdbError, TimeoutError):
+        return None
+    lines = reply.splitlines()
+    if len(lines) != 2 or not _matches_verified_identity(lines[0], item):
+        return None
+    digest, separator, filename = lines[1].partition("  ")
+    if not separator or filename != "-" or not _VERIFIED_SHA256.fullmatch(digest):
+        return None
+    return digest
+
+
 async def verify_remote_file(
     address: str,
     source: str,
@@ -1335,7 +1377,8 @@ async def delete_verified_remote_file(
     """
     source, name = _verified_remote_inputs(source, item)
     if (
-        (verified.address, verified.source, verified.name, verified.size, verified.mtime)
+        camera_locked(item, source)
+        or (verified.address, verified.source, verified.name, verified.size, verified.mtime)
         != (normalised_address(address), source, name, item.size, item.mtime)
         or not _VERIFIED_SHA256.fullmatch(verified.sha256)
         or not _matches_verified_identity(verified.identity, item)

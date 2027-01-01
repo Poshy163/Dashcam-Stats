@@ -23,7 +23,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_config
 from app.core.logging import get_logger
-from app.core.paths import is_mount_point, is_within, is_writable, measure_tree
+from app.core.paths import (
+    is_mount_point,
+    is_within,
+    is_writable,
+    measure_archive_count,
+    measure_tree,
+)
 from app.core.settings_service import get_settings_service
 from app.db.models import Recording
 
@@ -88,9 +94,8 @@ async def evaluate_safety(
 
     ``measure_max_age_s`` bounds how stale the file-count walk may be. It defaults to zero,
     meaning always measure, because every caller that is deciding whether to *delete* needs
-    a count of the share that is in front of it right now. ``/api/status`` is the exception:
-    it wants one boolean off a report it renders every ten seconds, and re-walking a
-    twenty-thousand file share for that is the single most expensive thing the API does.
+    a fresh count and size. A positive value is for archive admission only and
+    intentionally omits byte totals. Do not pass that report to retention.
     """
     settings = get_settings_service()
     report = SafetyReport(ok=False)
@@ -175,10 +180,14 @@ async def evaluate_safety(
 
         # --- 5. contains a plausible number of files ----------------------------------
         extensions = await settings.media_extensions()
-        total_bytes, file_count = await measure_tree(
-            resolved, extensions, max_age_s=measure_max_age_s
-        )
-        report.total_bytes = total_bytes
+        if measure_max_age_s > 0:
+            # Archive admission checks only the count. Retention always uses
+            # the separate fresh measurement below, including exact bytes.
+            file_count = await measure_archive_count(
+                resolved, extensions, max_age_s=measure_max_age_s
+            )
+        else:
+            report.total_bytes, file_count = await measure_tree(resolved, extensions, max_age_s=0)
         report.file_count = file_count
 
         minimum = int(settings.get_nowait("storage.min_expected_files"))

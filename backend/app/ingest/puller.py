@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
+from typing import TypeVar
 
 from app.config import get_config
 from app.core.backup_priority import prioritize_footage_transfer
@@ -41,6 +42,7 @@ from app.ingest import (
     obd_control,
     origin,
     parked_filter,
+    protected_originals,
     radio_coordinator,
     radios,
     transport,
@@ -689,7 +691,7 @@ async def _reclaim(
     grouped: dict[str, list[RemoteFile]] = {}
     for item in items:
         directory = item.directory or (info.source or "")
-        if directory:
+        if directory and not adb.camera_locked(item, directory):
             grouped.setdefault(directory, []).append(item)
     removed = 0
     for directory, directory_items in grouped.items():
@@ -1200,11 +1202,33 @@ _Removed = dict[str, int] | set[str]
 
 def _removed(seen: _Removed, item: RemoteFile, name: str) -> bool:
     """A new camera incident or a changed source size overrides an old tombstone."""
-    if item.also_locked or item.directory.rstrip("/").rsplit("/", 1)[-1] == adb.LOCKED_DIRNAME:
+    if adb.camera_locked(item):
         return False
     # Older standalone callers supply explicit names. The library lookup always
     # supplies original camera sizes, including for converted recordings.
     return seen.get(name) == item.size if isinstance(seen, dict) else name in seen
+
+
+_Staged = TypeVar("_Staged")
+
+
+async def _join_staging(task: asyncio.Task[_Staged]) -> _Staged:
+    """Cancellation must not hand staging to a new owner mid-rename or flush."""
+    cancelled = False
+    try:
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                cancelled = True
+        return task.result()
+    finally:
+        if cancelled:
+            raise asyncio.CancelledError
+
+
+async def _staging_io(operation: Callable[[], _Staged]) -> _Staged:
+    return await _join_staging(asyncio.create_task(asyncio.to_thread(operation)))
 
 
 async def _rescue_partials(
@@ -1252,14 +1276,18 @@ async def _rescue_partials(
     # while today's never gets a turn. A rescued partial is the same class of file and was
     # not being given the same guard.
     seen = already_seen or set()
-    candidates = [
-        item
-        for item in orphans
-        if not (footage / item.name[len(adb.PARTIAL_PREFIX) :]).exists()
-        and not (footage / item.name).exists()
-        and not _removed(seen, item, item.name[len(adb.PARTIAL_PREFIX) :])
-        and not _removed(seen, item, item.name)
-    ]
+
+    def missing_partials() -> list[RemoteFile]:
+        return [
+            item
+            for item in orphans
+            if not (footage / item.name[len(adb.PARTIAL_PREFIX) :]).exists()
+            and not (footage / item.name).exists()
+            and not _removed(seen, item, item.name[len(adb.PARTIAL_PREFIX) :])
+            and not _removed(seen, item, item.name)
+        ]
+
+    candidates = await asyncio.to_thread(missing_partials) if orphans else []
     if candidates:
         fit = await _fit_plan_to_space(candidates, footage, get_status())
         if fit and backlog is not None:
@@ -1279,20 +1307,25 @@ async def _rescue_partials(
 
     expected: dict[str, int] = {}
     by_target: dict[str, RemoteFile] = {}
-    for item in candidates:
-        staged = staging / item.name
-        if not staged.is_file():
-            continue
-        target = item.name[len(adb.PARTIAL_PREFIX) :]
-        try:
-            staged.rename(staging / target)
-        except OSError as exc:
-            log.debug("could not stage a rescued recording", name=item.name, error=redact(exc))
-            continue
-        expected[target] = item.size
-        by_target[target] = item
 
-    committed = await asyncio.to_thread(commit, staging, footage, expected)
+    def file_partials() -> list[str]:
+        if not _direct_staging(staging):
+            return []
+        for item in candidates:
+            staged = staging / item.name
+            target = item.name[len(adb.PARTIAL_PREFIX) :]
+            try:
+                if not staged.is_file() or (staging / target).exists():
+                    continue
+                staged.rename(staging / target)
+            except OSError as exc:
+                log.debug("could not stage a rescued recording", name=item.name, error=redact(exc))
+                continue
+            expected[target] = item.size
+            by_target[target] = item
+        return commit(staging, footage, expected)
+
+    committed = await _staging_io(file_partials)
     if committed:
         log.info(
             "rescued cut-short recordings into the library",
@@ -1332,9 +1365,7 @@ async def _remember_locked_sources(
     locked = [
         footage / item.name
         for item in inventory
-        if (item.also_locked or item.directory.rstrip("/").rsplit("/", 1)[-1] == adb.LOCKED_DIRNAME)
-        and adb.is_safe_name(item.name)
-        and not item.name.endswith("\n")
+        if adb.camera_locked(item) and adb.is_safe_name(item.name)
     ]
     if not locked or not (await safety)[0]:
         return
@@ -1361,7 +1392,8 @@ def delta(
 ) -> DeltaPlan:
     """Decide what to fetch.
 
-    Size-based, never checksummed. Comparing sizes costs one ``stat`` per local file and
+    Ordinarily size-based. Late camera locks require separate full-content checks.
+    Comparing sizes costs one ``stat`` per local file and
     makes a truncated arrival self-healing: a file cut short when the car pulled away has
     the wrong size, so the next window fetches it again without anyone tracking that it was
     partial. Checksumming would read both copies in full to learn the same thing.
@@ -1420,7 +1452,20 @@ def delta(
             # Only an exact original-size and local-derivative stat match suppresses
             # backlog. The derivative is never a candidate for card reclamation,
             # even if its size coincidentally matches a newly reused camera name.
-            if not regular or receipt != (item.size, local_stat.st_size, local_stat.st_mtime_ns):
+            if (
+                receipt is not None
+                and regular
+                and receipt[1:] == (local_stat.st_size, local_stat.st_mtime_ns)
+                and adb.camera_locked(item)
+            ):
+                # Leave the HEVC alone. A later verification step binds this
+                # particular locked copy to a full, pinned camera digest.
+                plan.backlog_files += 1
+                plan.backlog_bytes += item.size
+                if camera == "both" or item.name.endswith(f"_{camera}.ts"):
+                    plan.files.append(item)
+                    plan.late_locks[item.name] = receipt
+            elif not regular or receipt != (item.size, local_stat.st_size, local_stat.st_mtime_ns):
                 plan.backlog_files += 1
                 plan.backlog_bytes += item.size
                 log.warning("deferring recording with unsettled archive identity", file=item.name)
@@ -1429,7 +1474,9 @@ def delta(
         if same:
             # This is an unverified candidate, never permission to unlink. The optional
             # cleanup pass compares full hashes and preserves a durable independent copy.
-            if camera == "both" or item.name.endswith(f"_{camera}.ts"):
+            if not adb.camera_locked(item) and (
+                camera == "both" or item.name.endswith(f"_{camera}.ts")
+            ):
                 plan.duplicate_candidates.append(item)
             continue
 
@@ -1910,6 +1957,24 @@ async def _fit_plan_to_space(
     return fit
 
 
+def _file_arrivals(
+    staging: Path,
+    footage: Path,
+    expected: dict[str, int],
+    protected: dict[str, protected_originals.Original],
+) -> list[str]:
+    """Use the same publication rules for pipeline work and interrupted-stream salvage."""
+    ordinary = {name: size for name, size in expected.items() if name not in protected}
+    filed = commit(staging, footage, ordinary) if ordinary else []
+    for name in expected.keys() & protected.keys():
+        try:
+            protected_originals.publish(staging, footage, protected[name])
+            filed.append(name)
+        except OSError as exc:
+            log.warning("protected original still pending", file=name, error=redact(exc))
+    return filed
+
+
 def commit(staging: Path, footage: Path, expected: dict[str, int]) -> list[str]:
     """Move only whole files into the footage directory.
 
@@ -2355,22 +2420,6 @@ async def _await_event_mirror(
         )
 
 
-async def _join_staging_cleanup(task: asyncio.Task[None]) -> None:
-    """Keep run ownership until the uninterruptible staging deletion thread exits."""
-    cancelled = False
-    while not task.done():
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError:
-            cancelled = True
-    # Retrieve any filesystem failure even when cancellation is being propagated.
-    try:
-        task.result()
-    finally:
-        if cancelled:
-            raise asyncio.CancelledError
-
-
 def start_run(
     *, trigger: str, info: UnitInfo | None = None, continuation: bool = False
 ) -> asyncio.Task[RunResult]:
@@ -2502,7 +2551,7 @@ async def run_pull(
             # this thread can still delete a subsequent run's staged arrivals.
             for task in staging_cleanup_tasks:
                 with contextlib.suppress(Exception):
-                    await _join_staging_cleanup(task)
+                    await _join_staging(task)
         finally:
             try:
                 # Includes settings/path initialization before the inner try, and
@@ -2548,6 +2597,7 @@ async def _run_pull_started(
     lifecycle = _run_lifecycle.get()
     accounting = lifecycle.accounting if lifecycle is not None else RunAccounting()
     committed: list[str] = []
+    protected: dict[str, protected_originals.Original] = {}
     expected: dict[str, int] = {}
     initial_backlog_sizes: dict[str, int] = {}
     interrupted_error: str | None = None
@@ -2764,16 +2814,23 @@ async def _run_pull_started(
             time.time() + skew,
             camera=str(_get("camera_filter", "both")),
         )
+        camera = str(_get("camera_filter", "both"))
+        pending_locks = await protected_originals.resolve(
+            info.address, footage, plan, camera, protected, status.cancel_event.is_set
+        )
         # Growth filtering removes candidates but leaves their backlog intact.
         # Remember them first so a later sweep cannot count the same file twice.
         initial_backlog_sizes = {
             item.name: item.size
-            for item in [*plan.files, *(item for item, _ in filtered_inventory.deferred)]
+            for item in [
+                *plan.files,
+                *pending_locks,
+                *(item for item, _ in filtered_inventory.deferred),
+            ]
         }
-        camera = str(_get("camera_filter", "both"))
         accounting.inventory(
             datetime.now(UTC),
-            [*plan.files, *(item for item, _ in filtered_inventory.deferred)],
+            [*plan.files, *pending_locks, *(item for item, _ in filtered_inventory.deferred)],
             camera,
         )
         if camera != "both":
@@ -3270,7 +3327,9 @@ async def _run_pull_started(
         async def _commit_and_reclaim_chunk(chunk: list[RemoteFile]) -> None:
             chunk_expected = {item.name: item.size for item in chunk}
             with timed_operation("publish_batch"):
-                chunk_committed = await asyncio.to_thread(commit, staging, footage, chunk_expected)
+                chunk_committed = await _staging_io(
+                    partial(_file_arrivals, staging, footage, chunk_expected, protected)
+                )
             if chunk_committed:
                 committed.extend(chunk_committed)
                 accounting.commit(chunk_committed, chunk_expected)
@@ -3278,7 +3337,11 @@ async def _run_pull_started(
                     if radio_transition is not None:
                         radio_transition.raise_if_lease_lost()
                     by_name = {item.name: item for item in chunk}
-                    to_reclaim = [by_name[name] for name in chunk_committed if name in by_name]
+                    to_reclaim = [
+                        by_name[name]
+                        for name in chunk_committed
+                        if name in by_name and name not in protected
+                    ]
                     if to_reclaim:
                         with timed_operation("card_reclaim"):
                             await _reclaim(info, to_reclaim, lease=radio_transition)
@@ -3316,7 +3379,7 @@ async def _run_pull_started(
             await pipeline.close()
             committed_names = set(committed)
             remaining = [item for item in files if item.name not in committed_names]
-            if remaining and staging.is_dir():
+            if remaining:
                 await _commit_and_reclaim_chunk(remaining)
             return part
 
@@ -3363,9 +3426,12 @@ async def _run_pull_started(
                 time.time() + skew,
                 camera=str(_get("camera_filter", "both")),
             )
+            pending_locks = await protected_originals.resolve(
+                info.address, footage, more, camera, protected, status.cancel_event.is_set
+            )
             accounting.inventory(
                 datetime.now(UTC),
-                [*more.files, *(item for item, _ in sweep_inventory.deferred)],
+                [*more.files, *pending_locks, *(item for item, _ in sweep_inventory.deferred)],
                 camera,
             )
             status.set_policy_deferred(more)
@@ -3654,10 +3720,12 @@ async def _run_pull_started(
             remaining_expected = {
                 name: size for name, size in expected.items() if name not in set(committed)
             }
-            if remaining_expected and staging.is_dir():
+            if remaining_expected:
                 with contextlib.suppress(Exception):
                     committed.extend(
-                        await asyncio.to_thread(commit, staging, footage, remaining_expected)
+                        await _staging_io(
+                            partial(_file_arrivals, staging, footage, remaining_expected, protected)
+                        )
                     )
             committed = list(dict.fromkeys(committed))
             accounting.commit(committed, expected)
@@ -3708,7 +3776,7 @@ async def _run_pull_started(
         if preflight:
             await asyncio.gather(*preflight, return_exceptions=True)
         for task in staging_cleanup_tasks:
-            await _join_staging_cleanup(task)
+            await _join_staging(task)
 
         if info is not None:
             await _cleanup_existing_duplicates(
@@ -3724,14 +3792,15 @@ async def _run_pull_started(
 
         if result.seconds <= 0:
             result.seconds = time.monotonic() - started
-        if committed:
+        visible_committed = [name for name in committed if name not in protected]
+        if visible_committed:
             # Discover only after the batch (including partial/salvaged arrivals), never
             # once per chunk. The scheduler serializes and coalesces this with its normal
             # scans, honors scanner.enabled/auto_process, and supplies settling retries.
             from app.workers import scheduler
 
             try:
-                scheduler.request_ingest_scan()
+                scheduler.request_ingest_scan(visible_committed)
             except Exception as exc:
                 log.error("could not notify scanner about committed footage", error=redact(exc))
         lifecycle = _run_lifecycle.get()

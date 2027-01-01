@@ -36,6 +36,75 @@ async def _rows() -> dict[str, Recording]:
         return {row.rel_path: row for row in await session.scalars(select(Recording))}
 
 
+async def test_arrival_only_scan_never_walks_or_reconciles_other_files(
+    db_session, app_config, monkeypatch
+):
+    root = app_config.footage_dir
+    scanner = Scanner(root)
+    first, second, third = _clips(root, 3)
+    await scanner.scan()
+    first.unlink()
+    hidden = root / ".protected-originals"
+    hidden.mkdir()
+    (hidden / "copy.ts").write_bytes(b"protected")
+    fourth = root / "incoming.ts"
+    fourth.write_bytes(b"new")
+    old = time.time() - 3600
+    os.utime(fourth, (old, old))
+    with monkeypatch.context() as local:
+        local.setattr(scanner, "_walk", lambda *_: pytest.fail("partial scan enumerated the share"))
+        local.setattr(scanner, "_mark_missing", lambda *_: pytest.fail("partial deletion verdict"))
+        local.setattr(discovery, "apply_known_damaged_policy", lambda *_: pytest.fail("policy ran"))
+        calls = []
+        local.setattr(discovery, "forget_tree_measurements", lambda: calls.append(True))
+        result = await scanner.scan(
+            trigger="ingest",
+            arrivals=frozenset(
+                [
+                    second.name,
+                    third.name,
+                    fourth.name,
+                    "../foreign.ts",
+                    ".protected-originals/copy.ts",
+                    str(fourth),
+                ]
+            ),
+        )
+        assert (result.seen, result.new, result.missing, result.errors) == (3, 1, 0, 0)
+        assert calls
+        rows = await _rows()
+        assert len(rows) == 4 and not rows[first.name].file_missing
+        assert (await scanner.scan(trigger="ingest", arrivals=frozenset())).missing == 0
+    assert (await scanner.scan()).missing == 1
+    rows = await _rows()
+    assert rows[first.name].file_missing and len(rows) == 4
+
+
+async def test_initial_scanner_probe_omits_wide_fields(db_session, app_config):
+    from sqlalchemy import event
+
+    from app.db.session import get_engine
+
+    root = app_config.footage_dir
+    _clips(root, 2)
+    scanner = Scanner(root)
+    await scanner.scan()
+    queries = []
+
+    def capture(_conn, _cursor, statement, *_):
+        if "recordings.rel_path IN (" in statement:
+            queries.append(statement)
+
+    engine = get_engine().sync_engine
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        result = await scanner.scan()
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+    assert result.seen == 2 and not result.errors
+    assert len(queries) == 1 and "recordings.probe_json" not in queries[0]
+
+
 @pytest.mark.sqlite_only
 async def test_slow_share_leaves_sqlite_writer_free_between_publications(
     db_session, app_config, monkeypatch

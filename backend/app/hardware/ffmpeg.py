@@ -418,7 +418,9 @@ def archive_launch_slot(cancel: Callable[[], bool] | None) -> Iterator[None]:
         if cancel is not None and cancel():
             raise RuntimeError("cancelled")
         if time.monotonic() >= deadline:
-            raise RuntimeError("ffmpeg_timeout")
+            # No child started. Let the scheduler retry without blaming
+            # either encoder or replacing the original skip with an error.
+            raise RuntimeError("cancelled")
         time.sleep(_SHARED_LAUNCH_POLL_S)
     try:
         # A preceding software decode may have skipped the post-spawn wait.
@@ -820,6 +822,39 @@ async def run_archive_encoder(
         await run(cmd, output, cancel, timeout)
 
 
+class ArchiveEncoderFailure(RuntimeError):
+    """Reject every diagnostic, but only penalise the device for a driver fault."""
+
+    def __init__(self, diagnostics: bytes) -> None:
+        super().__init__("ffmpeg_failed")
+        excerpt = diagnostics.lower()
+        # Never retain stderr or a path in the exception. A short write,
+        # input decode error or unknown exit is not a driver diagnosis.
+        self.driver_fault = not any(
+            marker in excerpt
+            for marker in (
+                b"input/output error",
+                b"no space left",
+                b"cannot allocate memory",
+                b"resource temporarily unavailable",
+                b"error while decoding",
+            )
+        ) and any(
+            marker in excerpt
+            for marker in (
+                b"failed to initialise vaapi",
+                b"failed to initialize vaapi",
+                b"no va display found",
+                b"no usable encoding entrypoint",
+                b"no usable encoding profile",
+                b"failed to create encode pipeline",
+                b"failed to end picture encode",
+                b"error while opening encoder",
+                b"unknown encoder 'hevc_vaapi'",
+            )
+        )
+
+
 async def _archive_child(
     cmd: list[str], output: BinaryIO, cancel: Callable[[], bool], timeout: float
 ) -> None:
@@ -827,7 +862,7 @@ async def _archive_child(
         async with asyncio.timeout(timeout):
             if cancel():
                 raise RuntimeError("cancelled")
-            # Error-only logging. Never buffer or disclose diagnostics from the recording.
+            # Classify only a bounded excerpt, without logging or storing media diagnostics.
             with tempfile.TemporaryFile() as errors:
                 proc = await _spawn_media(
                     cmd,
@@ -843,7 +878,8 @@ async def _archive_child(
                         if cancel():
                             raise RuntimeError("cancelled")
                         if proc.returncode or os.fstat(errors.fileno()).st_size:
-                            raise RuntimeError("ffmpeg_failed")
+                            errors.seek(0)
+                            raise ArchiveEncoderFailure(errors.read(8192))
                         if proc.returncode is not None:
                             return
                         await asyncio.sleep(0.1)

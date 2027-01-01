@@ -44,6 +44,7 @@ async def test_opt_in_retries_unchanged_source_once(missed, monkeypatch):
     status = await get_status()
     assert not status["cpu_retry"]["enabled"]
     assert status["cpu_retry"]["eligible"] == 1 and not await retry()
+    assert status["cpu_retry"]["arrivals"] == 1 and status["cpu_retry"]["decisions"] == 0
     assert not await tick()
     await get_settings_service().set(KEY, True)
     original = archive.transcode
@@ -65,6 +66,8 @@ async def test_opt_in_retries_unchanged_source_once(missed, monkeypatch):
     cpu = status["cpu_retry"]
     assert cpu["completed"] == status["completed"] == 1
     assert cpu["worker_limit"] == 1
+    assert cpu["arrivals"] == cpu["decisions"] == 1
+    assert cpu["net_per_hour"] == 0 and cpu["drain_eta_seconds"] is None
     assert cpu["saved_bytes"] == status["saved_bytes"] == len(BEFORE) - len(AFTER)
     assert cpu["eta_samples"] == status["eta_samples"] == 1
     assert cpu["eligible"] == cpu["running"] == status["skipped"] == 0
@@ -284,6 +287,7 @@ async def test_competing_claims_and_primary_history(pair, monkeypatch):
     rear = pair[1][0]
     status = await get_status()
     assert status["cpu_retry"]["eligible"] == 1 and status["parallel_fallbacks"] == 2
+    assert status["cpu_retry"]["arrivals"] == 1  # Rear size misses never enter this queue.
     ready = asyncio.Barrier(2)
     claim = archive._claim_retry
 
@@ -378,6 +382,22 @@ async def test_cpu_failure_rolls_back_without_requeue(missed, monkeypatch):
     status = await get_status()
     assert status["cpu_retry"]["errors"] == 1
     assert status["cpu_retry"]["last_reason"] == "publication_failed"
+
+
+async def test_cpu_retry_is_bound_to_the_verified_digest(missed, monkeypatch):
+    await get_settings_service().set(KEY, True)
+    src, _ = missed
+    probe = archive.probe
+
+    async def change(path):
+        result = await probe(path)
+        path.write_bytes(AFTER[::-1])
+        return result
+
+    monkeypatch.setattr(archive, "probe", change)
+    assert not await retry()
+    assert src.read_bytes() == BEFORE and not store.archiving(src)
+    assert (await get_status())["cpu_retry"]["eligible"] == 1
 
 
 async def test_single_cpu_slot_can_run_alongside_both_intel_encoders(

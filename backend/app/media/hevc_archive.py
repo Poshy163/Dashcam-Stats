@@ -20,14 +20,16 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import BinaryIO
 
-from sqlalchemy import and_, exists, func, select, update
+from sqlalchemy import and_, exists, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.openvino_session import gpu_backend_disabled, gpu_context_failed
 from app.core import roles, shared_state
 from app.core.backup_priority import _transfers_active
 from app.core.logging import get_logger
+from app.core.metrics import timed_operation
 from app.core.paths import PathTraversalError, forget_tree_measurements, safe_join
+from app.core.process_lock import try_acquire
 from app.core.settings_service import get_settings_service
 from app.db.models import (
     HevcArchive,
@@ -39,7 +41,13 @@ from app.db.models import (
     utcnow,
 )
 from app.db.session import session_scope
-from app.hardware.ffmpeg import archive_pair_slot, intel_media_lock, probe, run_archive_encoder
+from app.hardware.ffmpeg import (
+    ArchiveEncoderFailure,
+    archive_pair_slot,
+    intel_media_lock,
+    probe,
+    run_archive_encoder,
+)
 from app.media import hevc_store as store
 from app.media import hevc_thermal
 from app.media.hevc_codec import (
@@ -51,7 +59,14 @@ from app.media.hevc_codec import (
     failure_summary,
     transcode,
 )
-from app.media.hevc_eta import BETWEEN_CLIPS_S, CPU_SLOTS, ETA_WINDOW, cpu_eta
+from app.media.hevc_eta import (
+    BETWEEN_CLIPS_S,
+    CPU_SLOTS,
+    CPU_WINDOW_HOURS,
+    ETA_WINDOW,
+    cpu_eta,
+    cpu_flow,
+)
 from app.media.hevc_eta import eta as _eta
 from app.retention.idle import spared_condition
 from app.retention.safety import evaluate_safety
@@ -207,6 +222,21 @@ async def _archive_totals(session: AsyncSession, cooling: dict) -> tuple[dict, d
     # A CPU retry owns the original size skip's row. Count that skip at
     # primary_at (always written in UTC), even midway through the retry.
     previous = proof["primary_at"].as_string()
+    flow_start = now - timedelta(hours=CPU_WINDOW_HOURS)
+    in_window = HevcArchive.updated_at.between(flow_start, now)
+    # A claim overwrites the primary row, even when it is still in flight.
+    # Count the original decision only once, at its own time, in the same
+    # aggregate as the retry outcomes so a concurrent claim cannot double it.
+    incoming = or_(
+        and_(retry, previous.between(flow_start.isoformat(), now.isoformat())),
+        and_(
+            ~retry,
+            in_window,
+            HevcArchive.state == "skipped",
+            HevcArchive.detail == "size_savings",
+            func.lower(proof["path"].as_string()).endswith("_camera_0.ts", autoescape=True),
+        ),
+    )
     rows = await session.execute(
         select(
             HevcArchive.state,
@@ -227,6 +257,8 @@ async def _archive_totals(session: AsyncSession, cooling: dict) -> tuple[dict, d
                 for hours, start in since.items()
             ),
             func.count().filter(retry).label("retries"),
+            func.count().filter(incoming).label("retry_arrivals"),
+            func.count().filter(retry, in_window).label("retry_decisions"),
             func.sum(saved).filter(retry).label("retry_saved"),
             func.count().filter(proof["encoder"].as_string() == "hevc_vaapi").label("intel"),
             func.count().filter(proof["low_power"].as_boolean().is_(True)).label("parallel"),
@@ -252,8 +284,10 @@ async def _archive_totals(session: AsyncSession, cooling: dict) -> tuple[dict, d
     latest = None
     cpu = {"completed": 0, "skipped": 0, "errors": 0, "saved_bytes": 0}
     overall = {**cpu, "intel_completed": 0, "parallel_completed": 0, "parallel_fallbacks": 0}
+    cpu.update(arrivals=0, decisions=0)
     reasons = {"skipped": [], "error": []}
     for row in rows:
+        cpu["arrivals"] += row.retry_arrivals
         overall["parallel_fallbacks"] += row.fallbacks
         for hours, window in windows.items():
             window["skipped"] += getattr(row, f"prior_{hours}")
@@ -269,6 +303,7 @@ async def _archive_totals(session: AsyncSession, cooling: dict) -> tuple[dict, d
         else:
             continue
         key = "errors" if row.state == "error" else row.state
+        cpu["decisions"] += row.retry_decisions
         for hours, window in windows.items():
             window[key] += getattr(row, f"decisions_{hours}")
         overall[key] += row.total
@@ -302,8 +337,9 @@ async def _archive_totals(session: AsyncSession, cooling: dict) -> tuple[dict, d
 
 
 async def _retry_status(
-    session: AsyncSession, active: list[dict], totals: dict, heat: dict
+    session: AsyncSession, active: list[dict], totals: dict, summary: dict
 ) -> dict:
+    heat = summary["cpu_retry"]
     root = await get_settings_service().footage_dir()
     remaining = await session.scalar(
         _retry_candidates(root).with_only_columns(func.count(Recording.id))
@@ -315,6 +351,12 @@ async def _retry_status(
         .limit(ETA_WINDOW)
     )
     estimate = cpu_eta(list(recent), active, remaining, time.time())
+    running = (
+        summary["enabled"]
+        and heat["enabled"]
+        and heat["thermal_state"] == "ready"
+        and not any(summary[key] for key in ("paused", "backup_active", "analysis_active"))
+    )
     if heat["thermal_state"] in ("sensor_unavailable", "cooling"):
         estimate.update(eta_seconds=None, clips_per_hour=None)
     return {
@@ -323,6 +365,9 @@ async def _retry_status(
         **heat,
         "eligible": remaining,
         **totals,
+        **cpu_flow(
+            totals["arrivals"], totals["decisions"], remaining + len(active), running=running
+        ),
         "last_reason": await session.scalar(
             select(HevcArchive.detail)
             .where(_slot().is_not(None), HevcArchive.detail.is_not(None))
@@ -415,9 +460,7 @@ async def status(session: AsyncSession) -> dict:
     return {
         **active_summary,
         **_eta(await _primary_history(session), active, totals["eligible"], time.time()),
-        "cpu_retry": await _retry_status(
-            session, retries, retry_totals, active_summary["cpu_retry"]
-        ),
+        "cpu_retry": await _retry_status(session, retries, retry_totals, active_summary),
         **totals,
         "last_reason": await session.scalar(
             select(HevcArchive.detail)
@@ -528,7 +571,7 @@ async def _finish(swap: store.Swap, job: HevcArchive) -> None:
 
     await asyncio.to_thread(release)
     await _set_state(job, "completed")
-    forget_tree_measurements()
+    forget_tree_measurements(preserved_root=job.evidence.get("root"))
 
 
 async def _recover(job: HevcArchive, root: Path, rec: Recording, *, failed: bool = False) -> None:
@@ -677,6 +720,16 @@ async def _watch_encoder(
             await asyncio.gather(task, return_exceptions=True)
 
 
+def _encoder_fault(error: BaseException) -> bool:
+    """Exclude inspection and quality-check timeouts from encoder cooldowns."""
+    if isinstance(error, MediaFailure):
+        return False
+    if isinstance(error, ArchiveEncoderFailure):
+        return error.driver_fault
+    # The media runner uses a plain timeout for a stalled encoding child.
+    return isinstance(error, RuntimeError) and str(error) in ("ffmpeg_failed", "ffmpeg_timeout")
+
+
 async def _encode(
     job: HevcArchive,
     swap: store.Swap,
@@ -715,10 +768,13 @@ async def _encode(
                 # with the software encoder and the untouched source.
                 break
             except RuntimeError as exc:
-                if str(exc) not in ("gpu_unavailable", "ffmpeg_failed", "ffmpeg_timeout"):
+                if str(exc) == "gpu_unavailable":
+                    # Transient contention. Recover the intent and let the
+                    # scheduler back off, without switching this clip to x265.
+                    raise Changed from exc
+                if not _encoder_fault(exc):
                     raise
-                if str(exc) != "gpu_unavailable":
-                    _gpu_retry_at = time.monotonic() + 600
+                _gpu_retry_at = time.monotonic() + 600
                 log.warning("HEVC hardware encode unavailable", reason=str(exc))
                 break
         if interrupted() or await _analysis_active():
@@ -727,26 +783,36 @@ async def _encode(
         job.evidence.pop("high_effort", None)
         job.evidence = {**job.evidence, "encoder": "libx265", "crf": CRF}
         await _set_state(job, "encoding")
+    # One cross-process x265 budget, independent of the two ownership
+    # locks. Keep it through child reaping, even on shutdown. A software
+    # fallback must not delay Intel by queueing behind a paused retry.
+    managed = _retry_enabled()
     stop = threading.Event()
 
     def cancelled() -> bool:
-        return stop.is_set() or interrupted()
+        return stop.is_set() or interrupted() or managed != _retry_enabled()
 
-    task = asyncio.create_task(
-        asyncio.to_thread(
-            transcode,
-            swap.path,
-            swap.target,
-            inspection=inspection,
-            crf=RETRY_CRF if "cpu_slot" in job.evidence else CRF,
-            cpu_retry="cpu_slot" in job.evidence,
-            retry_hold=hevc_thermal.held if "cpu_slot" in job.evidence else None,
-            min_ssim=MIN_SSIM,
-            min_savings=MIN_SAVINGS,
-            cancel=cancelled,
+    if cancelled() or (managed and hevc_thermal.held()):
+        raise Changed
+    slot = try_acquire(shared_state.run_dir() / "hevc-x265.lock")
+    if slot is None:
+        raise Changed
+    with slot:
+        task = asyncio.create_task(
+            asyncio.to_thread(
+                transcode,
+                swap.path,
+                swap.target,
+                inspection=inspection,
+                crf=RETRY_CRF if "cpu_slot" in job.evidence else CRF,
+                cpu_retry="cpu_slot" in job.evidence,
+                retry_hold=hevc_thermal.held if managed else None,
+                min_ssim=MIN_SSIM,
+                min_savings=MIN_SAVINGS,
+                cancel=cancelled,
+            )
         )
-    )
-    return await _watch_encoder(task, stop, cancelled)
+        return await _watch_encoder(task, stop, cancelled)
 
 
 @dataclass
@@ -837,10 +903,7 @@ async def _try_pair(clips: list[_Clip], device: str, cancel: threading.Event) ->
                 clip.failure = Changed()
                 continue
             clip.failure = result
-            if isinstance(result, RuntimeError) and str(result) in (
-                "ffmpeg_failed",
-                "ffmpeg_timeout",
-            ):
+            if _encoder_fault(result):
                 # Unsupported low-power mode must not disable regular VAAPI.
                 _pair_retry_at = time.monotonic() + 600
                 log.warning("HEVC pair mode cooling down", reason=str(result))
@@ -849,6 +912,15 @@ async def _try_pair(clips: list[_Clip], device: str, cancel: threading.Event) ->
 
 
 def _retryable(error: BaseException) -> bool:
+    if isinstance(error, MediaFailure):
+        return (
+            isinstance(error, VerificationFailed)
+            and error.stage != "source_probe_failed"
+            and error.diagnostic.get("source_decode") != "failed"
+            and error.diagnostic["category"] not in {"resource_limit", "signal", "read_error"}
+        )
+    if isinstance(error, ArchiveEncoderFailure):
+        return error.driver_fault
     if isinstance(error, CodecRejected):
         return error.reason in {
             "size_savings",
@@ -922,13 +994,15 @@ async def _convert(clip: _Clip, sample: int, cancel: threading.Event) -> None:
             raise Changed
         encoded = store.identity(swap.target)
         output_hash = store.digest(swap.target)
-        if report.verified_digest is not None and output_hash != report.verified_digest:
+        if output_hash != report.verified_digest:
             raise Changed
         # The archive must not become more readable than its original.
         os.chmod(swap.target, src.stat().st_mode & 0o777)
-        return encoded, output_hash
+        # The journal write and fingerprint below both yield to other tasks.
+        # Retain the verified candidate's identity across that final window.
+        return encoded, output_hash, swap.target.lstat()
 
-    encoded, output_hash = await asyncio.to_thread(evidence)
+    encoded, output_hash, verified_stat = await asyncio.to_thread(evidence)
     fp = await fingerprint_file(swap.target, sample)
     if (
         interrupted()
@@ -949,8 +1023,17 @@ async def _convert(clip: _Clip, sample: int, cancel: threading.Event) -> None:
     await _set_state(job, "publishing")
 
     def publish():
+        # On Windows ctime can be creation time, so a same-inode edit
+        # with restored mtime requires a final content check there.
+        if os.name == "nt" and store.digest(swap.target) != output_hash:
+            raise Changed
         with store.publication_lock(src):
             if interrupted() or store.locked(src):
+                raise Changed
+            current = swap.target.lstat()
+            if not os.path.samestat(verified_stat, current) or (
+                current.st_ctime_ns != verified_stat.st_ctime_ns
+            ):
                 raise Changed
             swap.publish(original, encoded)
 
@@ -1097,7 +1180,9 @@ async def process_one(cancel: threading.Event, *, cpu_slot: int | None = None) -
             saved = await session.get(Recording, pending.recording_id)
             records = [saved] if saved else []
         elif (
-            (cpu_slot is not None and (not _retry_enabled() or hevc_thermal.held()))
+            (cpu_slot is not None and not _retry_enabled())
+            or (device is None and _retry_enabled() and hevc_thermal.held())
+            or (cpu_slot is None and _hardware_enabled() and not intel_media_lock().gpu_safe())
             or _busy()
             or await session.scalar(_analysis_pending())
         ):
@@ -1229,6 +1314,11 @@ async def process_one(cancel: threading.Event, *, cpu_slot: int | None = None) -
     return worked
 
 
+async def _timed_batch(stop: threading.Event, cpu_slot: int | None) -> bool:
+    with timed_operation("archive_batch" if cpu_slot is None else "archive_retry"):
+        return await process_one(stop, cpu_slot=cpu_slot)
+
+
 async def run(
     stop: threading.Event, startup: tuple[asyncio.Task, ...] = (), *, cpu_slot: int | None = None
 ) -> None:
@@ -1247,7 +1337,7 @@ async def run(
                     locks.enter_context(store.publication_lock(cpu_slot=1))
                 # A task cancellation cannot stop an in-flight filesystem thread.
                 # Signal cancellation first, then drain before releasing ownership.
-                batch = asyncio.create_task(process_one(stop, cpu_slot=cpu_slot))
+                batch = asyncio.create_task(_timed_batch(stop, cpu_slot))
                 try:
                     worked = await asyncio.shield(batch)
                 except asyncio.CancelledError:

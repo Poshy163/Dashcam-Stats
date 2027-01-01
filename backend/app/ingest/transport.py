@@ -24,6 +24,7 @@ per-file setup cost on a link where setup was the entire original problem.
 from __future__ import annotations
 
 import socket
+import stat
 import tarfile
 import threading
 import time
@@ -256,7 +257,24 @@ def receive(
                     if extracted is None:
                         continue
                     target = staging / name
-                    with open(target, "wb") as handle:
+                    try:
+                        handle = target.open("xb")
+                    except FileExistsError:
+                        # Retrying a partial must never truncate a protected inode.
+                        # An interrupted publication can still have a staging link.
+                        existing = target.lstat()
+                        directory = staging.lstat()
+                        if (
+                            not stat.S_ISREG(existing.st_mode)
+                            or existing.st_nlink != 1
+                            or not stat.S_ISDIR(directory.st_mode)
+                            or getattr(directory, "st_file_attributes", 0)
+                            & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                        ):
+                            raise UnsafeArchiveError("unsafe staging retry target") from None
+                        target.unlink()
+                        handle = target.open("xb")
+                    with handle:
                         member_bytes = 0
                         while chunk := extracted.read(_READ_SIZE):
                             member_bytes += len(chunk)

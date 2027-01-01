@@ -11,7 +11,19 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, HTTPException, Query, Response, status
 from fastapi.encoders import jsonable_encoder
 from pydantic import BeforeValidator
-from sqlalchemy import and_, case, func, or_, select, tuple_, union_all, update
+from sqlalchemy import (
+    BigInteger,
+    String,
+    and_,
+    case,
+    cast,
+    func,
+    or_,
+    select,
+    tuple_,
+    union_all,
+    update,
+)
 from sqlalchemy.orm import aliased, load_only, selectinload
 
 from app.ai.normalise_au import normalise
@@ -1626,30 +1638,19 @@ async def list_vehicles(
         plated = TrackedObject.id.in_(plate_tracks)
         stmt = stmt.where(plated if has_plate else ~plated)
 
-    total = int(
-        (
-            await session.execute(select(func.count()).select_from(stmt.order_by(None).subquery()))
-        ).scalar()
-        or 0
-    )
-    # At deep offsets SQLite otherwise sorts and spills every preceding track's
-    # crops and box metadata. Keep that sort on index keys, fetching only the page.
-    order = (TrackedObject.first_seen_at.desc().nullslast(), TrackedObject.id.desc())
-    page_ids = (
-        stmt.with_only_columns(TrackedObject.id)
-        .order_by(*order)
-        .offset(page.offset)
-        .limit(page.page_size)
-    )
-    tracks = (
-        list(
-            await session.scalars(
-                select(TrackedObject).where(TrackedObject.id.in_(page_ids)).order_by(*order)
+    # SQLite's driver normally leaves consecutive SELECTs outside a read
+    # transaction. Pin the count and reverse offset to the same snapshot.
+    if session.get_bind().dialect.name == "sqlite" and page.offset:
+        async with session.begin_nested():
+            total, tracks = await _vehicle_page(
+                session,
+                stmt,
+                page,
+                visible_recordings,
+                unfiltered=not (class_label or date_from or date_to or has_plate is not None),
             )
-        )
-        if page.offset < total
-        else []
-    )
+    else:
+        total, tracks = await _vehicle_page(session, stmt, page, visible_recordings)
     plates = await _plates_for_tracks(session, [t.id for t in tracks])
     return Paginated[VehicleOut](
         items=[_sighting_out(t, plates.get(t.id)) for t in tracks],
@@ -1658,6 +1659,38 @@ async def list_vehicles(
         page_size=page.page_size,
         pages=page.pages(total),
     )
+
+
+async def _vehicle_page(session, stmt, page, visible_recordings, *, unfiltered=False):
+    """Walk from the nearest end on deep unfiltered SQLite pages."""
+    total = int(await session.scalar(select(func.count()).select_from(stmt.subquery())) or 0)
+    if page.offset >= total:
+        return total, []
+    width = min(page.page_size, total - page.offset)
+    from_end = total - page.offset - width
+    newest = (TrackedObject.first_seen_at.desc().nullslast(), TrackedObject.id.desc())
+    reverse = unfiltered and from_end < page.offset
+    offset = from_end if reverse else page.offset
+    if unfiltered and offset <= 100_000 and total > 10_000:
+        # On the broad vehicle list SQLite otherwise uses the class/recording
+        # indexes and sorts a million keys before applying LIMIT. Lossless casts
+        # leave the timestamp + rowid index as its ordered access path. Keep the
+        # covering plan for counts, wide middle offsets and selective filters.
+        stmt = select(TrackedObject).where(
+            TrackedObject.crop_path.is_not(None),
+            cast(TrackedObject.recording_id, BigInteger).in_(visible_recordings),
+            cast(TrackedObject.class_label, String).in_(_VEHICLE_CLASSES),
+        )
+    order = (
+        (TrackedObject.first_seen_at.asc().nullsfirst(), TrackedObject.id.asc())
+        if reverse
+        else newest
+    )
+    page_ids = stmt.with_only_columns(TrackedObject.id).order_by(*order).offset(offset).limit(width)
+    tracks = await session.scalars(
+        select(TrackedObject).where(TrackedObject.id.in_(page_ids)).order_by(*newest)
+    )
+    return total, list(tracks)
 
 
 @router.get("/vehicles/{vehicle_id}", response_model=VehicleOut)

@@ -181,12 +181,12 @@ def _discard_preservation(copy: _Preservation) -> None:
 
 
 def _prepare_preservation(footage: Path, item: RemoteFile) -> _Preservation:
-    from app.media.hevc_store import archive_identity, archiving
+    from app.media.hevc_store import archive_identity, archiving, locked
 
     root = footage.resolve(strict=True)
     root_identity = _directory_identity(root)
     original = root / item.name
-    if archiving(original) or archive_identity(original) is not None:
+    if archiving(original) or archive_identity(original) is not None or locked(original):
         raise _LocalRefusal("archive_not_original")
     private = _private_directory(root)
     private_identity = _directory_identity(private)
@@ -315,12 +315,16 @@ def _original_still_matches(copy: _Preservation) -> bool:
 
 
 def _arm_deletion(copy: _Preservation) -> None:
-    from app.media.hevc_store import archive_identity, archiving
+    from app.media.hevc_store import archive_identity, archiving, locked
 
     _check_private_directory(copy)
     if not _file_still_matches(copy.snapshot, copy.size, copy.snapshot_identity, copy.sha256):
         raise _LocalRefusal("preservation_changed")
-    if archiving(copy.original) or archive_identity(copy.original) is not None:
+    if (
+        archiving(copy.original)
+        or archive_identity(copy.original) is not None
+        or locked(copy.original)
+    ):
         raise _LocalRefusal("archive_not_original")
     _write_receipt(copy, "delete_requested")
 
@@ -403,6 +407,7 @@ async def cleanup_verified_duplicates(
             break
         if (
             item.name in collisions
+            or adb.camera_locked(item, info.source or "")
             or not adb.is_safe_name(item.name)
             or type(item.size) is not int
             or item.size <= 0

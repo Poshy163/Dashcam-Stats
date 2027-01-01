@@ -116,6 +116,7 @@ class Heartbeat:
             **self._slow,
             "metrics": {
                 "uptime_s": metrics["uptime_s"],
+                "active_stages": metrics["active_stages"],
                 "event_loop": metrics["event_loop"],
                 "database": metrics["database"],
             },
@@ -151,8 +152,12 @@ def command_handlers(stop: asyncio.Event) -> dict[str, Any]:
     async def abort_active(_: dict[str, Any]) -> int:
         return await get_worker_pool().abort_active()
 
-    async def request_ingest_scan(_: dict[str, Any]) -> bool:
-        return get_scheduler().request_ingest_scan()
+    async def request_ingest_scan(args: dict[str, Any]) -> bool:
+        paths = args.get("paths")
+        return get_scheduler().request_ingest_scan(paths if isinstance(paths, list) else None)
+
+    async def request_plate_check(args: dict[str, Any]) -> None:
+        get_scheduler().request_plate_check(int(args["recording_id"]))
 
     async def restart(_: dict[str, Any]) -> bool:
         log.info("restart requested; the worker is stopping so its supervisor starts it again")
@@ -169,6 +174,7 @@ def command_handlers(stop: asyncio.Event) -> dict[str, Any]:
         "process_new": process_new,
         "reset_and_rebuild": reset_and_rebuild,
         "request_ingest_scan": request_ingest_scan,
+        "request_plate_check": request_plate_check,
         "restart": restart,
     }
 

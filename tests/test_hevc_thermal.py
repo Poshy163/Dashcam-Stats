@@ -148,6 +148,8 @@ def test_paused_child_resumes_or_is_reaped(monkeypatch, app_config, tmp_path, ca
     assert sent[0][0] is sent[1][0] and sent[0][0].poll() is not None
 
 
-def test_guard_cannot_be_applied_to_primary(tmp_path):
-    with pytest.raises(ValueError, match="Only CPU retries"):
-        codec.transcode(tmp_path / "in.ts", tmp_path / "out", retry_hold=lambda: True)
+def test_guard_cannot_be_applied_to_gpu(tmp_path):
+    with pytest.raises(ValueError, match="Only software encoders"):
+        codec.transcode(
+            tmp_path / "in.ts", tmp_path / "out", vaapi_device="gpu", retry_hold=lambda: True
+        )

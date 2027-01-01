@@ -32,6 +32,104 @@ def historical(name, **kwargs):
     )
 
 
+async def test_plate_sweep_survives_restart_prioritises_changes_and_wraps(db_session, monkeypatch):
+    from app.pipeline import plate_repair
+    from app.workers.scheduler import Scheduler
+
+    monkeypatch.setattr(plate_repair, "_SWEEP_ROWS", 2)
+    records = [historical(f"slice-{index}.ts") for index in range(6)]
+    db_session.add_all(records)
+    await db_session.commit()
+    scheduler = Scheduler()
+    scheduler._running = True
+    scheduler.request_plate_check(records[5].id)
+    await scheduler._run_plate_revalidation()
+
+    async def queued():
+        return set(await db_session.scalars(select(ProcessingJob.recording_id)))
+
+    assert await queued() == {records[0].id, records[1].id, records[5].id}
+    first = plate_repair.PlateSweep.load()
+    assert first.after == records[1].id and first.through == records[-1].id
+    scheduler = Scheduler()
+    await scheduler._run_plate_revalidation()
+    assert await queued() == {records[i].id for i in (0, 1, 2, 3, 5)}
+    assert plate_repair.PlateSweep.load().after == records[3].id
+    await scheduler._run_plate_revalidation()
+    assert await queued() == {rec.id for rec in records}
+    complete = plate_repair.PlateSweep.load()
+    assert complete.after == complete.through == 0
+    assert complete.last_sweep_s is not None
+    await scheduler._run_plate_revalidation()
+    assert plate_repair.PlateSweep.load().after == records[1].id
+    assert scheduler._plate_sweep_delay == 30
+
+
+async def test_sweep_never_skips_over_a_saturated_window_or_a_failed_commit(
+    db_session, monkeypatch
+):
+    from app.pipeline import plate_repair
+    from app.workers.scheduler import Scheduler
+
+    monkeypatch.setattr(plate_repair, "_SWEEP_ROWS", 3)
+    monkeypatch.setattr(plate_repair, "_SWEEP_REPAIRS", 2)
+    records = [historical(f"bounded-{index}.ts") for index in range(7)]
+    db_session.add_all(records)
+    await db_session.commit()
+    scheduler = Scheduler()
+    await scheduler._run_plate_revalidation()
+    first = plate_repair.PlateSweep.load()
+    assert first.after == 0
+    assert set(await db_session.scalars(select(ProcessingJob.recording_id))) == {
+        records[0].id,
+        records[1].id,
+    }
+    from sqlalchemy import event
+
+    from app.db.session import get_engine
+
+    def reject_commit(_connection):
+        raise RuntimeError("simulated commit failure")
+
+    engine = get_engine().sync_engine
+    event.listen(engine, "commit", reject_commit)
+    try:
+        with pytest.raises(RuntimeError, match="simulated commit failure"):
+            await scheduler._run_plate_revalidation()
+    finally:
+        event.remove(engine, "commit", reject_commit)
+    assert plate_repair.PlateSweep.load() == scheduler._plate_sweep == first
+    await scheduler._run_plate_revalidation()
+    assert plate_repair.PlateSweep.load().after == records[2].id
+
+
+async def test_sweep_restarts_at_profile_change_without_repeating_work(db_session, monkeypatch):
+    from app.pipeline import plate_repair
+    from app.workers.scheduler import Scheduler
+
+    monkeypatch.setattr(plate_repair, "_SWEEP_ROWS", 2)
+    records = [historical(f"current-{index}.ts") for index in range(7)]
+    for rec in records:
+        rec.plate_revision = CURRENT_REVISIONS["plates"]
+        rec.probe_json = {"plate_validation_key": validation_key()}
+    db_session.add_all(records)
+    await db_session.commit()
+    scheduler = Scheduler()
+    await scheduler._run_plate_revalidation()
+    await scheduler._run_plate_revalidation()
+    assert plate_repair.PlateSweep.load().after == records[3].id
+    assert scheduler._plate_sweep_delay == 2
+    assert not list(await db_session.scalars(select(ProcessingJob)))
+    await db_session.commit()
+    await get_settings_service().set("plates.region", "AU-SA")
+    await scheduler._run_plate_revalidation()
+    assert plate_repair.PlateSweep.load().after == records[1].id
+    assert set(await db_session.scalars(select(ProcessingJob.recording_id))) == {
+        records[0].id,
+        records[1].id,
+    }
+
+
 async def test_update_repair_is_bounded_idempotent_and_preserves_existing_work(db_session):
     records = [historical(f"history-{i}.ts") for i in range(5)]
     records[2].file_missing = True

@@ -15,18 +15,19 @@ from __future__ import annotations
 import asyncio
 import itertools
 import os
+import stat
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, tzinfo
 from pathlib import Path
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import Row, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.logging import get_logger
-from app.core.paths import library_root
+from app.core.paths import forget_tree_measurements, library_root
 from app.core.settings_service import get_settings_service
 from app.damaged_policy import apply_known_damaged_policy, forget_damage_verdict
 from app.db.models import (
@@ -75,13 +76,13 @@ class _Entry:
 @dataclass(slots=True)
 class _Observation:
     entry: _Entry
-    previous: Recording | None
+    previous: Row | None
     verdict: Verdict
     fingerprint: str | None = None
     after: os.stat_result | None = None
 
 
-def _version(row: Recording | None) -> tuple | None:
+def _version(row: Recording | Row | None) -> tuple | None:
     """Reject observations superseded by another scan, processing or retention."""
     if row is None:
         return None
@@ -262,12 +263,39 @@ class Scanner:
                 (self._walk_errors if errors is None else errors).append(str(current))
                 log.warning("could not read directory", path=str(current), error=str(exc))
 
+    @staticmethod
+    def _arrivals(
+        root: Path, extensions: frozenset[str], names: frozenset[str], errors: list[str]
+    ) -> Iterator[_Entry]:
+        """Read only the flat files just published by ingest, never directories or links."""
+        from app.ingest.adb import is_safe_name
+
+        for name in sorted(names):
+            if (
+                not is_safe_name(name)
+                or name.startswith(".")
+                or name.endswith("\n")
+                or Path(name).name != name
+                or Path(name).suffix.lower() not in extensions
+            ):
+                continue
+            path = root / name
+            try:
+                info = path.lstat()
+            except OSError:
+                errors.append(name)
+                continue
+            if stat.S_ISREG(info.st_mode):
+                yield _Entry(path, name, info.st_size, info.st_mtime_ns)
+
     # -- scan --------------------------------------------------------------------------
 
     class AlreadyScanning(RuntimeError):
         """A scan is already walking the share."""
 
-    async def scan(self, trigger: str = "scheduled") -> ScanSummary:
+    async def scan(
+        self, trigger: str = "scheduled", *, arrivals: frozenset[str] | None = None
+    ) -> ScanSummary:
         """Walk the share, refusing to start a second walk over the same one.
 
         Refuses rather than queues. An `asyncio.Lock` alone would be correct and unpleasant:
@@ -281,9 +309,9 @@ class Scanner:
         if self._lock.locked():
             raise Scanner.AlreadyScanning("a scan is already running")
         async with self._lock:
-            return await self._scan(trigger)
+            return await self._scan(trigger, arrivals)
 
-    async def _scan(self, trigger: str) -> ScanSummary:
+    async def _scan(self, trigger: str, arrivals: frozenset[str] | None = None) -> ScanSummary:
         started = time.monotonic()
         scan_started_at = datetime.now(UTC)
         summary = ScanSummary()
@@ -317,7 +345,11 @@ class Scanner:
         now_ns = time.time_ns()
         settle_ns = int(settle_s * 1_000_000_000)
         seen_paths: set[str] = set()
-        walker = self._walk(root, extensions, follow_symlinks, walk_errors)
+        walker = (
+            self._walk(root, extensions, follow_symlinks, walk_errors)
+            if arrivals is None
+            else self._arrivals(root, extensions, arrivals, walk_errors)
+        )
         try:
             while True:
                 # os.scandir/stat on a hard NFS mount may block in the kernel. Pull one
@@ -339,9 +371,27 @@ class Scanner:
             walker.close()
 
         summary.errors += len(walk_errors)
+        if arrivals is not None:
+            # A list of successful transfers never authorises a deletion or a missing
+            # verdict, even if it happens to cover most of the library. The normal
+            # periodic scan still owns reconciliation and the damage policy.
+            await self._finish_run(run_id, summary, started)
+            log.info(
+                "ingest scan complete",
+                scan_id=run_id,
+                seen=summary.seen,
+                new=summary.new,
+                changed=summary.changed,
+                unsettled=summary.unsettled,
+                errors=summary.errors,
+                duration_s=round(summary.duration_s, 2),
+            )
+            return summary
         skip_reason = await self._reconciliation_blocked(summary)
         if skip_reason is None:
             summary.missing = await self._mark_missing(seen_paths, scan_started_at)
+            if summary.missing:
+                forget_tree_measurements()
         else:
             summary.error_message = summary.error_message or skip_reason
             log.warning("skipped marking files missing", reason=skip_reason, seen=summary.seen)
@@ -355,6 +405,8 @@ class Scanner:
             summary.damaged_deleted = damaged.deleted
             summary.damaged_delete_blocked = damaged.blocked
             summary.damaged_restored = damaged.restored
+        if summary.damaged_deleted:
+            forget_tree_measurements()
 
         await self._finish_run(run_id, summary, started)
 
@@ -391,8 +443,23 @@ class Scanner:
         # SQLite's only writer across every remaining NFS fingerprint in the batch.
         # Release even the read session before waiting for the share.
         async with session_scope() as session:
-            rows = await session.scalars(
-                select(Recording).where(Recording.rel_path.in_([e.rel_path for e in batch]))
+            # Only the fields used by the initial check and _version. Load full rows
+            # under the publication lock below for the few files that changed.
+            rows = await session.execute(
+                select(
+                    Recording.rel_path,
+                    Recording.video_codec,
+                    Recording.id,
+                    Recording.first_seen_at,
+                    Recording.file_missing,
+                    Recording.deleted_at,
+                    Recording.size_bytes,
+                    Recording.mtime_ns,
+                    Recording.fingerprint,
+                    Recording.fingerprint_size_bytes,
+                    Recording.fingerprint_mtime_ns,
+                    Recording.state,
+                ).where(Recording.rel_path.in_([e.rel_path for e in batch]))
             )
             existing = {row.rel_path: row for row in rows}
 
@@ -480,6 +547,14 @@ class Scanner:
                 raise
             delta = await self._write_observations(ready, tz)
         # Only count rows after a successful commit.
+        if (
+            delta.new
+            or delta.changed
+            or delta.invalid
+            or delta.unsettled
+            or any(item.previous is not None and item.previous.file_missing for item in ready)
+        ):
+            forget_tree_measurements()
         summary.new += delta.new
         summary.changed += delta.changed
         summary.unsettled += delta.unsettled

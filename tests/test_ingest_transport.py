@@ -389,6 +389,22 @@ class TestTheStagedCommit:
 
 
 class TestTheTransport:
+    async def test_retry_cannot_truncate_an_interrupted_protected_publication(self, tmp_path):
+        staged = tmp_path / "clip.ts"
+        preserved = tmp_path / "incident.original"
+        preserved.write_bytes(b"protected")
+        staged.hardlink_to(preserved)
+        payload = _tar_bytes({"clip.ts": b"new content"})
+        result = transport.receive("127.0.0.1", _serve(payload), tmp_path)
+        assert not result.complete and not result.files
+        assert preserved.read_bytes() == b"protected"
+
+        staged.unlink()
+        staged.write_bytes(b"partial transfer")
+        result = transport.receive("127.0.0.1", _serve(payload), tmp_path)
+        assert result.complete and staged.read_bytes() == b"new content"
+        assert preserved.read_bytes() == b"protected"
+
     async def test_a_complete_stream_lands_every_file(self, tmp_path):
         payload = {f"2026081212{i:02d}00_camera_0.ts": bytes([i]) * 4096 for i in range(5)}
         port = _serve(_tar_bytes(payload))
@@ -1662,6 +1678,105 @@ class TestARunEndToEnd:
         assert unit.served["names"] is None
         assert unit.deleted == []
         assert path.read_bytes() == b"validated HEVC"
+
+    async def test_a_late_camera_lock_preserves_the_original_separately(
+        self, db_session, unit, app_config, monkeypatch
+    ):
+        import hashlib
+        import uuid
+
+        from app.ingest import adb, protected_originals, puller
+        from app.ingest.models import RunState
+        from app.ingest.status import get_status
+        from app.media import hevc_store
+        from app.workers import scheduler
+
+        name, other = unit.payload
+        del unit.payload[other]
+        locked = "/storage/Tfcard/DCIM/LockVideo"
+        source = unit.payload[name]
+        root = app_config.footage_dir
+        path = root / name
+        card_locked = False
+        proof = source
+
+        async def resolve_locked(address, source):
+            return locked
+
+        async def inventory(address, source):
+            if (source == locked) != card_locked:
+                return []
+            return [RemoteFile(name, len(unit.payload[name]), 0, source)]
+
+        async def locked_digest(address, item):
+            assert item.directory == locked
+            return hashlib.sha256(proof).hexdigest() if proof is not None else None
+
+        async def offline(*args, **kwargs):
+            raise adb.AdbError("test shell offline")
+
+        monkeypatch.setattr(adb, "shell", offline)
+        monkeypatch.setattr(adb, "resolve_locked", resolve_locked)
+        monkeypatch.setattr(adb, "inventory", inventory)
+        monkeypatch.setattr(adb, "locked_digest", locked_digest)
+        await self._enable(**{"ingest.include_locked": True, "ingest.sweep_passes": 0})
+        assert (await puller.run_pull(trigger="manual")).state is RunState.OK
+        swap = hevc_store.Swap(path, uuid.uuid4().hex)
+        swap.target.write_bytes(b"verified H.265")
+        encoded = hevc_store.identity(swap.target)
+        with hevc_store.publication_lock(path):
+            swap.publish(hevc_store.identity(path), encoded)
+            swap.finish((len(source), *encoded))
+
+        requested = []
+        monkeypatch.setattr(scheduler, "request_ingest_scan", requested.append)
+        await self._enable(**{"ingest.delete_after_verify": True})
+        card_locked = True
+        store = root / protected_originals.DIRECTORY
+
+        # No digest proof or a partial delivery cannot clear the incident backlog.
+        proof = None
+        unit.served["names"] = None
+        assert (await puller.run_pull(trigger="manual")).files == 0
+        assert unit.served["names"] is None
+        assert get_status().backlog_files == 1
+        assert get_status().backlog_bytes == len(source)
+        proof = source
+        unit.served["truncate"] = 750
+        assert (await puller.run_pull(trigger="manual")).files == 0
+        assert get_status().backlog_files == 1
+        assert not store.exists()
+
+        # A camera rewrite after the hash, even with the same name and size,
+        # cannot become an authenticated copy of the older incident.
+        unit.served["truncate"] = None
+        unit.payload[name] = b"c" * len(source)
+        assert (await puller.run_pull(trigger="manual")).files == 0
+        assert get_status().backlog_files == 1
+        assert not store.exists()
+
+        unit.payload[name] = source
+        await self._enable(**{"ingest.sweep_passes": 2})
+        saved = await puller.run_pull(trigger="manual")
+        assert saved.state is RunState.OK, saved.error
+        assert saved.files == 1 and saved.bytes == len(source)
+        preserved = store / f"{name}.{hashlib.sha256(source).hexdigest()}.original"
+        assert preserved.read_bytes() == source
+        assert get_status().backlog_files == 0
+        assert hevc_store.locked(path)
+        unit.served["names"] = None
+        assert (await puller.run_pull(trigger="manual")).state is RunState.IDLE
+        assert unit.served["names"] is None
+        assert get_status().backlog_files == 0
+
+        # A reused name can coexist with the earlier incident without overwriting it.
+        proof = unit.payload[name] = b"d" * len(source)
+        assert (await puller.run_pull(trigger="manual")).files == 1
+        assert {item.read_bytes() for item in store.iterdir()} == {source, proof}
+        assert not requested
+        assert not unit.deleted
+        assert path.read_bytes() == b"verified H.265"
+        assert hevc_store.archive_identity(path) == (len(source), *encoded)
 
     def _shrinking_disk(self, monkeypatch, footage, free_bytes: int):
         """A footage volume with ``free_bytes`` to spare before anything is copied,
@@ -4661,7 +4776,7 @@ class TestReclaimingSpaceAlreadyBackedUp:
         assert plan.files == []
         assert plan.duplicate_candidates == []
 
-    async def test_reclaim_groups_by_directory_and_reports_what_went(self, monkeypatch):
+    async def test_reclaim_groups_by_directory_and_retains_incidents(self, monkeypatch):
         from app.ingest import adb, puller
         from app.ingest.models import RemoteFile, UnitInfo
 
@@ -4679,11 +4794,13 @@ class TestReclaimingSpaceAlreadyBackedUp:
             [
                 RemoteFile("a.ts", 10, 0, "/card/Video"),
                 RemoteFile("locked.ts", 5, 0, "/card/LockVideo"),
+                RemoteFile("collision.ts", 5, 0, "/card/Video", also_locked=True),
+                RemoteFile("b.ts", 5, 0, "/other/Video"),
             ],
         )
 
         assert removed == 2
-        assert sorted(calls) == [("/card/LockVideo", ["locked.ts"]), ("/card/Video", ["a.ts"])]
+        assert sorted(calls) == [("/card/Video", ["a.ts"]), ("/other/Video", ["b.ts"])]
 
     async def test_a_failed_reclaim_is_reported_rather_than_swallowed(self, monkeypatch):
         """It was a bare `suppress(AdbError)`, which is why "is it deleting?" could not be

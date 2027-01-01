@@ -10,6 +10,7 @@ from app.db.models import JobState, ProcessingJob, Recording, RecordingState, St
 from app.db.session import session_scope
 from app.hardware.ffmpeg import ProbeResult
 from app.media import hevc_archive as archive
+from app.media import hevc_store as store
 from app.media.hevc_codec import CodecReport
 from app.scanner.discovery import Scanner
 
@@ -116,7 +117,7 @@ async def test_ignored_queued_jobs_do_not_starve_other_recordings(
     def encode(path, target, **kwargs):
         assert path == root / ready.filename
         target.write_bytes(b"h" * 376)
-        return CodecReport(940, 376, 1500, 0.99, 0.6, 60, 60, 1920, 1080)
+        return CodecReport(940, 376, 1500, 0.99, 0.6, 60, 60, 1920, 1080, store.digest(target))
 
     async def inspect(path):
         return ProbeResult(path, size_bytes=376, video_codec="hevc", width=1920, height=1080)

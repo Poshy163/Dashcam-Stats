@@ -2,7 +2,27 @@
 
 import pytest
 
-from app.media.hevc_eta import CPU_SLOTS, cpu_eta, eta
+from app.media.hevc_eta import CPU_SLOTS, cpu_eta, cpu_flow, eta
+
+
+@pytest.mark.parametrize(
+    "arrivals,decisions,running,growth,drain",
+    [
+        (38, 13, True, 12.5, None),
+        (13, 13, True, 0, None),
+        (0, 2, True, -1, None),
+        (2, 6, False, -2, None),
+        (2, 6, True, -2, 18000),
+    ],
+)
+def test_net_retry_eta_needs_a_measurable_drain(arrivals, decisions, running, growth, drain):
+    assert cpu_flow(arrivals, decisions, 10, running=running) == {
+        "window_hours": 2,
+        "arrivals": arrivals,
+        "decisions": decisions,
+        "net_per_hour": growth,
+        "drain_eta_seconds": drain,
+    }
 
 
 def _pair(key, end=19, start=0):

@@ -47,6 +47,40 @@ def clip(session, index: int, camera: str, start: datetime, *, seconds: float = 
     return rec
 
 
+async def test_first_fix_seek_skips_partial_and_invalid_points_across_batches(
+    db_session, monkeypatch
+):
+    from app.journeys import builder
+    from app.pipeline.revisions import INVALIDATED_REVISION
+
+    monkeypatch.setattr(builder, "_ID_CHUNK", 2)
+    records = [clip(db_session, i, "camera_0", BASE) for i in range(4)]
+    for rec in records:
+        rec.start_lat, rec.start_lon = 1.0, 2.0
+    records[-1].telemetry_revision = INVALIDATED_REVISION
+    await db_session.flush()
+    for rec in (records[0], records[2]):
+        for when, fix, lat, lon in [
+            (5, True, 3, 4),
+            (1, True, None, 2),
+            (2, True, 2, None),
+            (0, False, 3, 4),
+            (3, True, LAT, LON),
+        ]:
+            db_session.add(
+                TelemetryPoint(recording_id=rec.id, t_offset_s=when, has_fix=fix, lat=lat, lon=lon)
+            )
+    await db_session.commit()
+    assert await JourneyBuilder().repair_start_positions(db_session) == 3
+    values = (
+        await db_session.execute(
+            select(Recording.start_lat, Recording.start_lon).order_by(Recording.id)
+        )
+    ).all()
+    assert values == [(LAT, LON), (None, None), (LAT, LON), (1.0, 2.0)]
+    assert await JourneyBuilder().repair_start_positions(db_session) == 0
+
+
 class TestAFrozenStartPositionSplitsADrive:
     async def test_a_sign_flipped_start_does_not_survive_a_refresh(self, db_session):
         """Recording 23 on the live library: its 230 sightings and its stored start

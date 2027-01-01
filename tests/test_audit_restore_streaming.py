@@ -214,7 +214,7 @@ async def test_backup_download_low_disk_returns_507_without_partial_files(
     before = set(backup.backup_dir().iterdir())
     usage = backup.shutil.disk_usage(backup.backup_dir())
     monkeypatch.setattr(backup.shutil, "disk_usage", lambda _: usage._replace(free=1))
-    response = await client.get("/api/system/database/backup")
+    response = await client.post("/api/system/database/backup")
     assert response.status_code == 507
     assert (
         response.json()["detail"]

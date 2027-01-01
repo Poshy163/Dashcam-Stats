@@ -112,6 +112,9 @@ class DeltaPlan:
     #: Closed recordings with a same-name, same-size local candidate. Full independent
     #: content verification and durable preservation are required before any remote unlink.
     duplicate_candidates: list[RemoteFile] = field(default_factory=list)
+    #: A camera incident observed after conversion needs its own verified original.
+    #: Keep the receipt observed during planning until the final publication check.
+    late_locks: dict[str, tuple[int, int, int]] = field(default_factory=dict)
 
     @property
     def bytes(self) -> int:
