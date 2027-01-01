@@ -5,6 +5,7 @@ import hashlib
 import sqlite3
 import subprocess
 import threading
+from contextlib import closing
 
 import pytest
 from fastapi import HTTPException
@@ -260,6 +261,40 @@ def test_failed_backup_leaves_no_partial_snapshot(db_session, monkeypatch, failu
     with pytest.raises(expected):
         backup.create_backup()
     assert set(backup.backup_dir().iterdir()) == before
+
+
+async def test_live_backup_keeps_one_wal_view_across_concurrent_commits(
+    db_session, app_config, monkeypatch
+):
+    # Reserve more than two copy chunks without changing the validated schema.
+    with closing(sqlite3.connect(app_config.db_path, timeout=1)) as writer:
+        assert writer.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        writer.execute("CREATE TABLE reserve_pages(payload BLOB)")
+        writer.execute("INSERT INTO reserve_pages VALUES (zeroblob(10485760))")
+        writer.execute("DROP TABLE reserve_pages")
+        read = "SELECT value FROM app_settings WHERE key='test.backup'"
+        writer.execute(
+            "INSERT INTO app_settings(key,value,updated_at) VALUES ('test.backup','10',CURRENT_TIMESTAMP)"
+        )
+        writer.commit()
+        usage = backup.shutil.disk_usage
+        calls = 0
+
+        def commit_mid_copy(path):
+            nonlocal calls
+            calls += 1
+            # First call is the preflight. Second is after 1,024 pages.
+            if calls == 2:
+                writer.execute("UPDATE app_settings SET value='11' WHERE key='test.backup'")
+                writer.commit()
+            return usage(path)
+
+        monkeypatch.setattr(backup.shutil, "disk_usage", commit_mid_copy)
+        snapshot_path = backup.create_backup()
+        assert calls >= 4
+        assert int(writer.execute(read).fetchone()[0]) == 11
+        with closing(sqlite3.connect(snapshot_path)) as saved:
+            assert int(saved.execute(read).fetchone()[0]) == 10
 
 
 async def test_failed_restore_replacement_preserves_current_and_pending(

@@ -221,6 +221,11 @@ def _create_snapshot(target: Path, *, checkpoint: bool = False) -> Path:
             result = source.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
             if result and result[0]:
                 raise OSError("Cannot restore while the existing database is busy")
+        # A stepped backup otherwise starts over when another connection
+        # commits between chunks. Pin the initial WAL view without blocking
+        # archive writes. Rollback-journal databases keep the original behaviour.
+        if source.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal":
+            source.execute("BEGIN")
         page_size = source.execute("PRAGMA page_size").fetchone()[0]
         page_count = source.execute("PRAGMA page_count").fetchone()[0]
 
@@ -234,6 +239,10 @@ def _create_snapshot(target: Path, *, checkpoint: bool = False) -> Path:
         os.close(descriptor)
         destination = sqlite3.connect(str(temporary))
         source.backup(destination, pages=1024, progress=check_space)
+        # Release the reader before validation so the WAL can checkpoint.
+        # The outer finally also closes it on a failed copy.
+        source.close()
+        source = None
         # Pre-migration backups can run before startup has rebuilt the live index.
         refresh_heat_index(destination)
         destination.close()
