@@ -98,7 +98,7 @@ export default function Dashboard() {
       summary: backupWarnings[0], to: '/backup', action: 'View backup',
     } : undefined,
     lowSpace ? {
-      summary: `Only ${formatBytes(free)} free on the footage volume. The backup reserve is ${formatBytes(storage.reserveBytes)}.`,
+      summary: `Only ${formatBytes(free, 2, 'si')} free on the footage volume. The backup reserve is ${formatBytes(storage.reserveBytes, 1, 'si')}.`,
       to: '/settings?category=storage', action: 'Manage storage',
     } : undefined,
     runtimeHardware.isError ? {
@@ -143,7 +143,7 @@ export default function Dashboard() {
         <StatTile label="Journeys" value={totals.journeys.toLocaleString()} icon={<JourneyIcon />} />
         <StatTile
           label="Footage"
-          value={formatBytes(totals.footageBytes)}
+          value={formatBytes(totals.footageBytes, 1, 'iec')}
           hint={`${formatDuration(totals.durationS)} total`}
           icon={<StorageIcon />}
         />
@@ -226,18 +226,18 @@ export default function Dashboard() {
             ) : (
               <>
                 <div className="flex flex-wrap items-baseline justify-between gap-2">
-                  <span className="tabular text-2xl font-bold tracking-tight">{formatBytes(free)} free</span>
+                  <span className="tabular text-2xl font-bold tracking-tight">{formatBytes(free, 2, 'si')} free</span>
                   <span className="tabular text-xs text-content-muted">{Math.round(volumeUsed * 100)}% used</span>
                 </div>
                 <ProgressBar value={volumeUsed} label="Footage volume used" tone={lowSpace ? 'warn' : 'default'} className="mt-3" />
-                <p className="mt-2 text-xs text-content-muted">{formatBytes(size)} total · {formatBytes(storage.reserveBytes)} backup reserve</p>
+                <p className="mt-2 text-xs text-content-muted">{formatBytes(size, 2, 'si')} total · {formatBytes(storage.reserveBytes, 1, 'si')} backup reserve</p>
               </>
             )}
             <dl className="mt-4 space-y-1.5 border-t border-border pt-3 text-sm">
-              <div className="flex justify-between gap-3"><dt>Footage files</dt><dd className="tabular">{formatBytes(storage.usedBytes)}</dd></div>
-              <div className="flex justify-between gap-3"><dt>{storage.deletionEnabled ? 'Retention limit' : 'Reporting threshold'}</dt><dd className="tabular">{storage.limitBytes > 0 ? formatBytes(storage.limitBytes) : 'Off'}</dd></div>
+              <div className="flex justify-between gap-3"><dt>Footage files</dt><dd className="tabular">{formatBytes(storage.usedBytes, 1, 'iec')}</dd></div>
+              <div className="flex justify-between gap-3"><dt>{storage.deletionEnabled ? 'Retention limit' : 'Reporting threshold'}</dt><dd className="tabular">{storage.limitBytes > 0 ? formatBytes(storage.limitBytes, 1, 'iec') : 'Off'}</dd></div>
             </dl>
-            {overCapacity && <p className="mt-1 text-xs text-content-muted">{formatBytes(storage.usedBytes - storage.limitBytes)} above the {storage.deletionEnabled ? 'retention limit' : 'reporting threshold'}.</p>}
+            {overCapacity && <p className="mt-1 text-xs text-content-muted">{formatBytes(storage.usedBytes - storage.limitBytes, 1, 'iec')} above the {storage.deletionEnabled ? 'retention limit' : 'reporting threshold'}.</p>}
           </div>
           <div className="mt-6 rounded-lg border border-border bg-surface-sunken/70 p-3 text-xs font-mono leading-relaxed text-content-muted">
             <dl className="space-y-1"><div>Automatic cleanup schedule: <strong>{policyState(storage.cleanupEnabled)}</strong></div><div>Size / age policy deletion: <strong>{storage.deletionEnabled ? 'Enabled' : 'Report only'}</strong></div><div>Static / empty clip deletion: <strong>{policyState(storage.idleDeleteEnabled)}</strong></div><div>Parked-session deletion: <strong>{policyState(storage.parkedDeleteEnabled)}</strong></div></dl>

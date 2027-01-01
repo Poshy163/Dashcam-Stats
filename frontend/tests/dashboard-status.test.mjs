@@ -180,13 +180,16 @@ test('live activity distinguishes processing, offline camera and Intel with CPU 
 
 test('the reporting threshold is separate from volume usage', async t => {
   const view = await mountDashboard(t, { storage: {
-    usedBytes: 730 * 1024 ** 3, limitBytes: 200 * 1024 ** 3, volumeFreeBytes: 460,
-    volumeTotalBytes: 1000, reserveBytes: 50,
+    usedBytes: 730 * 1024 ** 3, limitBytes: 200 * 1024 ** 3, volumeFreeBytes: 1.84e12,
+    volumeTotalBytes: 4e12, reserveBytes: 5e9,
   } })
   assert.equal(view.banner, undefined)
   const bar = view.root.root.findByProps({ 'aria-label': 'Footage volume used' })
   assert.equal(bar.props['aria-valuenow'], 54)
-  assert.match(text(view.root.root), /Reporting threshold200.0 GB530.0 GB above/)
+  const contents = text(view.root.root)
+  assert.match(contents, /1\.84 TB free/)
+  assert.match(contents, /4\.00 TB total · 5\.0 GB backup reserve/)
+  assert.match(contents, /Reporting threshold200\.0 GiB530\.0 GiB above/)
   assert.doesNotMatch(text(view.root.root), /365%/)
 })
 

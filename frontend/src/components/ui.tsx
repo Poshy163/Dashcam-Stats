@@ -51,7 +51,7 @@ export function StatTile({
   }[tone]
 
   const body = (
-    <div className="flex items-start justify-between gap-3">
+    <div className="@container flex items-start justify-between gap-3">
       <div className="min-w-0">
         <div className="font-mono text-xs font-semibold uppercase tracking-wider text-content-muted">
           {label}
@@ -63,7 +63,7 @@ export function StatTile({
         {hint && <div className="mt-2 font-mono text-2xs text-content-faint">{hint}</div>}
       </div>
       {icon && (
-        <div className="grid h-10 w-10 shrink-0 place-items-center rounded-xl border border-accent/30 bg-accent/10 text-accent shadow-sm">
+        <div aria-hidden="true" className="hidden h-10 w-10 shrink-0 place-items-center @min-[12rem]:grid rounded-xl border border-accent/30 bg-accent/10 text-accent shadow-sm">
           {icon}
         </div>
       )}

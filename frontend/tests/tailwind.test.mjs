@@ -29,6 +29,8 @@ test('Tailwind compiles the existing config, theme tokens and responsive source 
   assert.equal(declarations('.text-2xs').get('font-size'), '.6875rem')
   assert.equal(declarations('.sm\\:grid-cols-2').get('grid-template-columns'), 'repeat(2, minmax(0, 1fr))')
   assert.equal(declarations('.xl\\:grid-cols-5').get('grid-template-columns'), 'repeat(5, minmax(0, 1fr))')
+  assert.equal(declarations('.\\@container').get('container-type'), 'inline-size')
+  assert.equal(declarations('.\\@min-\\[12rem\\]\\:grid').get('display'), 'grid')
   const unresolved = []
   compiled.root.walkAtRules(rule => {
     if (['apply', 'config', 'tailwind', 'theme'].includes(rule.name)) unresolved.push(rule.name)

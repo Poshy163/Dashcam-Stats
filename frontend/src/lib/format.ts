@@ -1,12 +1,20 @@
 /** Presentation helpers. Keep formatting decisions here so units read the same everywhere. */
 
-export function formatBytes(bytes: number | null | undefined, digits = 1): string {
+// Existing file displays use 1024 with short labels. The space reserve is
+// configured in decimal GB, while the retention planner uses GiB.
+export function formatBytes(
+  bytes: number | null | undefined,
+  digits = 1,
+  units: 'legacy' | 'si' | 'iec' = 'legacy',
+): string {
   if (bytes === null || bytes === undefined) return '—'
   if (bytes === 0) return '0 B'
-  const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB']
-  const i = Math.min(units.length - 1, Math.floor(Math.log(Math.abs(bytes)) / Math.log(1024)))
-  const value = bytes / 1024 ** i
-  return `${value.toFixed(i === 0 ? 0 : digits)} ${units[i]}`
+  const labels = units === 'iec' ? ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'] : ['B', 'KB', 'MB', 'GB', 'TB', 'PB']
+  const base = units === 'si' ? 1000 : 1024
+  let i = 0
+  while (i < labels.length - 1 && Math.abs(bytes) >= base ** (i + 1)) i++
+  const value = bytes / base ** i
+  return `${value.toFixed(i === 0 ? 0 : digits)} ${labels[i]}`
 }
 
 /** Compact duration: 45s, 2m 30s, 1h 12m. Used in tables where width is tight. */
