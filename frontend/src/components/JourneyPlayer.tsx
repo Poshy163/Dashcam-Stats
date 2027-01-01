@@ -70,22 +70,25 @@ export default function JourneyPlayer({ journey, driveId }: { journey: JourneyDe
     const item = timeline[next]!
     const offset = Math.max(0, Math.min(item.durationS, bounded - item.timelineStartS))
     pendingOffset.current = offset
-    setContinuePlaying(play)
+    setContinuePlaying(play && next !== clipIndex)
+    if (next !== clipIndex) setPlaybackError(false)
     setClipIndex(next)
     setElapsed(bounded)
     setAbsoluteTimestampMs(item.startedAtMs + offset * 1000)
-    if (next === clipIndex && video.current) {
-      video.current.currentTime = offset
+    if (next === clipIndex && video.current && !playbackError) {
+      if (video.current.readyState !== 0) video.current.currentTime = offset
       if (play) void video.current.play().catch(() => undefined)
     }
-  }, [clipIndex, duration, timeline])
+  }, [clipIndex, duration, playbackError, timeline])
 
   const switchCamera = (role: typeof camera) => {
     if (role === camera) return
-    const captureTime = segment && video.current ? segment.startedAtMs + Math.min(segment.durationS, video.current.currentTime) * 1000 : absoluteTimestampMs
+    const captureTime = segment && video.current && !playbackError && video.current.readyState !== 0
+      ? segment.startedAtMs + Math.min(segment.durationS, video.current.currentTime) * 1000
+      : absoluteTimestampMs
     const target = playbackAtTimestamp(buildPlayableTimeline(journey.recordings, role), captureTime)
     if (!target) return
-    setContinuePlaying(target.exact && video.current?.paused === false)
+    setContinuePlaying(target.exact && !playbackError && video.current?.paused === false)
     pendingOffset.current = target.offsetS
     setCamera(role)
     setClipIndex(target.clipIndex)
@@ -96,8 +99,8 @@ export default function JourneyPlayer({ journey, driveId }: { journey: JourneyDe
   }
 
   if (!clip || !segment) return null
-  const updatePosition = (element: HTMLVideoElement) => {
-    const offset = Math.min(segment.durationS, element.currentTime)
+  const updatePosition = () => {
+    const offset = Math.min(segment.durationS, pendingOffset.current)
     setElapsed(Math.min(duration, segment.timelineStartS + offset))
     setAbsoluteTimestampMs(segment.startedAtMs + offset * 1000)
   }
@@ -123,11 +126,13 @@ export default function JourneyPlayer({ journey, driveId }: { journey: JourneyDe
       </div>
       {cameraNotice && <p className="border-b border-border p-3 text-sm text-state-warn" role="status">{cameraNotice}</p>}
       {series.isError && <ErrorState title="Could not load the playback telemetry" error={series.error} retry={() => void series.refetch()} />}
-      {playbackError && <ErrorState title="Could not play this clip" error={new Error('The video could not be loaded or decoded. Try the recording detail or another camera angle.')} retry={() => { setPlaybackError(false); video.current?.load() }} />}
+      {playbackError && <ErrorState title="Could not play this clip" error={new Error(`Retry at ${formatClock(elapsed)} on the journey timeline or select another clip or camera.`)} retry={() => video.current?.load()} />}
       <div className="relative bg-black">
         <RecordingVideo
           ref={video}
           key={clip.id}
+          position={pendingOffset}
+          aria-label={`${roleName(clip)} camera, clip ${clipIndex + 1} of ${timeline.length}`}
           className="aspect-video w-full"
           recordingId={clip.id}
           videoCodec={clip.videoCodec}
@@ -136,17 +141,23 @@ export default function JourneyPlayer({ journey, driveId }: { journey: JourneyDe
           playsInline
           onLoadedMetadata={(event) => {
             setPlaybackError(false)
-            event.currentTarget.currentTime = Math.min(pendingOffset.current, event.currentTarget.duration)
+            updatePosition()
             if (continuePlaying) void event.currentTarget.play().catch(() => undefined)
+            setContinuePlaying(false)
           }}
-          onError={() => setPlaybackError(true)}
-          onTimeUpdate={(event) => updatePosition(event.currentTarget)}
-          onPause={(event) => updatePosition(event.currentTarget)}
-          onSeeked={(event) => updatePosition(event.currentTarget)}
+          onError={() => {
+            setContinuePlaying(false)
+            updatePosition()
+            setPlaybackError(true)
+          }}
+          onTimeUpdate={updatePosition}
+          onPause={updatePosition}
+          onSeeked={updatePosition}
           onEnded={(event) => {
             if (clipIndex < timeline.length - 1) seekFootage(segment.timelineEndS + 0.001)
             else {
-              updatePosition(event.currentTarget)
+              pendingOffset.current = event.currentTarget.currentTime
+              updatePosition()
               setContinuePlaying(false)
               setElapsed(duration)
             }
@@ -177,7 +188,8 @@ export default function JourneyPlayer({ journey, driveId }: { journey: JourneyDe
           step={0.1}
           value={elapsed}
           aria-label="Journey timeline"
-          onChange={(event) => { setCameraNotice(null); seekFootage(Number(event.target.value), video.current?.paused === false) }}
+          aria-valuetext={`${formatClock(elapsed)} of ${formatClock(duration)}`}
+          onChange={(event) => { setCameraNotice(null); seekFootage(Number(event.target.value), !playbackError && video.current?.paused === false) }}
         />
         <div className="flex justify-between text-xs text-content-muted">
           <span className="tabular">{formatClock(elapsed)} / {formatClock(duration)}</span>

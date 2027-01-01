@@ -160,7 +160,7 @@
   }
 
   .btn-primary {
-    @apply border-transparent bg-accent text-white font-bold shadow-glow-orange hover:bg-accent/90;
+    @apply border-transparent bg-accent text-slate-950 font-bold shadow-glow-orange hover:bg-accent/90;
   }
 
   .btn-cyan {

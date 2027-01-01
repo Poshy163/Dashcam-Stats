@@ -453,6 +453,9 @@ export interface Status {
     throughputPerHour: number | null
   }
   storage: {
+    volumeFreeBytes: number | null
+    volumeTotalBytes: number | null
+    reserveBytes: number
     limitBytes: number
     usedBytes: number
     deletionEnabled: boolean

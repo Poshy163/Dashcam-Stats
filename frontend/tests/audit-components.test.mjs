@@ -122,6 +122,59 @@ test('journey camera switch preserves capture time and playback, but pauses expl
   }
 })
 
+test('failed journey playback retries the same angle and offset, including timeline scrubs during a fault', async t => {
+  const base = Date.parse('2026-09-30T00:00:00Z')
+  const journey = { recordings: ['front', 'rear'].flatMap((role, camera) => [0, 1].map(index => ({
+    id: 1 + camera * 2 + index, camera: { role }, durationS: 60,
+    startedAt: new Date(base + index * 60_000).toISOString(),
+  }))) }
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } })
+  let node, root
+  await act(async () => {
+    root = create(React.createElement(QueryClientProvider, { client }, React.createElement(JourneyPlayer, { journey })), {
+      createNodeMock(element) {
+        if (element.type !== 'video') return null
+        node = {
+          duration: 60, paused: true, currentTime: 0, readyState: 1,
+          load() { this.currentTime = 0; this.readyState = 0; this.error = null },
+        }
+        return node
+      },
+    })
+  })
+  t.after(async () => { await act(async () => root.unmount()); client.clear() })
+  const media = () => root.root.findByType('video').props
+  const timeline = () => root.root.findByType('input').props
+  const click = name => act(async () => root.root.findAllByType('button').find(button => button.children.includes(name)).props.onClick())
+  const emit = name => act(async () => media()[name]({ currentTarget: node }))
+  await click('Rear')
+  await act(async () => timeline().onChange({ target: { value: '78' } }))
+  await emit('onLoadedMetadata')
+  assert.match(media().src, /\/stream\/4$/)
+  assert.equal(node.currentTime, 18)
+  node.currentTime = 22.5
+  node.error = { code: 2 }
+  await emit('onError')
+  assert.equal(timeline().value, 82.5)
+  await click('Try again')
+  await emit('onPause')
+  await emit('onTimeUpdate')
+  assert.equal(timeline().value, 82.5)
+  node.readyState = 1
+  await emit('onLoadedMetadata')
+  assert.equal(node.currentTime, 22.5)
+  node.error = { code: 2 }
+  await emit('onError')
+  await act(async () => timeline().onChange({ target: { value: '101' } }))
+  await click('Try again')
+  node.readyState = 1
+  await emit('onLoadedMetadata')
+  assert.equal(node.currentTime, 41)
+  assert.match(media()['aria-label'], /Rear camera, clip 2 of 2/)
+  assert.equal(timeline().value, 101)
+  assert.doesNotMatch(JSON.stringify(root.toJSON()), /Could not play/)
+})
+
 test('OBD chart supports keyboard sample selection and a paginated semantic table', async t => {
   const base = Date.parse('2026-09-30T00:00:00Z')
   const values = Array.from({ length: 31 }, (_, index) => index === 1 ? null : index * 2)
@@ -229,6 +282,10 @@ test('telemetry polling returns from an empty removed page without claiming the 
   await settle()
   assert.equal(location.search, '')
   assert.match(JSON.stringify(root.toJSON()), /Issue remains.mp4/)
+  const telemetryMarkup = JSON.stringify(root.toJSON())
+  assert.doesNotMatch(telemetryMarkup, /Degraded recordings/)
+  assert.match(telemetryMarkup, /No samples/)
+  assert.match(telemetryMarkup, /Gaps or warnings.{1,550}?"0"/)
   assert.doesNotMatch(JSON.stringify(root.toJSON()), /Telemetry looks healthy/)
   assert.doesNotMatch(JSON.stringify(root.toJSON()), /recordings need updated analysis/)
   for (const [label, count, reason] of [['Reviewed legacy data', 20, 'reviewed_legacy'], ['Repair needed', 0, 'repair_needed'], ['Current analyses with no samples', 10, 'no_samples']]) {

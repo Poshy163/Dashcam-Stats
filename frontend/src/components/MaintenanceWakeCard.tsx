@@ -53,23 +53,31 @@ export function MaintenanceWakeCard() {
   const restoring = state.data?.state === 'restoring'
   const retrying = state.data?.countdownCancelled === true && !state.data.active && !restoring
   return (
-    <section className="card mb-6 px-5 py-4" aria-label="Maintenance wake hold">
-      <h2 className="text-base font-semibold">Keep the dashcam awake</h2>
-      <p className="mt-1 text-sm text-content-muted">For maintenance while parked. The server checks that the dashcam is parked and awake, then cancels a visible native countdown or starts a fresh bounded hold after a previously verified cancellation.</p>
-      <p className="mt-1 text-sm text-content-muted">A retry requires fresh device checks, and the dashcam must not have restarted since the verified cancellation. An unverified cancellation cannot be retried.</p>
-      <MaintenanceWakeEvidence data={state.data} error={state.isError} checkedAtMs={state.dataUpdatedAt} nowMs={Math.max(now, Date.now())} />
-      <div className="mt-3 flex flex-wrap items-center gap-2">
-        <label className="text-sm" htmlFor="maintenance-duration">Duration</label>
-        <select id="maintenance-duration" className="input w-auto" value={minutes} onChange={(event) => setMinutes(Number(event.target.value))} disabled={busy || state.data?.active || restoring}>
-          <option value={5}>5 minutes</option><option value={15}>15 minutes</option><option value={30}>30 minutes</option>
-        </select>
-        <button type="button" className="btn" onClick={() => start.mutate()} disabled={busy || state.isPending || state.isError || state.data?.active || restoring}>
-          {start.isPending ? 'Verifying parked state…' : retrying ? 'Retry verified wake hold' : 'Start verified wake hold'}
-        </button>
-        {(state.data?.active || restoring) && <button type="button" className="btn" onClick={() => stop.mutate()} disabled={busy}>{stop.isPending ? 'Restoring radios…' : restoring ? 'Retry radio restoration' : 'End wake hold'}</button>}
-      </div>
-      {(start.isError || stop.isError) && <p className="mt-2 text-sm text-state-error" role="alert">{(start.error ?? stop.error)?.message ?? 'The wake hold could not be changed.'}</p>}
-      <p className="mt-2 text-xs text-content-faint">Ending a hold restores radio safety first. Cancelling the native countdown keeps this parked session awake until the next accessory-power cycle; ending the server hold does not force sleep.</p>
+    <section className="card mb-3" aria-label="Maintenance wake hold">
+      <details open={restoring || state.data?.active || retrying || start.isError || stop.isError}>
+        <summary className="cursor-pointer px-4 py-3 font-semibold">Keep the dashcam awake</summary>
+        <div className="border-t border-border px-4 pb-3 pt-2">
+          <p className="mt-1 text-sm text-content-muted">For maintenance while parked. The server checks that the dashcam is parked and awake, then cancels a visible native countdown or starts a fresh bounded hold after a previously verified cancellation.</p>
+          <p className="mt-1 text-sm text-content-muted">A retry requires fresh device checks, and the dashcam must not have restarted since the verified cancellation. An unverified cancellation cannot be retried.</p>
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <label className="text-sm" htmlFor="maintenance-duration">Duration</label>
+            <select id="maintenance-duration" className="input w-auto" value={minutes} onChange={(event) => setMinutes(Number(event.target.value))} disabled={busy || state.data?.active || restoring}>
+              <option value={5}>5 minutes</option><option value={15}>15 minutes</option><option value={30}>30 minutes</option>
+            </select>
+            <button type="button" className="btn" onClick={() => start.mutate()} disabled={busy || state.isPending || state.isError || state.data?.active || restoring}>
+              {start.isPending ? 'Verifying parked state…' : retrying ? 'Retry verified wake hold' : 'Start verified wake hold'}
+            </button>
+            {(state.data?.active || restoring) && <button type="button" className="btn" onClick={() => stop.mutate()} disabled={busy}>{stop.isPending ? 'Restoring radios…' : restoring ? 'Retry radio restoration' : 'End wake hold'}</button>}
+          </div>
+          {(start.isError || stop.isError) && <p className="mt-2 text-sm text-state-error" role="alert">{(start.error ?? stop.error)?.message ?? 'The wake hold could not be changed.'}</p>}
+          <p className="mt-2 text-xs text-content-faint">Ending a hold restores radio safety first. Cancelling the native countdown keeps this parked session awake until the next accessory-power cycle; ending the server hold does not force sleep.</p>
+        </div>
+      </details>
+      {(state.isError || state.data?.active || restoring || state.data?.requiresIgnitionCycle || state.data?.reason) && (
+        <div className="px-4 pb-3">
+          <MaintenanceWakeEvidence data={state.data} error={state.isError} checkedAtMs={state.dataUpdatedAt} nowMs={Math.max(now, Date.now())} />
+        </div>
+      )}
     </section>
   )
 }

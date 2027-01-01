@@ -13,7 +13,7 @@ const directory = await mkdtemp(fileURLToPath(new URL('../node_modules/.detail-s
 after(() => rm(directory, { recursive: true, force: true }))
 await build({
   stdin: {
-    contents: `export { default as PlateDetail } from '@/pages/PlateDetail'; export { default as JourneyDetail } from '@/pages/JourneyDetail'; export { default as RecordingViewer } from '@/pages/RecordingViewer'; export { RecordingVideo } from '@/components/RecordingVideo'; export { default as RouteMap } from '@/components/RouteMap'; export { playbackSignals } from '@/lib/playbackTelemetry';`,
+    contents: `export { default as PlateDetail } from '@/pages/PlateDetail'; export { default as JourneyDetail } from '@/pages/JourneyDetail'; export { default as RecordingViewer } from '@/pages/RecordingViewer'; export { RecordingVideo } from '@/components/RecordingVideo'; export { default as RouteMap } from '@/components/RouteMap'; export { playbackSignals } from '@/lib/playbackTelemetry'; export { default as Recordings } from '@/pages/Recordings'; export { useTheme } from '@/lib/useTheme';`,
     resolveDir: fileURLToPath(new URL('..', import.meta.url)), loader: 'tsx',
   },
   outfile: path.join(directory, 'details.mjs'), bundle: true, format: 'esm', platform: 'node', jsx: 'automatic',
@@ -32,7 +32,7 @@ await build({
     },
   }],
 })
-const { PlateDetail, JourneyDetail, RecordingViewer, RecordingVideo, RouteMap, playbackSignals } = await import(pathToFileURL(path.join(directory, 'details.mjs')).href)
+const { PlateDetail, JourneyDetail, RecordingViewer, RecordingVideo, RouteMap, playbackSignals, Recordings, useTheme } = await import(pathToFileURL(path.join(directory, 'details.mjs')).href)
 
 test('recording playback retries codec errors once and seeks back to the original position', async t => {
   let root, errors = 0, plays = 0
@@ -54,6 +54,11 @@ test('recording playback retries codec errors once and seeks back to the origina
   assert.equal(plays, 1)
   await act(async () => video().props.onError(event))
   assert.equal(errors, 2)
+  element.currentTime = 0
+  element.paused = true
+  await act(async () => video().props.onLoadedMetadata(event))
+  assert.equal(element.currentTime, 12)
+  assert.equal(plays, 1, 'manual reload must not replay an old autoplay request')
 })
 
 test('HEVC recordings choose a supported stream and recover from audio-only playback', async t => {
@@ -70,10 +75,10 @@ test('HEVC recordings choose a supported stream and recover from audio-only play
     else globalThis.document = previous
     act(() => { for (const root of roots) root.unmount() })
   })
-  async function mount(videoCodec) {
+  async function mount(videoCodec, onError) {
     let root
     await act(async () => {
-      root = create(React.createElement(RecordingVideo, { recordingId: 43, videoCodec }))
+      root = create(React.createElement(RecordingVideo, { recordingId: 43, videoCodec, onError }))
     })
     roots.push(root)
     return () => root.root.findByType('video')
@@ -85,10 +90,16 @@ test('HEVC recordings choose a supported stream and recover from audio-only play
   assert.equal((await mount('hevc'))().props.src, compatible)
   assert.match(probes[0], /hvc1/)
   support = 'probably'
-  const video = await mount('hevc')
+  let failures = 0
+  const video = await mount('hevc', () => { failures++ })
   assert.equal(video().props.src, original)
   await act(async () => video().props.onLoadedMetadata({ currentTarget: { videoWidth: 0, currentTime: 0, paused: true } }))
   assert.equal(video().props.src, compatible)
+  assert.equal(failures, 0)
+  let paused = false
+  await act(async () => video().props.onLoadedMetadata({ currentTarget: { videoWidth: 0, pause() { paused = true } } }))
+  assert.equal(failures, 1, 'an audio-only fallback reports a terminal playback failure')
+  assert.equal(paused, true)
 })
 
 async function settle() {
@@ -144,21 +155,147 @@ const clip = { id: 1, filename: 'front.ts', started_at: '2026-09-30T00:00:00Z', 
   protected: false, warnings: [], size_bytes: 12345, detection_state: 'done', telemetry_state: 'done', plate_state: 'done' }
 const point = { t_offset_s: 12, speed_kmh: 92, has_fix: false, quality: {} }
 
-async function mountRecording(t, respond) {
+async function mountRecording(t, respond, { initial = '/recordings/1', neighbours = () => Response.json({}), readyState = 4 } = {}) {
   const previous = globalThis.window
-  globalThis.window = { addEventListener() {}, removeEventListener() {} }
-  const video = { currentTime: 0, duration: 60, error: { code: 2 } }
-  const view = await mountDetail(t, { Component: RecordingViewer, initial: '/recordings/1', route: '/recordings/:id', video,
+  const listeners = new Map()
+  globalThis.window = {
+    addEventListener(name, listener) { listeners.set(name, listener) },
+    removeEventListener(name, listener) { if (listeners.get(name) === listener) listeners.delete(name) },
+  }
+  const video = {
+    currentTime: 0, duration: 60, readyState, error: { code: 2 }, paused: true,
+    async play() { this.paused = false },
+    pause() { this.paused = true },
+    load() { this.currentTime = 0; this.readyState = 0; this.error = null; this.paused = true },
+  }
+  const view = await mountDetail(t, { Component: RecordingViewer, initial, route: '/recordings/:id', video,
     respond: (url, init) => {
       if (url.endsWith('/telemetry')) return Response.json([point])
-      if (url.endsWith('/neighbours')) return Response.json({})
+      if (url.endsWith('/neighbours')) return neighbours()
       if (url.endsWith('/detections') || url.endsWith('/plates')) return Response.json([])
       return respond(url, init)
     },
   })
   t.after(() => { globalThis.window = previous })
-  return { ...view, video, snapshot: () => JSON.stringify(view.root.toJSON()) }
+  return {
+    ...view, video, snapshot: () => JSON.stringify(view.root.toJSON()),
+    get pathname() { return view.pathname },
+    async key(key, options = {}) {
+      let handled = false
+      await act(async () => listeners.get('keydown')({ key, preventDefault() { handled = true }, ...options }))
+      return handled
+    },
+  }
 }
+
+test('recording shortcuts leave focused controls alone and navigation recovers from a failed adjacent clip lookup', async t => {
+  const previous = globalThis.Element
+  globalThis.Element = class {
+    constructor(control) { this.control = control }
+    closest(selector) { return selector.split(', ').includes(this.control) ? this : null }
+  }
+  t.after(() => { if (previous === undefined) delete globalThis.Element; else globalThis.Element = previous })
+  let fails = true
+  const view = await mountRecording(t, () => Response.json(clip), {
+    neighbours: () => fails ? Response.json({ detail: 'Lookup unavailable' }, { status: 503 })
+      : Response.json({ next: { id: 2, filename: 'next.ts' } }),
+  })
+  assert.match(view.snapshot(), /Could not load adjacent clips/)
+  assert.doesNotMatch(view.snapshot(), /No more footage/)
+  assert.equal(await view.key('ArrowRight', { shiftKey: true }), false)
+  fails = false
+  await view.click('Try again')
+  assert.match(view.snapshot(), /Shift\+ArrowRight/)
+  assert.match(view.snapshot(), /No more footage/, 'a real missing previous clip can now be reported')
+  for (const control of ['button', 'video', 'summary', 'a', 'input', 'select', '[contenteditable]', '[role="switch"]', '[role="button"]']) {
+    const target = new Element(control)
+    assert.equal(await view.key(' ', { target }), false)
+    assert.equal(await view.key('ArrowRight', { target }), false)
+    assert.equal(await view.key('ArrowRight', { target, shiftKey: true }), false)
+  }
+  assert.equal(view.video.paused, true)
+  assert.equal(view.video.currentTime, 0)
+  assert.equal(await view.key(' ', { isComposing: true }), false)
+  assert.equal(await view.key(' '), true)
+  assert.equal(await view.key(' ', { repeat: true }), true)
+  assert.equal(view.video.paused, false)
+  await view.key('k')
+  assert.equal(view.video.paused, true)
+  await view.key('ArrowRight')
+  assert.equal(view.video.currentTime, 5)
+  assert.equal(await view.key('ArrowRight', { shiftKey: true }), true)
+  assert.equal(view.pathname, '/recordings/2')
+})
+
+test('a delayed stream, codec fallback and manual retry retain the requested seek and allow a new selection', async t => {
+  const view = await mountRecording(t, () => Response.json(clip), { initial: '/recordings/1?t=12', readyState: 0 })
+  const media = () => view.root.root.findByType('video').props
+  const video = view.video
+  const emit = name => act(async () => media()[name]({ currentTarget: video }))
+  assert.match(view.snapshot(), /92 km/)
+  video.error = { code: 4 }
+  await emit('onError')
+  assert.match(media().src, /compatibility=true/)
+  video.error = { code: 2 }
+  await emit('onError')
+  assert.match(view.snapshot(), /Retry at 0:12/)
+  await view.click('Try again')
+  await emit('onLoadStart')
+  await emit('onPause')
+  await emit('onTimeUpdate')
+  assert.match(view.snapshot(), /Retrying playback/)
+  video.readyState = 1
+  await emit('onLoadedMetadata')
+  assert.equal(video.currentTime, 12)
+  assert.doesNotMatch(view.snapshot(), /Retrying playback|Could not play/)
+  video.currentTime = 39.75
+  video.error = { code: 2 }
+  await emit('onError')
+  assert.match(view.snapshot(), /Retry at 0:39/)
+  await view.click('Try again')
+  await emit('onTimeUpdate')
+  video.readyState = 1
+  await emit('onLoadedMetadata')
+  assert.equal(video.currentTime, 39.75, 'a retry must not jump back to the original deep link')
+  video.error = { code: 2 }
+  await emit('onError')
+  await view.go('/recordings/1?t=52')
+  await view.click('Try again')
+  video.readyState = 1
+  await emit('onLoadedMetadata')
+  assert.equal(video.currentTime, 52)
+  assert.equal(video.paused, true)
+})
+
+test('theme and grid remain usable when the browser denies access to localStorage', async t => {
+  const previous = new Map(['document', 'window', 'localStorage'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]))
+  let dark
+  globalThis.window = { matchMedia: () => ({ matches: true }) }
+  globalThis.document = { documentElement: { classList: { toggle: (_, value) => { dark = value } } } }
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, get() { throw new Error('storage denied') } })
+  t.after(() => {
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor)
+      else delete globalThis[key]
+    }
+  })
+  function Library() {
+    const { toggleTheme } = useTheme()
+    return React.createElement(React.Fragment, null, React.createElement('button', { onClick: toggleTheme }, 'Theme'), React.createElement(Recordings))
+  }
+  function RouteView() { return React.createElement(Library, { key: useLocation().key }) }
+  const view = await mountDetail(t, { Component: RouteView, initial: '/recordings', route: '/recordings',
+    respond: () => Response.json({ page: 1, pages: 1, items: [], total: 0 }) })
+  assert.equal(dark, false)
+  assert.equal(view.button('Grid').props['aria-pressed'], true)
+  await view.click('Theme')
+  await view.click('Table')
+  assert.equal(dark, true)
+  assert.equal(view.button('Table').props['aria-pressed'], true)
+  await view.go('/recordings?page=1')
+  assert.equal(view.button('Table').props['aria-pressed'], true)
+  assert.equal(dark, true)
+})
 
 test('history-only clip retains timeline and data export without exposing unavailable footage actions', async t => {
   const view = await mountRecording(t, () => Response.json({ ...clip, state: 'deleted', file_missing: true }))

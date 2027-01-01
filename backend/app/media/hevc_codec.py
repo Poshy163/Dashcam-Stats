@@ -106,12 +106,95 @@ class SourceInspection:
         return probe
 
 
-class VerificationFailed(RuntimeError):
-    """Keep the retry signal stable while identifying which verification failed."""
+# Diagnostic fields are allowlisted on write and read. Never copy command
+# lines, free-form stderr, private paths or untrusted media metadata.
+_FAILURES = {
+    "source_probe_failed": "source_probe",
+    "output_probe_failed": "candidate_probe",
+    "quality_check_failed": "comparison",
+    "verification_failed": "verification",
+    "ffmpeg_failed": "encode",
+    "ffmpeg_timeout": "encode",
+    "publication_failed": "publish",
+    "original_retained": "publish",
+}
+_CATEGORIES = {
+    "corrupt_stream": (b"corrupt", b"invalid data found", b"invalid nal"),
+    "decode_error": (b"decoding", b"error while decoding", b"decode slice", b"decoder"),
+    "filter_error": (b"filtergraph", b"filter network", b"configure output pad"),
+    "resource_limit": (b"cannot allocate memory", b"resource temporarily", b"no space left"),
+    "read_error": (b"input/output error", b"permission denied", b"no such file"),
+}
+_KNOWN_REASONS = {
+    *_CATEGORIES,
+    "timeout",
+    "process_exit",
+    "diagnostics_emitted",
+    "signal",
+    "unknown",
+}
 
-    def __init__(self, stage: str) -> None:
-        super().__init__("verification_failed")
+
+def _reason(log: BinaryIO, code: int) -> str:
+    if code < 0:
+        return "signal"
+    log.seek(0)
+    excerpt = log.read(8192).lower()
+    for category, patterns in _CATEGORIES.items():
+        if any(text in excerpt for text in patterns):
+            return category
+    return "process_exit" if code else "diagnostics_emitted"
+
+
+class MediaFailure(RuntimeError):
+    """Keep the original scheduler signal separate from safe stage diagnostics."""
+
+    def __init__(
+        self, reason: str, stage: str, category: str, exit_code: int | None, elapsed: float | None
+    ) -> None:
+        super().__init__(reason)
         self.stage = stage
+        self.diagnostic = {
+            "stage": _FAILURES.get(stage, "archive"),
+            "category": category if category in _KNOWN_REASONS else "unknown",
+            "exit_code": exit_code,
+            "elapsed_s": round(elapsed, 3) if elapsed is not None else None,
+        }
+
+
+class VerificationFailed(MediaFailure):
+    """A hard verification failure, distinct from a successful low SSIM score."""
+
+    def __init__(
+        self,
+        stage: str,
+        category: str = "unknown",
+        exit_code: int | None = None,
+        elapsed: float | None = None,
+    ) -> None:
+        super().__init__("verification_failed", stage, category, exit_code, elapsed)
+
+
+def failure_summary(detail: str | None, evidence: dict) -> dict:
+    """Older archives have the reason only. Never infer successful decodes."""
+    raw = evidence.get("diagnostic")
+    data = raw if isinstance(raw, dict) else {}
+    elapsed, code = data.get("elapsed_s"), data.get("exit_code")
+    category, stage = data.get("category"), data.get("stage")
+    encoder = evidence.get("encoder")
+    return {
+        "encoder": encoder if encoder in ("hevc_vaapi", "libx265") else None,
+        "stage": stage if stage in _FAILURES.values() else _FAILURES.get(detail, "archive"),
+        "category": category
+        if isinstance(category, str) and category in _KNOWN_REASONS
+        else "unknown",
+        "exit_code": code if type(code) is int and -(2**31) <= code < 2**32 else None,
+        "elapsed_s": elapsed if type(elapsed) in (int, float) and 0 <= elapsed <= 86400 else None,
+        **{
+            key: data.get(key) if data.get(key) in ("ok", "failed") else "unknown"
+            for key in ("source_decode", "candidate_decode")
+        },
+    }
 
 
 def _check_cancel(cancel: Cancel) -> None:
@@ -141,6 +224,8 @@ def _run(
         argv = [setpriv, "--pdeathsig", "KILL", *argv]
     with tempfile.TemporaryFile() as log, tempfile.TemporaryFile() as data, ExitStack() as startup:
         startup.enter_context(archive_launch_slot(cancel))
+        # Include process creation and driver startup in stage wall time.
+        started = time.monotonic()
         with subprocess.Popen(
             argv,
             stdin=subprocess.DEVNULL,
@@ -162,7 +247,13 @@ def _run(
                         break
                     now = time.monotonic()
                     if paused_at is None and now >= deadline:
-                        raise RuntimeError("ffmpeg_timeout")
+                        raise MediaFailure(
+                            "ffmpeg_timeout",
+                            verification_stage or "ffmpeg_failed",
+                            "timeout",
+                            None,
+                            now - started,
+                        )
                     if retry_hold is not None and retry_hold():
                         # Only our own software child is suspended. No Intel or startup
                         # lock is held. Keep checking cancellation even while stopped.
@@ -189,9 +280,14 @@ def _run(
                     process.wait()
         if process.returncode or os.fstat(log.fileno()).st_size:
             # Do not log arbitrary file paths, embedded metadata or ffmpeg diagnostics.
+            code = process.returncode
+            category = _reason(log, code)
+            elapsed = time.monotonic() - started
             if verification_stage is not None:
-                raise VerificationFailed(verification_stage)
-            raise RuntimeError("ffmpeg_failed" if output else "verification_failed")
+                raise VerificationFailed(verification_stage, category, code, elapsed)
+            if output is not None:
+                raise MediaFailure("ffmpeg_failed", "ffmpeg_failed", category, code, elapsed)
+            raise RuntimeError("verification_failed")
         data.seek(0)
         return data.read(_MAX_LOG)
 
@@ -359,6 +455,89 @@ def _quality(
     return math.fsum(scores) / frames
 
 
+def _decode_check(path: Path, cancel: Cancel, *, audio: bool) -> str:
+    """Isolate a failed comparison input without retrying or altering a clip."""
+    try:
+        _run(
+            [
+                ffmpeg_path(),
+                "-nostdin",
+                "-v",
+                "error",
+                "-xerror",
+                "-threads",
+                "1",
+                "-protocol_whitelist",
+                "file",
+                "-f",
+                "mpegts",
+                "-i",
+                str(path.absolute()),
+                "-map",
+                "0:v:0",
+                *(["-map", "0:a?"] if audio else []),
+                "-threads",
+                "1",
+                "-f",
+                "null",
+                "-",
+            ],
+            30,
+            cancel,
+            verification_stage="verification_failed",
+        )
+    except VerificationFailed as exc:
+        if exc.diagnostic["category"] in {"resource_limit", "signal", "read_error"}:
+            return "unknown"
+        return "failed"
+    except (OSError, RuntimeError, CodecRejected):
+        return "unknown"
+    return "ok"
+
+
+def _verify_quality(
+    source: Path,
+    target: Path,
+    frames: int,
+    initial: os.stat_result,
+    written: os.stat_result,
+    cancel: Cancel,
+    *,
+    retry_hold: Cancel = None,
+    diagnose: bool = True,
+) -> float:
+    """Only the terminal comparison gets read-only diagnostics. Always re-raise a failure."""
+    try:
+        return _quality(source, target, frames, cancel, retry_hold=retry_hold)
+    except VerificationFailed as exc:
+        # The paired path already falls back to the normal encoder.
+        if not diagnose or exc.diagnostic["category"] in ("resource_limit", "signal", "read_error"):
+            raise
+
+        def stop_checks() -> bool:
+            return bool((cancel and cancel()) or (retry_hold and retry_hold()))
+
+        for key, path, expected in (
+            ("source_decode", source, initial),
+            ("candidate_decode", target, written),
+        ):
+            if stop_checks():
+                break
+            try:
+                current = path.lstat()
+            except OSError:
+                continue
+            if (
+                os.path.samestat(expected, current)
+                and expected.st_size == current.st_size
+                and expected.st_mtime_ns == current.st_mtime_ns
+            ):
+                exc.diagnostic[key] = _decode_check(
+                    path, stop_checks, audio=key == "candidate_decode"
+                )
+        raise
+
+
 def _output_limit(source_bytes: int, min_savings: float) -> int:
     """Stop encoding at the first byte that cannot pass the savings check."""
     limit = min(source_bytes, math.floor(source_bytes * (1 - min_savings)) + 1)
@@ -514,7 +693,16 @@ def transcode(
                 raise RuntimeError("source_or_target_changed")
             after = _inspect(target, cancel, encoded=True)
             _compare(before, after)
-            ssim = _quality(source, target, len(before.video_pts), cancel, retry_hold=retry_hold)
+            ssim = _verify_quality(
+                source,
+                target,
+                len(before.video_pts),
+                initial,
+                written,
+                cancel,
+                retry_hold=retry_hold,
+                diagnose=not low_power,
+            )
             if ssim < min_ssim:
                 raise CodecRejected("quality")
             verified_digest = None

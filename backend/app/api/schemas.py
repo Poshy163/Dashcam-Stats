@@ -120,6 +120,12 @@ class RecordingOut(ApiModel):
         return self
 
 
+class RecordingPage(Paginated[RecordingOut]):
+    # Counts use the same filters as the list, before selecting an availability tab.
+    available_count: int
+    history_count: int
+
+
 class RecordingNeighbourOut(ApiModel):
     id: int
     filename: str
@@ -745,6 +751,9 @@ class StatusProcessing(BaseModel):
 
 
 class StatusStorage(BaseModel):
+    volume_free_bytes: int | None = None
+    volume_total_bytes: int | None = None
+    reserve_bytes: int = 0
     limit_bytes: int = 0
     used_bytes: int = 0
     deletion_enabled: bool = False

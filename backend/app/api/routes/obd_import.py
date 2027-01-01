@@ -117,6 +117,7 @@ def _bundle(row: OBDBundle) -> dict[str, object]:
 def _logger_event(row: OBDLoggerEvent) -> dict[str, object]:
     """Public app evidence; hashed producer/session identities stay server-side."""
     return {
+        "id": row.id,  # Stable across page shifts, even when two producers reuse a sequence.
         "sequence": row.sequence,
         "occurred_at": row.occurred_at.isoformat(),
         "received_at": row.received_at.isoformat(),

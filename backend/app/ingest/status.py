@@ -1104,6 +1104,19 @@ class IngestStatus:
             "summary": summary,
         }
 
+    def activity(self) -> dict[str, object]:
+        """Small, consistent view for navigation. Never poll the camera here."""
+        with self._lock:
+            return {
+                "state": self.state.value,
+                "phase": self.phase.value,
+                "unit_online": self.unit_online,
+                "space_hold": self.space_hold,
+                "wifi_band_hold": self.wifi_band_hold,
+                "radio_quieting_hold": self.radio_quieting_hold,
+                "cancellation_requested": self._running and self._cancel.is_set(),
+            }
+
     def snapshot(self) -> dict[str, object]:
         """The shape consumed by /api/ingest/status, external clients and the UI.
 

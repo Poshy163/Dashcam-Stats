@@ -8,6 +8,7 @@ import { api, mediaUrl, type RecordingFilters } from '@/lib/api'
 import { cn } from '@/lib/cn'
 import { formatBytes, formatDateTime, formatDuration } from '@/lib/format'
 import { booleanFilter, listPage, rowIdFilter } from '@/lib/listFilters'
+import { readPreference, savePreference } from '@/lib/preferences'
 import type { Recording } from '@/lib/types'
 
 const STATES = [
@@ -31,7 +32,7 @@ export default function Recordings() {
   // Filters live in the URL so a filtered view can be bookmarked and shared.
   const [params, setParams] = useSearchParams()
   const [view, setView] = useState<'grid' | 'table'>(
-    () => (localStorage.getItem('dashcam-recordings-view') as 'grid' | 'table') ?? 'grid',
+    () => readPreference('dashcam-recordings-view') === 'table' ? 'table' : 'grid',
   )
 
   const page = listPage(params.get('page'))
@@ -79,14 +80,17 @@ export default function Recordings() {
 
   const setView_ = (v: 'grid' | 'table') => {
     setView(v)
-    localStorage.setItem('dashcam-recordings-view', v)
+    savePreference('dashcam-recordings-view', v)
   }
 
   return (
     <div className="space-y-4">
       <PageHeader
         title="Recordings"
-        subtitle={query.data ? `${query.data.total} recordings` : undefined}
+        subtitle={query.data && (query.data.availableCount == null ? `${query.data.total.toLocaleString()} recordings`
+          : filters.availability === 'missing' ? `${query.data.total.toLocaleString()} history only · Saved analysis without footage`
+          : filters.availability === 'available' ? `${query.data.total.toLocaleString()} available on disk`
+          : `${query.data.total.toLocaleString()} recordings · ${query.data.availableCount.toLocaleString()} available · ${query.data.historyCount.toLocaleString()} history only`)}
         actions={
           <div className="flex gap-1">
             <button
@@ -127,9 +131,9 @@ export default function Recordings() {
         <label>
           <span className="label mb-1 block text-xs">Footage availability</span>
           <select className="input" value={filters.availability} onChange={(e) => update('availability', e.target.value)}>
-            <option value="all">All history</option>
+            <option value="all">All footage and history</option>
             <option value="available">Available on disk</option>
-            <option value="missing">Missing / removed footage</option>
+            <option value="missing">History only · Missing or removed</option>
           </select>
         </label>
         <label>

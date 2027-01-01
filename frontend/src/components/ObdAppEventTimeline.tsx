@@ -1,5 +1,6 @@
 import { Link } from 'react-router-dom'
 
+import { eventKey } from '@/lib/backupActivity'
 import { cn } from '@/lib/cn'
 import { formatBytes, formatDateTime, formatDuration, formatRelative } from '@/lib/format'
 import type { OBDLoggerEvent } from '@/lib/api'
@@ -68,7 +69,7 @@ export function ObdAppEventTimeline({
         const webhook = event.kind === 'ingest.webhook' ? webhookEventPresentation(event) : null
         return (
           <li
-            key={`${event.buildGitSha}-${event.sequence}-${event.occurredAt}`}
+            key={eventKey(event)}
             className={cn('rounded-xl border px-4 py-3', eventTone(event.level))}
           >
             <div className="flex flex-wrap items-start justify-between gap-2">

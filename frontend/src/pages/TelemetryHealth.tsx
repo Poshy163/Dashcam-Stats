@@ -53,6 +53,9 @@ export default function TelemetryHealth() {
   if (!query.data) return null
   const data = query.data
   const coverage = data.gpsCoverage
+  // The API retains its original "degraded" total for compatibility. Older
+  // revisions and analyses with zero samples have no current quality verdict.
+  const currentWarnings = Math.max(0, data.degraded - data.outdatedRecordings - data.emptyRecordings)
   const coveragePercent = coverage.totalPoints > 0
     ? `${(100 * coverage.acceptedPoints / coverage.totalPoints).toFixed(1)}%`
     : 'Unknown'
@@ -64,17 +67,17 @@ export default function TelemetryHealth() {
         subtitle={`${data.recordings.toLocaleString()} recordings in the visible library${dateFrom || dateTo ? ' within the selected dates' : ''}. Front and rear clips count separately.`}
       />
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-        <StatTile label="Healthy recordings" value={data.healthy} tone="ok" />
-        <StatTile label="Degraded recordings" value={data.degraded} tone={data.degraded ? 'warn' : 'default'} />
-        <StatTile label="No-fix recordings" value={data.noFix} hint="Every sample reports no GPS fix" />
-        <StatTile label="Pending recordings" value={data.pending} tone={data.pending ? 'busy' : 'default'} />
+        <StatTile label="Healthy" value={data.healthy.toLocaleString()} hint="Current analysis with complete GPS" tone="ok" />
+        <StatTile label="Gaps or warnings" value={currentWarnings.toLocaleString()} hint="Current analyses with samples" tone={currentWarnings ? 'warn' : 'default'} />
+        <StatTile label="No GPS fix" value={data.noFix.toLocaleString()} hint="Every sample reports no GPS fix" />
+        <StatTile label="Pending analysis" value={data.pending.toLocaleString()} tone={data.pending ? 'busy' : 'default'} />
       </div>
       <section className="card space-y-3 p-4" aria-label="Telemetry review">
         <h2 className="font-medium">Review and repairs</h2>
         <p className="text-sm text-content-muted">
           {data.outdatedRecordings.toLocaleString()} recordings use earlier telemetry rules.
-          A completed review can leave the original revision in place. The degraded count also
-          includes gaps and warnings. Reprocessing telemetry repeats later analysis stages.
+          Reviewed older recordings are listed separately from current GPS results.
+          Reprocessing telemetry also repeats detection, plate reading and summaries.
         </p>
         <div className="flex flex-wrap gap-2">
           {([
@@ -96,7 +99,7 @@ export default function TelemetryHealth() {
           <span className="tabular text-sm">{coveragePercent} · {coverage.acceptedPoints.toLocaleString()} / {coverage.totalPoints.toLocaleString()} samples have positions</span>
         </div>
         <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-          <StatTile label="Full GPS coverage" value={coverage.fullCoverageRecordings} hint="Recordings; warnings may still apply" />
+          <StatTile label="Full GPS coverage" value={coverage.fullCoverageRecordings} hint="Recordings may still have warnings" />
           <StatTile label="GPS coverage gaps" value={coverage.gapRecordings} hint="Recordings with missing or rejected positions" />
           <StatTile label="Warnings with full GPS" value={coverage.warningOnlyRecordings} hint="Recordings with positions for every sample" />
           <StatTile label="Warning samples" value={coverage.problemSamples.toLocaleString()} hint={`Across ${coverage.warningRecordings} recordings`} />
@@ -149,7 +152,7 @@ export default function TelemetryHealth() {
                       {item.filename}
                     </Link>
                   </td>
-                  <td className="p-2 capitalize text-content-muted">{item.status.replace('_', ' ')}</td>
+                  <td className="p-2 capitalize text-content-muted">{item.reasons.includes('analysis_outdated') ? 'Earlier revision' : item.reasons.includes('no_samples') ? 'No samples' : item.status.replace('_', ' ')}</td>
                   <td className="p-2 text-xs text-content-muted">{item.revision ?? 'Unknown revision'} · {item.reviewState?.replaceAll('_', ' ') ?? 'No review recorded'}</td>
                   <td className="tabular p-2">{item.fixes}/{item.points}</td>
                   <td className="tabular p-2">{item.gaps}</td>

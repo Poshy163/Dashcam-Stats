@@ -6,6 +6,7 @@ import asyncio
 import dataclasses
 import hashlib
 import json
+import shutil
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -51,7 +52,13 @@ from app.config import get_config
 from app.core import roles
 from app.core.logging import get_logger
 from app.core.metrics import get_metrics
-from app.core.paths import FOOTAGE_MEASURE_TTL_S
+from app.core.paths import (
+    FOOTAGE_MEASURE_TTL_S,
+    PathTraversalError,
+    footage_root,
+    is_mount_point,
+    library_root,
+)
 from app.core.settings_service import (
     SettingValidationError,
     get_settings_service,
@@ -230,6 +237,33 @@ async def _recording_rollup(session: AsyncSession) -> _RecordingRollup:
     )
 
 
+@router.get("/activity")
+async def live_activity(session: SessionDep) -> dict:
+    """Cheap navigation status, independent of the library rollups and footprint scan."""
+    from app.ingest.status import get_status as get_ingest_status
+    from app.media.hevc_archive import activity
+
+    # A stale worker may leave in-flight rows behind. Do not report them as live.
+    reporting = remote.pool_status()["healthy"] and remote.scheduler_healthy()
+    return {
+        "worker_available": reporting,
+        "backup": get_ingest_status().activity(),
+        "archive": await activity(session) if reporting else None,
+    }
+
+
+def _volume_space(require_mount: bool) -> tuple[int | None, int | None]:
+    """Read the filesystem containing the selected library. Never probe by writing."""
+    try:
+        root = library_root()
+        if require_mount and not (is_mount_point(footage_root()) or is_mount_point(root)):
+            return None, None
+        usage = shutil.disk_usage(root)
+        return usage.free, usage.total
+    except (OSError, PathTraversalError, RuntimeError):
+        return None, None
+
+
 @router.get("/status", response_model=StatusOut)
 async def get_status(session: SessionDep):
     async def count_telemetry() -> int:
@@ -370,7 +404,13 @@ async def get_status(session: SessionDep):
     settings = get_settings_service()
     # Writability requires creating a probe file. A dashboard read must not do that;
     # retention still runs its authoritative safety checks before any deletion.
+    free, total = await asyncio.to_thread(
+        _volume_space, bool(settings.get_nowait("storage.require_mountpoint"))
+    )
     storage = StatusStorage(
+        volume_free_bytes=free,
+        volume_total_bytes=total,
+        reserve_bytes=int(float(settings.get_nowait("ingest.min_free_gb")) * 1e9),
         limit_bytes=limit,
         used_bytes=used,
         deletion_enabled=bool(settings.get_nowait("storage.enable_deletion")),

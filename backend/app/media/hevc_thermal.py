@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -74,6 +75,51 @@ class Sample:
         return Sample(value, cooling, sampled_at)
 
 
+class CoolingHistory:
+    """Measured time only. Never extrapolate across stalls, sensor loss or restarts."""
+
+    def __init__(self) -> None:
+        # The monitor samples at most once per second. Merge adjacent readings
+        # in the same state so normal polling has only a few spans to sum.
+        self.spans: deque[tuple[float, float, bool]] = deque(maxlen=6 * 3600 + 1)
+        self.previous: tuple[float, bool] | None = None
+
+    def observe(self, now: float, state: str) -> None:
+        if state not in ("ready", "cooling"):
+            self.previous = None
+            return
+        if self.previous:
+            start, hot = self.previous
+            if 0 < now - start <= _STALE_S:
+                if self.spans and self.spans[-1][1:] == (start, hot):
+                    start = self.spans.pop()[0]
+                self.spans.append((start, now, hot))
+        self.previous = (now, state == "cooling")
+        while self.spans and self.spans[0][1] < now - 6 * 3600:
+            self.spans.popleft()
+
+    def windows(self, now: float) -> dict:
+        result = {}
+        for hours in (1, 6):
+            monitored = cooling = 0.0
+            cutoff = now - hours * 3600
+            for start, end, hot in reversed(self.spans):
+                if end <= cutoff:
+                    break
+                observed = end - max(cutoff, start)
+                monitored += observed
+                if hot:
+                    cooling += observed
+            result[str(hours)] = {
+                "monitored_seconds": int(monitored),
+                "cooling_seconds": int(cooling),
+            }
+        return result
+
+
+history = CoolingHistory()
+
+
 # The monitor is the sole writer. FFmpeg's waiting thread only reads immutable samples.
 _sample = Sample()
 
@@ -92,7 +138,8 @@ def snapshot() -> dict:
 
 
 async def monitor(enabled: Callable[[], bool]) -> None:
-    global _sample
+    global _sample, history
+    history = CoolingHistory()
     try:
         while True:
             if enabled():
@@ -105,6 +152,7 @@ async def monitor(enabled: Callable[[], bool]) -> None:
                 _sample = _sample.update(value, sampled_at=sampled_at)
             else:
                 _sample = Sample()
+            history.observe(time.monotonic(), _sample.state())
             await asyncio.sleep(1)
     finally:
         _sample = Sample()

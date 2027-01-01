@@ -42,6 +42,7 @@ async function mount(t, {
   history = [{ id: 90, started_at: '2026-10-01T04:00:00Z', state: 'ok', files_transferred: 2, bytes_transferred: 100 }],
   getObdStatus = () => ({ stored_drive_count: 11, failed_count: 1, copy_throughput_mbs: 0, event_stream: eventStream }),
   onCancel = () => ({ cancelled: true }),
+  getEvents = () => paginated([]),
 } = {}) {
   const requests = []
   const oldFetch = globalThis.fetch
@@ -59,7 +60,7 @@ async function mount(t, {
       case '/api/system/info': body = { version: 'main', source_revision: 'abcdef0123456789' }; break
       case '/api/unit-logs/temperature': body = { source: 'retained_carplay_timing', sensor: 'soc-thmzone', hours: 24, range_start: '2026-10-01T00:00:00Z', range_end: '2026-10-02T00:00:00Z', bucket_s: 300, gap_threshold_s: 90, latest: null, minimum_c: null, maximum_c: null, unique_observation_count: 0, source_row_count: 0, input_truncated: false, output_truncated: false, truncated: false, points: [] }; break
       case '/api/obd/bundles': body = getBundles(Number(request.searchParams.get('page'))); break
-      case '/api/obd/events': body = paginated([]); break
+      case '/api/obd/events': body = await getEvents(request.searchParams); break
       case '/api/obd/bundles/1/validate': body = { valid: true, bundle: bundle(1) }; break
       default: throw new Error(`Unexpected request ${request.pathname}`)
     }
@@ -263,6 +264,9 @@ test('an offline dashcam cannot leave the summary claiming a live ECU connection
   const { root, requests } = await mount(t, {
     getObdStatus: () => ({ logger: { state: 'ecu_online', ecu_connected: true, updated_at_utc: new Date().toISOString() } }),
   })
+  assert.equal(requests.some(({ url }) => url.pathname === '/api/system/info'), false)
+  await act(async () => disclosure(root, 'OBD telemetry').props.onToggle({ currentTarget: { open: true } }))
+  await flush()
   const tile = root.root.findByProps({ label: 'Logger state' })
   assert.equal(tile.props.value, 'Dashcam offline')
   assert.equal(tile.props.tone, 'default')
@@ -362,4 +366,166 @@ test('activity mirror health follows backend phases and disappears after complet
   await act(async () => client.setQueryData(['obd-status'], current => ({ ...current, eventStream: { syncActive: false, syncPhase: 'idle', lastError: null } })))
   await flush()
   assert.doesNotMatch(text(root), /Reading the activity snapshot|Saving the activity snapshot|waiting for cleanup/)
+})
+
+
+const timedRun = {
+  ...idle, state: 'running', phase: 'transferring', started_at: '2026-10-01T05:00:00Z',
+  unit_online: true, unit_observation_fresh: true, unit_observation_age_s: 0, unit_observation_ttl_s: 10,
+  ignition_state: 'off', sleep_countdown_source: 'estimated', sleep_countdown_remaining_s: 120,
+  sleep_countdown_valid_for_s: 10,
+}
+
+test('stop acknowledgement does not revive a stale timer, clear a refresh failure or leak to the next run', async t => {
+  let current = timedRun
+  let pending
+  const { root, client } = await mount(t, { getStatus: () => pending ?? current })
+  const timer = () => root.root.findByProps({ label: 'Estimated sleep' }).props.value
+  const key = ['ingest-status']
+  const observed = Date.now() - 20_000
+  await act(async () => {
+    client.setQueryData(key, client.getQueryData(key), { updatedAt: observed })
+  })
+  await flush()
+  assert.equal(timer(), 'Unknown')
+  const { promise, reject } = Promise.withResolvers()
+  pending = promise
+  await act(async () => button(root, 'Cancel').props.onClick())
+  await flush()
+  assert.equal(button(root, 'Stopping…').props.disabled, true)
+  assert.equal(client.getQueryState(key).dataUpdatedAt, observed)
+  assert.equal(client.getQueryData(key).cancellationRequested, undefined)
+  assert.equal(timer(), 'Unknown')
+  await act(async () => reject(new Error('No new camera reading')))
+  await flush()
+  assert.match(text(root), /Could not refresh backup status/)
+  assert.equal(timer(), 'Unknown')
+  assert.equal(client.getQueryState(key).dataUpdatedAt, observed)
+  pending = null
+  current = { ...timedRun, started_at: '2026-10-01T05:05:00Z', unit_observation_fresh: false }
+  await act(async () => client.refetchQueries({ queryKey: key }))
+  await flush()
+  assert.equal(button(root, 'Cancel').props.disabled, false)
+  assert.equal(timer(), 'Unknown')
+  current = { ...current, unit_observation_fresh: true }
+  await act(async () => client.refetchQueries({ queryKey: key }))
+  await flush()
+  assert.equal(timer(), '2m')
+})
+
+test('sleep ticks update the live readout without redrawing transfer or bundle rows', async t => {
+  let now = Date.now()
+  const originalNow = Date.now
+  const originalInterval = globalThis.setInterval
+  const callbacks = []
+  Date.now = () => now
+  globalThis.setInterval = (callback, ms) => {
+    if (ms !== 1000) return originalInterval(callback, ms)
+    callbacks.push(callback)
+    return -callbacks.length
+  }
+  t.after(() => { Date.now = originalNow; globalThis.setInterval = originalInterval })
+  const { root } = await mount(t, { getStatus: () => timedRun })
+  const rows = () => root.root.findAllByType('tr').map(row => row.props)
+  const previous = rows()
+  assert.equal(previous.length, 4)
+  assert.equal(callbacks.length, 1)
+  const estimate = () => root.root.findByProps({ label: 'Estimated sleep' }).props.value
+  assert.equal(estimate(), '2m')
+  now += 5000
+  await act(async () => callbacks[0]())
+  assert.equal(estimate(), '1m 55s')
+  rows().forEach((row, index) => assert.equal(row, previous[index]))
+})
+
+function disclosure(root, label) {
+  return root.root.findAllByType('details').find(node => node.findByType('summary').children.includes(label))
+}
+
+test('recent transfers precede collapsed diagnostics and deep links expose their selected history', async t => {
+  const { root } = await mount(t, { entry: '/backup?transfer_page=2&bundle_page=2' })
+  const body = text(root)
+  assert.ok(body.indexOf('Last transfer') < body.indexOf('Recent transfers'))
+  assert.ok(body.indexOf('Recent transfers') < body.indexOf('Device and diagnostics'))
+  assert.equal(disclosure(root, 'Recent transfers').props.open, true)
+  assert.equal(disclosure(root, 'Stored OBD bundles').props.open, true)
+  assert.ok(!disclosure(root, 'Head-unit activity').props.open)
+  const actions = root.root.findAllByType('span').find(node => node.children[0] === 'Actions')
+  assert.match(actions.parent.props.className, /relative/)
+  for (const table of root.root.findAllByType('table')) {
+    const labels = table.findAllByType('td').map(cell => cell.props['data-label'])
+    assert.ok(labels.every(Boolean), 'every stacked cell carries its column heading on a phone')
+  }
+})
+
+test('only the open, newest activity page polls, preserving six loaded pages across inserts and retries', async t => {
+  let total = 280, fail = false
+  const calls = []
+  const getEvents = params => {
+    if (params.get('kind')) return paginated([])
+    const page = Number(params.get('page'))
+    calls.push(page)
+    if (fail) throw new Error('Temporarily unavailable')
+    const size = Number(params.get('page_size'))
+    // Deliberately identical producer fields. Distinct row IDs must survive a merge.
+    const items = Array.from({ length: Math.min(size, total - (page - 1) * size) }, (_, index) => {
+      const id = total - (page - 1) * size - index
+      return {
+        id, sequence: 1, build_git_sha: 'abcdef', occurred_at: '2026-10-01T05:00:00Z',
+        received_at: '2026-10-01T05:01:00Z', kind: 'app.boot', level: 'info',
+        outcome: 'ok', app_version_name: '1', metrics: {},
+      }
+    })
+    return { items, page, total, page_size: size, pages: Math.ceil(total / size) }
+  }
+  const { root, client } = await mount(t, { getEvents })
+  const toggle = async open => {
+    await act(async () => disclosure(root, 'Head-unit activity').props.onToggle({ currentTarget: { open } }))
+    await flush()
+  }
+  const queryKey = ['obd-app-events', 'backup']
+  const refresh = async () => {
+    await act(async () => client.refetchQueries({ queryKey }))
+    await flush()
+  }
+  const loadEarlier = async () => {
+    await act(async () => button(root, 'Load earlier activity').props.onClick())
+    await flush()
+  }
+  const check = length => {
+    const ids = client.getQueryData(queryKey).items.map(item => item.id)
+    assert.deepEqual(ids, Array.from({ length }, (_, index) => total - index))
+    assert.equal(root.root.findByProps({ 'aria-label': 'OBD app activity' }).findAllByType('li').length, length)
+  }
+  assert.deepEqual(calls, [])
+  await toggle(true)
+  for (let page = 2; page <= 6; page++) await loadEarlier()
+  assert.deepEqual(calls, [1, 2, 3, 4, 5, 6])
+  check(240)
+  total += 1
+  await refresh()
+  assert.deepEqual(calls, [1, 2, 3, 4, 5, 6, 1])
+  check(241)
+  fail = true
+  await loadEarlier()
+  assert.match(text(root), /Could not load earlier activity/)
+  check(241)
+  fail = false
+  await loadEarlier()
+  check(280)
+  await loadEarlier()
+  check(281)
+  assert.equal(button(root, 'Load earlier activity'), undefined)
+  total += 50
+  await refresh()
+  check(40)
+  assert.match(text(root), /no longer overlap/)
+  total += 1 // A second import lands after the poll but before the second page arrives.
+  await loadEarlier()
+  assert.deepEqual(calls.slice(-2), [2, 1])
+  check(80)
+  await toggle(false)
+  const count = calls.length
+  await refresh()
+  assert.equal(calls.length, count)
 })

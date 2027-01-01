@@ -868,6 +868,7 @@ export interface OBDStatus {
 }
 
 export interface OBDLoggerEvent {
+  id: number
   sequence: number
   occurredAt: string
   receivedAt: string
@@ -910,7 +911,41 @@ interface HevcQueueStatus {
   clipsPerHour?: number | null
 }
 
+export interface ArchiveHistory {
+  windows: {
+    hours: number
+    completed: number
+    skipped: number
+    errors: number
+    arrivals: number
+    coolingSeconds: number
+    monitoredSeconds: number
+  }[]
+  lastSuccessAt: string | null
+  recentFailures: {
+    recordingId: number
+    at: string
+    encoder: string | null
+    stage: string
+    category: string
+    exitCode: number | null
+    elapsedS: number | null
+    sourceDecode: 'ok' | 'failed' | 'unknown'
+    candidateDecode: 'ok' | 'failed' | 'unknown'
+  }[]
+}
+
+export interface LiveActivity {
+  workerAvailable: boolean
+  backup: Pick<IngestStatus, 'state' | 'phase' | 'unitOnline' | 'spaceHold' | 'wifiBandHold' | 'radioQuietingHold' | 'cancellationRequested'>
+  archive: (Pick<HevcArchiveStatus, 'enabled' | 'paused' | 'backupActive' | 'analysisActive' | 'running' | 'encoder' | 'parallelActive' | 'fallbackActive'> & {
+    mainWaiting: boolean | null
+    cpuRetry?: Pick<NonNullable<HevcArchiveStatus['cpuRetry']>, 'enabled' | 'running' | 'thermalState' | 'temperatureC' | 'pauseC' | 'resumeC'>
+  }) | null
+}
+
 export interface HevcArchiveStatus extends HevcQueueStatus {
+  history?: ArchiveHistory
   paused: boolean
   backupActive: boolean
   analysisActive: boolean
@@ -951,6 +986,7 @@ export interface RecordingFilters extends Query {
 
 export const api = {
   status: () => request<Status>('/status'),
+  activity: () => request<LiveActivity>('/activity'),
   health: () => fetch('/health').then((r) => r.json()),
 
   auth: {
@@ -981,7 +1017,7 @@ export const api = {
 
   recordings: {
     list: (filters?: RecordingFilters) =>
-      request<Paginated<Recording>>('/recordings', { query: filters }),
+      request<Paginated<Recording> & { availableCount: number; historyCount: number }>('/recordings', { query: filters }),
     get: (id: number) => request<Recording>(`/recordings/${id}`),
     neighbours: (id: number) => request<RecordingNeighbours>(`/recordings/${id}/neighbours`),
     telemetry: (id: number) => request<TelemetryPoint[]>(`/recordings/${id}/telemetry`),

@@ -1,10 +1,9 @@
-import { useEffect, useRef } from 'react'
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import type { ReactNode } from 'react'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useSearchParams } from 'react-router-dom'
 
-import { ObdLoggerCard } from '@/components/ObdLoggerCard'
-import { ObdAppEventTimeline } from '@/components/ObdAppEventTimeline'
-import { ObdWebhookStatus } from '@/components/ObdWebhookStatus'
+import { BackupObd } from '@/components/BackupObd'
 import { MovementManifestCard } from '@/components/MovementManifestCard'
 import { MaintenanceWakeCard } from '@/components/MaintenanceWakeCard'
 import { DashcamTemperatureCard } from '@/components/DashcamTemperatureCard'
@@ -18,16 +17,16 @@ import type {
   IngestRadioTransitionStatus,
   IngestRun,
   IngestStatus,
-  OBDBundle,
 } from '@/lib/api'
 import { formatBytes, formatDateTime, formatDuration, formatRelative } from '@/lib/format'
 import {
   backupHold, backupIdleLabel, backupRecoveryNotice, loggerRecoveryEvidence, onlyRecoveryWarning,
   radioQuietingNotice, savedBeforeRecovery, unverifiedRadioRestores, verifiedAfterTransfer,
 } from '@/lib/backupPresentation'
-import { loggerEvidenceFreshness } from '@/lib/obdLoggerPresentation'
 import { lastAttemptProblem } from '@/lib/operationalStatus'
 import { sleepStatusRefetchInterval, useSleepCountdown } from '@/lib/useSleepCountdown'
+
+const transferCell = 'tabular block min-w-0 before:text-xs before:font-semibold before:text-content-muted before:block before:content-[attr(data-label)] xl:before:hidden xl:table-cell xl:px-4 xl:py-3'
 
 /** How the state reads to a person, and how alarming it should look. */
 const STATES: Record<IngestStatus['state'], { label: string; tone: 'default' | 'ok' | 'warn' | 'error' | 'busy' }> = {
@@ -295,18 +294,198 @@ function radioEvidence(
     : `${wasOff}, and switching it back on was never attempted.`
 }
 
+/** Keep one-second sleep ticks local to the live readout, away from the
+ * transfer history, charts, event timeline and device diagnostics. */
+function TransferOverview({
+  data, receivedAt, requestFailed, copying, blocked, label, children,
+}: {
+  data?: IngestStatus
+  receivedAt: number
+  requestFailed: boolean
+  copying: boolean
+  blocked: boolean
+  label: string
+  children: ReactNode
+}) {
+  const countdown = useSleepCountdown(data, receivedAt, requestFailed)
+  const liveCountdown = countdown.remainingS
+  const running = data?.state === 'running'
+  const connected = !!data?.unitOnline || running
+  const prediction = countdown.state === 'estimated' && !blocked ? data?.sleepWindowPrediction : null
+  const copyRemaining = prediction?.copyRemainingS != null && liveCountdown != null && data?.sleepCountdownRemainingS != null
+    ? Math.max(0, prediction.copyRemainingS - (data.sleepCountdownRemainingS - liveCountdown)) : null
+  // Clamped: the byte counter meters the socket, so it also carries the tar headers and
+  // padding that the file sizes it is measured against do not. That is a few kilobytes on
+  // a full card — invisible, until it renders as 100.01% and a bar overshooting its track.
+  const fraction =
+    data && data.bytesTotal > 0 ? Math.min(1, data.bytesDone / data.bytesTotal) : 0
+  return (
+    <>
+      <div className={`mb-3 grid grid-cols-2 gap-2 sm:grid-cols-3 sm:gap-3 [&>*:first-child]:col-span-2 sm:[&>*:first-child]:col-span-1 ${
+        connected ? 'xl:grid-cols-6 [&>*:last-child]:col-span-2 sm:[&>*:last-child]:col-span-1' : ''
+      }`}>
+        {children}
+        {connected && (
+          <>
+            <StatTile
+              compact
+              label="Speed"
+              value={copying ? `${(data?.speedMbsRecent ?? 0).toFixed(1)} MB/s` : '—'}
+              hint={
+                copying
+                  ? data?.etaSeconds
+                    ? `${formatDuration(data.etaSeconds)} left`
+                    : 'off the head unit'
+                  : undefined
+              }
+              tone={copying ? 'busy' : 'default'}
+            />
+            <StatTile
+              compact
+              label="Wi-Fi"
+              value={
+                !data?.unitOnline
+                  ? '—'
+                  : data.wifiFrequencyMhz
+                    ? data.wifiFrequencyMhz >= 4900
+                      ? '5 GHz'
+                      : '2.4 GHz'
+                    : 'Connected'
+              }
+              hint={
+                !data
+                  ? 'Not checked yet'
+                  : !data.unitOnline
+                  ? 'Car is not here'
+                  : data.wifiFrequencyMhz
+                    ? `${data.wifiFrequencyMhz} MHz • Observed frequency`
+                    : 'Reading frequency…'
+              }
+              tone={
+                !data?.unitOnline
+                  ? 'default'
+                  : data.wifiFrequencyMhz && data.wifiFrequencyMhz >= 4900
+                    ? 'ok'
+                    : data.wifiFrequencyMhz
+                      ? 'warn'
+                      : 'default'
+              }
+            />
+            <StatTile
+              compact
+              label="Estimated sleep"
+              value={
+                !data?.unitOnline
+                  ? '—'
+                  : countdown.state === 'not_running'
+                    ? 'Ignition on'
+                    : countdown.state === 'elapsed'
+                      ? 'Awaiting sleep'
+                      : liveCountdown !== null
+                        ? formatDuration(Math.ceil(liveCountdown))
+                        : 'Unknown'
+              }
+              hint={countdown.hint}
+              tone={
+                !data?.unitOnline
+                  ? 'default'
+                  : countdown.state !== 'estimated'
+                    ? 'default'
+                    : prediction
+                      ? prediction.willPass
+                        ? 'ok'
+                        : 'warn'
+                      : running
+                        ? 'busy'
+                        : 'default'
+              }
+            />
+          </>
+        )}
+      </div>
+      {running && data && !requestFailed && (
+        <div className="card mb-3 px-4 py-3">
+          <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
+            <div className="flex min-w-0 flex-wrap items-center gap-2 text-sm font-medium">
+              <span>{blocked ? label : PHASES[data.phase]}</span>
+              {data.filesTotal > 0 && (
+                <span className="font-normal text-content-muted">
+                  {data.filesDone} of {data.filesTotal} files
+                </span>
+              )}
+              {data.wifiFrequencyMhz && (
+                <span
+                  className={`badge ${
+                    data.wifiFrequencyMhz >= 4900
+                      ? 'bg-state-ok/15 text-state-ok'
+                      : 'bg-state-warn/15 text-state-warn'
+                  }`}
+                >
+                  {data.wifiFrequencyMhz >= 4900 ? '5 GHz' : '2.4 GHz'} ({data.wifiFrequencyMhz} MHz)
+                </span>
+              )}
+              {liveCountdown !== null && liveCountdown !== undefined && (
+                <span
+                  className={`badge max-w-full ${
+                    prediction?.willPass
+                      ? 'bg-state-ok/15 text-state-ok'
+                      : prediction?.willPass === false
+                        ? 'bg-state-warn/15 text-state-warn'
+                        : 'bg-surface-sunken text-content-muted'
+                  }`}
+                  title={`${countdown.hint} ${prediction?.summary ?? ''}`.trim()}
+                >
+                  ⏱️ {countdown.state === 'elapsed' ? 'Awaiting sleep' : `Estimated sleep in ${formatDuration(Math.ceil(liveCountdown))}`}
+                  {prediction &&
+                    (prediction.willPass
+                      ? ` • Likely fits (+${formatDuration(prediction.headroomS)})`
+                      : ` • Short by ${formatDuration(Math.abs(prediction.headroomS))}`)}
+                </span>
+              )}
+            </div>
+            <div className="tabular text-sm text-content-muted">
+              {formatBytes(data.bytesDone)} of {formatBytes(data.bytesTotal)}
+            </div>
+          </div>
+          <ProgressBar value={fraction} label="Backup progress" />
+          {prediction && (
+            <div
+              className={`mt-2 flex items-center gap-1.5 text-xs font-medium ${
+                prediction.willPass ? 'text-state-ok' : 'text-state-warn'
+              }`}
+            >
+              <span>{prediction.willPass ? '✓' : '⚠'}</span>
+              <span>
+                {prediction.summary}
+                {copyRemaining != null && !!prediction.reserveS && (
+                  <span className="block">Copy time left {formatDuration(Math.ceil(copyRemaining))} · {formatDuration(prediction.reserveS)} reserved for shutdown and radio recovery</span>
+                )}
+              </span>
+            </div>
+          )}
+          <div className="mt-2 flex flex-wrap items-baseline justify-between gap-2 text-xs text-content-faint">
+            <span className="truncate">{data.currentFile ?? ' '}</span>
+            {data.activeSkipped > 0 && (
+              <span>
+                {data.activeSkipped} still recording, left alone
+              </span>
+            )}
+          </div>
+        </div>
+      )}
+    </>
+  )
+}
+
 export default function Backup() {
   const client = useQueryClient()
   const [params, setParams] = useSearchParams()
   const transferPage = listPage(params.get('transfer_page'))
-  const bundlePage = listPage(params.get('bundle_page'))
-  const setBundlePage = (page: number) => {
-    const next = new URLSearchParams(params)
-    if (page > 1) next.set('bundle_page', String(page))
-    else next.delete('bundle_page')
-    setParams(next)
-  }
-
+  const [historyOpen, setHistoryOpen] = useState(transferPage > 1)
+  const [deviceOpen, setDeviceOpen] = useState(false)
+  useEffect(() => {
+    if (transferPage > 1) setHistoryOpen(true)
+  }, [transferPage])
   const status = useQuery({
     queryKey: ['ingest-status'],
     queryFn: api.ingest.status,
@@ -341,74 +520,39 @@ export default function Backup() {
     refetchInterval: status.data?.state === 'running' ? 1_500 : 15_000,
   })
 
-  const obdStatus = useQuery({
-    queryKey: ['obd-status'],
-    queryFn: api.obd.status,
-    refetchInterval: 10_000,
-  })
-  const systemInfo = useQuery({
-    queryKey: ['system-info'], queryFn: api.system.info, staleTime: 60_000,
-  })
-  const obdBundles = useQuery({
-    queryKey: ['obd-bundles', bundlePage],
-    queryFn: () => api.obd.bundles({ page: bundlePage, pageSize: 10 }),
-    refetchInterval: 15_000,
-  })
-  const obdEvents = useInfiniteQuery({
-    queryKey: ['obd-app-events'],
-    queryFn: ({ pageParam }) => api.obd.events({ page: pageParam, pageSize: 40 }),
-    initialPageParam: 1,
-    getNextPageParam: (lastPage) =>
-      lastPage.page < lastPage.pages ? lastPage.page + 1 : undefined,
-    refetchInterval: 10_000,
-  })
-  const obdEventItems = obdEvents.data?.pages.flatMap((page) => page.items) ?? []
-  const obdEventTotal = obdEvents.data?.pages[0]?.total ?? 0
-  const webhookEvents = useQuery({
-    queryKey: ['obd-webhook-events'],
-    queryFn: () => api.obd.events({ kind: 'ingest.webhook', pageSize: 1 }),
-    refetchInterval: 10_000,
-  })
-
-  const invalidate = () => {
+  const invalidate = useCallback(() => {
     client.invalidateQueries({ queryKey: ['ingest-status'] })
     client.invalidateQueries({ queryKey: ['ingest-history'] })
     client.invalidateQueries({ queryKey: ['ingest-radio-status'] })
     client.invalidateQueries({ queryKey: ['obd-status'] })
     client.invalidateQueries({ queryKey: ['obd-bundles'] })
-    client.invalidateQueries({ queryKey: ['obd-app-events'] })
+    client.invalidateQueries({ queryKey: ['obd-app-events', 'backup'] })
     client.invalidateQueries({ queryKey: ['obd-webhook-events'] })
     client.invalidateQueries({ queryKey: ['obd-drives'] })
     client.invalidateQueries({ queryKey: ['obd-drives-summary'] })
-  }
+  }, [client])
   const pullNow = useMutation({ mutationFn: api.ingest.run, onSuccess: invalidate })
+  // Acknowledging a command is not a camera observation. Never write to the
+  // ingest cache here: that would renew its timestamps and clear refresh errors.
   const cancel = useMutation({
-    mutationFn: api.ingest.cancel,
-    onSuccess: () => {
-      client.setQueryData<IngestStatus>(['ingest-status'], (current) => current?.state === 'running'
-        ? { ...current, cancellationRequested: true } : current)
-      invalidate()
-    },
+    mutationFn: (_startedAt: string | null) => api.ingest.cancel(),
+    onSuccess: invalidate,
   })
   // Deliberately not invalidating anything: this changes what is on the car's screen, not
   // anything this page displays.
   const showTest = useMutation({ mutationFn: api.ingest.showTest })
-  const validateObd = useMutation({
-    mutationFn: (id: number) => api.obd.validate(id),
-    onSuccess: invalidate,
-  })
-  const rebuildObdStorage = useMutation({ mutationFn: api.obd.rebuildStorage, onSuccess: invalidate })
-
   const data = status.data
-  const countdown = useSleepCountdown(data, status.dataUpdatedAt, status.isError)
-
-  const liveCountdown = countdown.remainingS
   const hold = backupHold(data)
-  const eventStream = obdStatus.data?.eventStream
-  const eventSequenceGap = eventStream?.sequenceGap ?? 0
   const running = data?.state === 'running'
-  const stopping = running && (data?.cancellationRequested === true || cancel.isPending)
-  const loggerFreshness = loggerEvidenceFreshness(obdStatus.data?.logger?.updatedAtUtc, status.isError ? undefined : data?.unitOnline)
+  const sameRun = cancel.variables === (data?.startedAt ?? null)
+  const stopping = running && (data?.cancellationRequested === true ||
+    (sameRun && (cancel.isPending || (cancel.isSuccess && cancel.data.cancelled))))
+  const resetCancel = cancel.reset
+  useEffect(() => {
+    // Discard local acknowledgements after the transfer, including older servers
+    // that did not send a start time.
+    if (!cancel.isIdle && (!running || !sameRun)) resetCancel()
+  }, [cancel.isIdle, running, sameRun, resetCancel])
   const transition = radioStatus.data?.transition
   const latest = recent.data?.items[0]
   const saved = recent.isSuccess && savedBeforeRecovery(latest) && data?.lastStopReason === 'radio_recovery' &&
@@ -436,9 +580,6 @@ export default function Backup() {
     (!transition.bluetooth.disableVerified || !transition.hotspot.disableVerified)
   const transitionBusy = transition?.active === true && (!running || transition.phase !== 'ingesting' || radioWindowEnded || radioShutdownPending)
   const copying = !status.isError && running && !stopping && data?.phase === 'transferring' && !hold && !recoveryBlocked && !transitionBusy
-  const prediction = countdown.state === 'estimated' && !stopping && !hold && !recoveryBlocked && !transitionBusy ? data?.sleepWindowPrediction : null
-  const copyRemaining = prediction?.copyRemainingS != null && liveCountdown != null && data?.sleepCountdownRemainingS != null
-    ? Math.max(0, prediction.copyRemainingS - (data.sleepCountdownRemainingS - liveCountdown)) : null
   const idleLabel = data && backupIdleLabel(data)
   const descriptor = status.isError
     ? { label: 'Status unavailable', tone: 'warn' as const }
@@ -504,11 +645,6 @@ export default function Backup() {
     : recoveryBlocked
       ? recovery ? 'Not checked; waiting for backup recovery' : 'Not checked; waiting for radio recovery'
       : 'Not checked yet'
-  // Clamped: the byte counter meters the socket, so it also carries the tar headers and
-  // padding that the file sizes it is measured against do not. That is a few kilobytes on
-  // a full card — invisible, until it renders as 100.01% and a bar overshooting its track.
-  const fraction =
-    data && data.bytesTotal > 0 ? Math.min(1, data.bytesDone / data.bytesTotal) : 0
   const quietingNotice = radioQuietingNotice(data, transition)
   const radio = quietingNotice
     ? {
@@ -539,25 +675,16 @@ export default function Backup() {
             : ''
 
   return (
-    <div>
+    <div className="min-w-0 [overflow-wrap:anywhere]">
       <PageHeader
         title="Backup"
-        subtitle="Copies new recordings off the dashcam while the car is on the driveway."
         actions={
           <>
             <Link className="btn" to="/settings?category=ingest">
               Settings
             </Link>
-            <button
-              className="btn"
-              disabled={showTest.isPending}
-              onClick={() => showTest.mutate()}
-              title="Open this page on the dashcam's own screen right now"
-            >
-              {showTest.isPending ? 'Opening…' : 'Test car screen'}
-            </button>
             {running ? (
-              <button className="btn" disabled={stopping} onClick={() => cancel.mutate()}>
+              <button className="btn" disabled={stopping} onClick={() => cancel.mutate(data?.startedAt ?? null)}>
                 {stopping ? 'Stopping…' : 'Cancel'}
               </button>
             ) : (
@@ -628,8 +755,51 @@ export default function Backup() {
         </div>
       )}
 
+      <TransferOverview
+        data={data}
+        receivedAt={status.dataUpdatedAt}
+        requestFailed={status.isError}
+        copying={copying}
+        blocked={!!(stopping || hold || recoveryBlocked || transitionBusy)}
+        label={descriptor.label ?? ''}
+      >
+        <StatTile
+          label="Status"
+          compact
+          value={descriptor.label}
+          hint={statusHint}
+          tone={descriptor.tone}
+        />
+        <StatTile
+          compact
+          label={offlineInventory ? 'Last known remaining' : 'Still on the camera'}
+          value={backlogKnown && data ? formatBytes(data.backlogBytes) : formatBytes(offlineInventory?.footageRemainingBytes)}
+          hint={offlineInventory
+            ? `${offlineInventory.footageRemainingFiles} ${offlineInventory.footageRemainingFiles === 1 ? 'file' : 'files'} · inventory ${formatDateTime(offlineInventory.lastInventoryAt)}`
+            : backlogHint}
+          tone={
+            backlogKnown
+              ? (data?.backlogFiles ?? 0) > 0
+                ? 'warn'
+                : 'ok'
+              : recoveryBlocked
+                ? 'error'
+                : 'default'
+          }
+        />
+        <StatTile
+          label="Last copied"
+          value={lastSaved ? formatRelative(lastSaved.finishedAt) : '—'}
+          hint={lastSaved
+            ? `Footage · ${formatDateTime(lastSaved.finishedAt)} · ${backupRunLabel(lastSaved)}`
+            : recent.isError ? 'Transfer history unavailable'
+            : recent.isSuccess ? 'No confirmed footage saves in recent transfers' : 'Checking transfer history'}
+          compact
+        />
+      </TransferOverview>
+
       {data?.state === 'disabled' && (
-        <div className="card mb-6 px-5 py-4 text-sm text-content-muted">
+        <div className="card mb-3 px-4 py-3 text-sm text-content-muted">
           Backup is switched off. Turn it on in{' '}
           <Link className="link" to="/settings?category=ingest">
             Settings → Backup / Ingest
@@ -662,7 +832,7 @@ export default function Backup() {
       )}
 
       {(data?.policyDeferredFiles ?? 0) > 0 && data?.unitOnline && data.state !== 'disabled' && (
-        <div className="card mb-6 px-5 py-4 text-sm" role="status">
+        <div className="card mb-3 px-4 py-3 text-sm" role="status">
           <div className="font-medium">Checking quiet parked footage on the camera</div>
           <div className="mt-1 text-content-muted">
             {data.policyDeferredFiles} clips ({formatBytes(data.policyDeferredBytes ?? 0)}) are still pending on the card while both views are checked.
@@ -681,34 +851,15 @@ export default function Backup() {
         </div>
       )}
 
-      {data?.recorderHealth && data.state !== 'disabled' && (
-        <div
-          className={`card mb-6 px-5 py-4 text-sm ${
-            data.recorderHealthOk ? 'border-state-ok/40' : 'border-state-error/50'
-          }`}
-        >
-          <div
-            className={`font-medium ${
-              data.recorderHealthOk ? 'text-state-ok' : 'text-state-error'
-            }`}
-          >
-            {data.recorderHealthOk ? 'Recorder healthy' : 'Recorder check needs review'}
-          </div>
-          <div className="mt-1 break-words text-content-muted">{data.recorderHealth}</div>
-          {data.recorderHealthAt && (
-            <div className="mt-1 text-xs text-content-muted">
-              Checked {formatRelative(data.recorderHealthAt)}
-            </div>
-          )}
-        </div>
-      )}
-
       {radio && (
-        <div className={`card mb-6 px-5 py-4 text-sm ${radioToneClass}`}>
-          <div className={`font-medium ${radioTitleClass}`}>{radio.title}</div>
-          <div className="mt-1 text-content-muted">{radio.detail}</div>
+        <details
+          className={`card mb-3 text-sm ${radioToneClass}`}
+          open={recoveryBlocked || transition?.active || radio.tone === 'error' || radio.tone === 'warn'}
+        >
+          <summary className={`cursor-pointer px-4 py-3 font-medium ${radioTitleClass}`}>{radio.title}</summary>
+          <div className="px-4 pb-3 text-content-muted">{radio.detail}</div>
           {radioStatus.data?.transition && !quietingNotice && (
-            <div className="mt-2 space-y-0.5 text-xs text-content-faint">
+            <div className="space-y-0.5 px-4 pb-3 text-xs text-content-faint">
               <div>
                 {radioEvidence(
                   'Bluetooth',
@@ -732,6 +883,18 @@ export default function Backup() {
               )}
               <div>Updated {formatRelative(radioStatus.data.transition.updatedAt)}</div>
               <div>{loggerRecoveryEvidence(radioStatus.data.transition)}</div>
+            </div>
+          )}
+        </details>
+      )}
+
+      {data?.recorderHealth && !data.recorderHealthOk && data.state !== 'disabled' && (
+        <div className="card mb-3 border-state-warn/40 px-4 py-3 text-sm">
+          <div className="font-medium text-state-warn">Recorder check needs review</div>
+          <div className="mt-1 break-words text-content-muted">{data.recorderHealth}</div>
+          {data.recorderHealthAt && (
+            <div className="mt-1 text-xs text-content-muted">
+              Checked {formatRelative(data.recorderHealthAt)}
             </div>
           )}
         </div>
@@ -758,114 +921,12 @@ export default function Backup() {
         </div>
       )}
 
-      <div className="mb-6 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
-        <StatTile
-          label="Status"
-          compact
-          value={descriptor.label}
-          hint={statusHint}
-          tone={descriptor.tone}
-        />
-        <StatTile
-          label="Speed"
-          value={copying ? `${(data?.speedMbsRecent ?? 0).toFixed(1)} MB/s` : '—'}
-          hint={
-            copying
-              ? data?.etaSeconds
-                ? `${formatDuration(data.etaSeconds)} left`
-                : 'off the head unit'
-              : undefined
-          }
-          tone={copying ? 'busy' : 'default'}
-        />
-        <StatTile
-          label="Wi-Fi"
-          value={
-            !data?.unitOnline
-              ? '—'
-              : data.wifiFrequencyMhz
-                ? data.wifiFrequencyMhz >= 4900
-                  ? '5 GHz'
-                  : '2.4 GHz'
-                : 'Connected'
-          }
-          hint={
-            !data
-              ? 'Not checked yet'
-              : !data.unitOnline
-              ? 'Car is not here'
-              : data.wifiFrequencyMhz
-                ? `${data.wifiFrequencyMhz} MHz • Observed frequency`
-                : 'Reading frequency…'
-          }
-          tone={
-            !data?.unitOnline
-              ? 'default'
-              : data.wifiFrequencyMhz && data.wifiFrequencyMhz >= 4900
-                ? 'ok'
-                : data.wifiFrequencyMhz
-                  ? 'warn'
-                  : 'default'
-          }
-        />
-        <StatTile
-          label="Estimated sleep"
-          value={
-            !data?.unitOnline
-              ? '—'
-              : countdown.state === 'not_running'
-                ? 'Ignition on'
-                : countdown.state === 'elapsed'
-                  ? 'Awaiting sleep'
-                  : liveCountdown !== null
-                    ? formatDuration(Math.ceil(liveCountdown))
-                    : 'Unknown'
-          }
-          hint={countdown.hint}
-          tone={
-            !data?.unitOnline
-              ? 'default'
-              : countdown.state !== 'estimated'
-                ? 'default'
-                : prediction
-                  ? prediction.willPass
-                    ? 'ok'
-                    : 'warn'
-                  : running
-                    ? 'busy'
-                    : 'default'
-          }
-        />
-        <StatTile
-          label={offlineInventory ? 'Last known remaining' : 'Still on the camera'}
-          value={backlogKnown && data ? formatBytes(data.backlogBytes) : formatBytes(offlineInventory?.footageRemainingBytes)}
-          hint={offlineInventory
-            ? `${offlineInventory.footageRemainingFiles} ${offlineInventory.footageRemainingFiles === 1 ? 'file' : 'files'} · inventory ${formatDateTime(offlineInventory.lastInventoryAt)}`
-            : backlogHint}
-          tone={
-            backlogKnown
-              ? (data?.backlogFiles ?? 0) > 0
-                ? 'warn'
-                : 'ok'
-              : recoveryBlocked
-                ? 'error'
-                : 'default'
-          }
-        />
-        <StatTile
-          label="Last copied"
-          value={lastSaved ? formatRelative(lastSaved.finishedAt) : '—'}
-          hint={lastSaved
-            ? `Footage · ${formatDateTime(lastSaved.finishedAt)} · ${backupRunLabel(lastSaved)}`
-            : recent.isError ? 'Transfer history unavailable'
-            : recent.isSuccess ? 'No confirmed footage saves in recent transfers' : 'Checking transfer history'}
-          compact
-        />
-      </div>
-
-      {!running && latest && (
-        <div className="card mb-6 space-y-1 px-5 py-4 text-sm">
-          <div className="font-medium">Last transfer · {backupRunLabel(latest)}</div>
+      {latest && (!running || latest.finishedAt) && (
+        <div className="card mb-3 space-y-1 px-4 py-3 text-sm">
+          <div className="flex flex-wrap justify-between gap-1">
+            <span className="font-medium">Last transfer · {backupRunLabel(latest)}</span>
+            <span className="text-xs text-content-muted">{formatDateTime(latest.finishedAt ?? latest.startedAt)}</span>
+          </div>
           {latest.accounting && (
             <div>Footage saved {fileTotal(latest.accounting.footageSavedFiles, latest.accounting.footageSavedBytes)}
               {' · '}Remaining {fileTotal(latest.accounting.footageRemainingFiles, latest.accounting.footageRemainingBytes)}
@@ -884,530 +945,168 @@ export default function Backup() {
         </div>
       )}
 
-      {running && data && !status.isError && (
-        <div className="card mb-6 px-5 py-4">
-          <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-2 text-sm font-medium">
-              <span>{stopping || hold || recoveryBlocked || transitionBusy ? descriptor.label : PHASES[data.phase]}</span>
-              {data.filesTotal > 0 && (
-                <span className="font-normal text-content-muted">
-                  {data.filesDone} of {data.filesTotal} files
-                </span>
-              )}
-              {data.wifiFrequencyMhz && (
-                <span
-                  className={`badge ${
-                    data.wifiFrequencyMhz >= 4900
-                      ? 'bg-state-ok/15 text-state-ok'
-                      : 'bg-state-warn/15 text-state-warn'
-                  }`}
-                >
-                  {data.wifiFrequencyMhz >= 4900 ? '5 GHz' : '2.4 GHz'} ({data.wifiFrequencyMhz} MHz)
-                </span>
-              )}
-              {liveCountdown !== null && liveCountdown !== undefined && (
-                <span
-                  className={`badge ${
-                    prediction?.willPass
-                      ? 'bg-state-ok/15 text-state-ok'
-                      : prediction?.willPass === false
-                        ? 'bg-state-warn/15 text-state-warn'
-                        : 'bg-surface-sunken text-content-muted'
-                  }`}
-                  title={`${countdown.hint} ${prediction?.summary ?? ''}`.trim()}
-                >
-                  ⏱️ {countdown.state === 'elapsed' ? 'Awaiting sleep' : `Estimated sleep in ${formatDuration(Math.ceil(liveCountdown))}`}
-                  {prediction &&
-                    (prediction.willPass
-                      ? ` • Likely fits (+${formatDuration(prediction.headroomS)})`
-                      : ` • Short by ${formatDuration(Math.abs(prediction.headroomS))}`)}
-                </span>
-              )}
-            </div>
-            <div className="tabular text-sm text-content-muted">
-              {formatBytes(data.bytesDone)} of {formatBytes(data.bytesTotal)}
-            </div>
-          </div>
-          <ProgressBar value={fraction} label="Backup progress" />
-          {prediction && (
-            <div
-              className={`mt-2 flex items-center gap-1.5 text-xs font-medium ${
-                prediction.willPass ? 'text-state-ok' : 'text-state-warn'
-              }`}
-            >
-              <span>{prediction.willPass ? '✓' : '⚠'}</span>
-              <span>
-                {prediction.summary}
-                {copyRemaining != null && !!prediction.reserveS && (
-                  <span className="block">Copy time left {formatDuration(Math.ceil(copyRemaining))} · {formatDuration(prediction.reserveS)} reserved for shutdown and radio recovery</span>
-                )}
-              </span>
-            </div>
-          )}
-          <div className="mt-2 flex flex-wrap items-baseline justify-between gap-2 text-xs text-content-faint">
-            <span className="truncate">{data.currentFile ?? ' '}</span>
-            {data.activeSkipped > 0 && (
-              <span>
-                {data.activeSkipped} still recording, left alone
-              </span>
-            )}
-          </div>
-        </div>
-      )}
-
       {data?.lastError && !running && !data.wifiBandHold && !(data.spaceHold && hold) &&
         !(saved && (data.state === 'partial' || data.state === 'offline')) &&
         lastAttemptProblem(data, restored && data.lastStopReason === latest?.accounting?.stopReason &&
           (data.lastStopReason !== 'radio_recovery' || onlyRecoveryWarning(data.lastError))) && (
-        <div className="card mb-6 px-5 py-4 text-sm">
+        <div className="card mb-3 px-4 py-3 text-sm">
           <div className="font-medium text-state-warn">Last attempt reported a problem</div>
           <div className="mt-1 break-words text-content-muted">{data.lastError}</div>
         </div>
       )}
 
-      <DashcamTemperatureCard />
-      <MaintenanceWakeCard />
-      <MovementManifestCard />
-
-      <div className="mb-3 mt-8 flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="text-lg font-semibold">OBD telemetry</h2>
-          <p className="mt-0.5 text-sm text-content-muted">
-            Immutable drive bundles are copied separately and validated without holding up footage.
-            Recovery scans retained archives for bundles missing after a restart or database restore.
-          </p>
-        </div>
-        <button
-          type="button"
-          className="btn"
-          disabled={rebuildObdStorage.isPending}
-          onClick={() => {
-            rebuildObdStorage.reset()
-            rebuildObdStorage.mutate()
-          }}
-        >
-          {rebuildObdStorage.isPending ? 'Recovering…' : 'Recover stored bundles'}
-        </button>
-      </div>
-
-      {rebuildObdStorage.data && (
-        <div className="card mb-4 border-state-ok/40 px-4 py-3 text-sm" role="status" aria-live="polite">
-          <div className="font-medium text-state-ok">Stored bundle recovery complete</div>
-          <div className="mt-1 text-content-muted">
-            {rebuildObdStorage.data.registered.toLocaleString()} registered ·{' '}
-            {rebuildObdStorage.data.duplicates.toLocaleString()} already known ·{' '}
-            {rebuildObdStorage.data.quarantined.toLocaleString()} quarantined
-          </div>
-        </div>
-      )}
-
-      {rebuildObdStorage.isError && (
-        <div className="card mb-4 border-state-error/50 px-4 py-3 text-sm" role="alert">
-          <div className="font-medium text-state-error">Stored bundle recovery failed</div>
-          <div className="mt-1 break-words text-content-muted">
-            {rebuildObdStorage.error instanceof Error
-              ? rebuildObdStorage.error.message
-              : 'Something went wrong'}
-          </div>
-        </div>
-      )}
-
-      {obdStatus.isError ? (
-        <ErrorState error={obdStatus.error} retry={() => obdStatus.refetch()} />
-      ) : (
-        <>
-          <div className="mb-6 grid grid-cols-2 gap-3 lg:grid-cols-3 xl:grid-cols-5">
-            <StatTile
-              label="Logger state"
-              compact
-              value={loggerFreshness.current ? obdStatus.data?.logger?.state ?? 'Unknown' : loggerFreshness.label}
-              hint={
-                !loggerFreshness.current ? loggerFreshness.hint : obdStatus.data?.logger?.lastDriveFinishedAtUtc
-                  ? `last drive ${formatRelative(obdStatus.data.logger.lastDriveFinishedAtUtc)}`
-                  : 'best-effort status from the unit'
-              }
-              tone={
-                loggerFreshness.current && (obdStatus.data?.logger?.ecuConnected === true ||
-                (obdStatus.data?.logger?.ecuConnected === undefined &&
-                  obdStatus.data?.logger?.state === 'ecu_online'))
-                  ? 'busy'
-                  : 'default'
-              }
+      <details
+        className="card relative mb-5 min-w-0"
+        open={historyOpen}
+        onToggle={e => setHistoryOpen(e.currentTarget.open)}
+      >
+        <summary className="cursor-pointer px-4 py-3 font-semibold">
+          Recent transfers
+          <span className="ml-2 text-xs font-normal text-content-muted">
+            {history.isError ? 'History unavailable' : history.data ? `${history.data.total.toLocaleString()} runs` : 'Loading…'}
+          </span>
+        </summary>
+        <div className="min-w-0 border-t border-border px-3 py-2">
+          {history.isError ? (
+            <ErrorState error={history.error} retry={() => history.refetch()} />
+          ) : history.isLoading ? (
+            <Spinner label="Loading transfers…" />
+          ) : !history.data?.items.length ? (
+            <EmptyState
+              title={transferPage > 1 ? 'No transfers on this page' : 'No transfers recorded yet'}
+              description="Automatic backup waits for the car to connect and the ignition to switch off."
             />
-            <StatTile
-              label="Waiting on camera"
-              value={String(obdStatus.data?.waitingOnUnit ?? 0)}
-              hint="completed drive bundles"
-              tone={(obdStatus.data?.waitingOnUnit ?? 0) > 0 ? 'warn' : 'ok'}
-            />
-            <StatTile
-              label="Stored drives"
-              value={String(obdStatus.data?.storedDriveCount ?? 0)}
-              hint="validated and available locally"
-              tone="ok"
-            />
-            <StatTile
-              label="Duplicate acks"
-              value={String(obdStatus.data?.duplicateCount ?? 0)}
-              hint={
-                (obdStatus.data?.copyThroughputMbs ?? 0) > 0
-                  ? `last copy ${obdStatus.data?.copyThroughputMbs.toFixed(1)} MB/s`
-                  : 'duplicate bundles are ignored safely'
-              }
-              tone="default"
-            />
-            <StatTile
-              label="Failed bundles"
-              value={String(obdStatus.data?.failedCount ?? 0)}
-              hint="bundles requiring attention"
-              tone={(obdStatus.data?.failedCount ?? 0) > 0 ? 'error' : 'ok'}
-            />
-            <StatTile
-              label="Last completed drive"
-              value={
-                obdStatus.data?.lastCompletedDrive?.driveId ??
-                obdStatus.data?.logger?.lastDriveId ??
-                'None'
-              }
-              hint={
-                obdStatus.data?.lastCompletedDrive?.driveFinishedAt
-                  ? `finished ${formatRelative(obdStatus.data.lastCompletedDrive.driveFinishedAt)}`
-                  : obdStatus.data?.logger?.lastDriveFinishedAtUtc
-                    ? `unit ${formatRelative(obdStatus.data.logger.lastDriveFinishedAtUtc)}`
-                    : 'no completed drive observed'
-              }
-              tone={obdStatus.data?.lastCompletedDrive ? 'ok' : 'default'}
-            />
-          </div>
-
-          <ObdLoggerCard
-            logger={obdStatus.data?.logger}
-            checkedAt={obdStatus.data?.loggerCheckedAt}
-            unitOnline={status.isError ? undefined : data?.unitOnline}
-            backendInfo={systemInfo.data}
-            backendInfoLoading={systemInfo.isPending}
-            backendInfoError={systemInfo.isError}
-            backendCheckedAt={systemInfo.dataUpdatedAt ? new Date(systemInfo.dataUpdatedAt).toISOString() : null}
-          />
-
-          <ObdWebhookStatus
-            event={webhookEvents.data?.items[0]}
-            loading={webhookEvents.isPending}
-            error={webhookEvents.isError}
-            checkedAt={webhookEvents.dataUpdatedAt ? new Date(webhookEvents.dataUpdatedAt).toISOString() : null}
-          />
-
-          <section className="card mb-6 overflow-hidden" aria-label="Head-unit OBD app activity">
-            <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border px-5 py-4">
-              <div>
-                <h3 className="font-semibold">Head-unit activity</h3>
-                <p className="mt-0.5 text-sm text-content-muted">
-                  App-owned boot, connection, drive, handoff, and receipt evidence mirrored when
-                  the car reaches home Wi-Fi.
-                </p>
-              </div>
-              <span className="text-xs text-content-faint">
-                {eventStream?.syncActive
-                  ? eventStream.syncPhase === 'cleanup_pending' ? 'cleanup pending' : 'sync in progress'
-                  : obdStatus.data?.eventStream?.lastReceivedAt
-                  ? `synced ${formatRelative(obdStatus.data.eventStream.lastReceivedAt)}`
-                  : obdEventItems.length > 0
-                    ? 'waiting for the next device sync'
-                  : obdStatus.data?.eventStream?.available
-                    ? 'stream is empty'
-                    : 'waiting for a compatible app'}
-              </span>
-            </div>
-            <div className="p-5">
-              {eventStream?.syncActive && (
-                <div className="mb-3 rounded-lg bg-state-warn/10 px-3 py-2 text-sm text-state-warn" role="status">
-                  {eventStream.syncPhase === 'cleanup_pending'
-                    ? 'Activity sync is waiting for cleanup. Later syncs wait for this attempt to finish.'
-                    : eventStream.syncPhase === 'storing'
-                      ? 'Saving the activity snapshot.'
-                      : 'Reading the activity snapshot.'}
-                  {eventStream.syncAgeS != null && Number.isFinite(eventStream.syncAgeS) && ` Running for ${formatDuration(eventStream.syncAgeS)}.`}
-                  {' '}Footage and stored OBD bundles remain independent.
-                </div>
-              )}
-              {eventStream?.lastError && (
-                <div className="mb-3 rounded-lg bg-state-warn/10 px-3 py-2 text-sm text-state-warn">
-                  The last completed activity sync was unsuccessful. Another sync can start
-                  {eventStream.syncActive ? ' after the current attempt finishes.' : ' when the head unit is reachable.'}
-                </div>
-              )}
-              {eventSequenceGap > 0 && (
-                <div className="mb-3 rounded-lg bg-state-warn/10 px-3 py-2 text-sm text-state-warn">
-                  {eventSequenceGap.toLocaleString()} older app event(s) were no longer in the
-                  device ring before the server could mirror them.
-                </div>
-              )}
-              {obdEvents.isPending ? (
-                <Spinner label="Loading head-unit activity" className="py-8" />
-              ) : obdEvents.isError ? (
-                <ErrorState error={obdEvents.error} retry={() => obdEvents.refetch()} />
-              ) : (
-                <>
-                  <ObdAppEventTimeline events={obdEventItems} />
-                  {obdEventTotal > 0 && (
-                    <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-border pt-4 text-xs text-content-faint">
-                      <span>
-                        Showing {obdEventItems.length.toLocaleString()} of{' '}
-                        {obdEventTotal.toLocaleString()} retained events
-                      </span>
-                      {obdEvents.hasNextPage && (
-                        <button
-                          type="button"
-                          className="btn"
-                          disabled={obdEvents.isFetchingNextPage}
-                          onClick={() => obdEvents.fetchNextPage()}
-                        >
-                          {obdEvents.isFetchingNextPage ? 'Loading…' : 'Load earlier activity'}
-                        </button>
-                      )}
-                    </div>
-                  )}
-                </>
-              )}
-            </div>
-          </section>
-
-          {obdStatus.data?.lastCopyError && (
-            <div className="card mb-6 px-5 py-4 text-sm">
-              <div className="font-medium text-state-warn">Last OBD problem</div>
-              <div className="mt-1 break-words text-content-muted">
-                {obdStatus.data.lastCopyError}
-              </div>
+          ) : (
+            <div className="relative min-w-0 overflow-x-auto">
+              <table className="block w-full text-sm xl:table">
+                <thead className="sr-only xl:not-sr-only xl:table-header-group">
+                  <tr className="text-left text-xs uppercase tracking-wide text-content-faint">
+                    <th className="px-4 py-3 font-medium">When</th>
+                    <th className="px-4 py-3 font-medium">Result</th>
+                    <th className="px-4 py-3 font-medium" title="Found counts eligible clips seen across this run. Remaining uses the latest inventory, less confirmed saves.">Footage</th>
+                    <th className="px-4 py-3 font-medium">OBD bundles</th>
+                    <th className="px-4 py-3 font-medium">Transfer speed</th>
+                    <th className="px-4 py-3 font-medium">Camera and Wi-Fi</th>
+                  </tr>
+                </thead>
+                <tbody className="block xl:table-row-group">
+                  {history.data.items.map((run) => (
+                    <tr key={run.id} className="grid gap-2 border-t border-border py-3 first:border-t-0 sm:grid-cols-2 xl:table-row xl:py-0">
+                      <td data-label="When" className={`${transferCell} xl:whitespace-nowrap`}>
+                        <div>Started {formatDateTime(run.startedAt)}</div>
+                        <div className="text-xs text-content-muted">Finished {formatDateTime(run.finishedAt)}</div>
+                      </td>
+                      <td data-label="Result" className={transferCell}>
+                        <span className={run.state === 'ok' || savedBeforeRecovery(run) ? 'text-state-ok' : 'text-state-warn'}>
+                          {backupRunLabel(run)}
+                        </span>
+                        {run.accounting?.radioRecoveryPending && (
+                          <div className="text-xs text-content-muted">
+                            {recoveryAtFinish} {run.id === latest?.id && recoveryNote}
+                          </div>
+                        )}
+                        {run.error && !savedBeforeRecovery(run) && (
+                          <div className="mt-0.5 max-w-md text-xs text-content-faint">At finish · {run.error}</div>
+                        )}
+                      </td>
+                      <td data-label="Footage" className={`${transferCell} xl:whitespace-nowrap`}>
+                        {run.accounting ? (
+                          <>
+                            <div>Found {fileTotal(run.accounting.footageFoundFiles, run.accounting.footageFoundBytes)}</div>
+                            <div>Saved {fileTotal(run.accounting.footageSavedFiles, run.accounting.footageSavedBytes)}</div>
+                            <div>Remaining {fileTotal(run.accounting.footageRemainingFiles, run.accounting.footageRemainingBytes)}</div>
+                            {!!run.accounting.activeSkipped && <div>Still closing at last check {run.accounting.activeSkipped}</div>}
+                            <div className="text-xs text-content-faint">
+                              {run.accounting.lastInventoryAt
+                                ? <>Last inventory {formatDateTime(run.accounting.lastInventoryAt)}</>
+                                : 'No inventory recorded'}
+                            </div>
+                          </>
+                        ) : (
+                          <>
+                            <div>{fileTotal(run.filesTransferred, run.bytesTransferred)} combined</div>
+                            <div className="text-xs text-content-faint">Older run · no inventory breakdown</div>
+                          </>
+                        )}
+                      </td>
+                      <td data-label="OBD bundles" className={transferCell}>
+                        {run.accounting?.obdCopied != null ? (
+                          <>
+                            <div>{run.accounting.obdCopied} saved · {formatBytes(run.accounting.obdCopiedBytes)}</div>
+                            {!!run.accounting.obdDuplicates && <div>{run.accounting.obdDuplicates} already saved</div>}
+                            {!!run.accounting.obdFailed && <div className="text-state-warn">{run.accounting.obdFailed} failed</div>}
+                          </>
+                        ) : 'Unknown'}
+                      </td>
+                      <td data-label="Transfer speed" className={`${transferCell} xl:whitespace-nowrap`}>
+                        <div title="Saved bytes divided by elapsed time including setup and checks.">
+                          Overall {run.endToEndMbs != null ? `${run.endToEndMbs.toFixed(1)} MB/s` : '—'}
+                        </div>
+                        <div title="Footage archive bytes divided by time receiving them, including retries and staging writes.">
+                          Receiving {run.footageReceiveMbs != null ? `${run.footageReceiveMbs.toFixed(1)} MB/s` : '—'}
+                          {run.accounting?.receiveSeconds != null && <> over {formatDuration(run.accounting.receiveSeconds)}</>}
+                        </div>
+                      </td>
+                      <td data-label="Camera and Wi-Fi" className={`${transferCell} xl:whitespace-nowrap`}>
+                        <div title={run.accounting?.temperatureObservedAt ? formatDateTime(run.accounting.temperatureObservedAt) : undefined}>
+                          Peak chip temperature {run.accounting?.socTemperatureC != null ? `${run.accounting.socTemperatureC.toFixed(1)} °C` : '—'}
+                        </div>
+                        <div title={run.accounting?.wifiObservedAt ? formatDateTime(run.accounting.wifiObservedAt) : undefined}>
+                          Wi-Fi {run.accounting?.wifiFrequencyMhz != null ? `${run.accounting.wifiFrequencyMhz} MHz` : '—'}
+                          {run.accounting?.wifiSignalDbm != null && <> · {run.accounting.wifiSignalDbm} dBm</>}
+                          {run.accounting?.wifiLinkMbps != null && <div>Link rate {run.accounting.wifiLinkMbps} Mbps</div>}
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
           )}
-        </>
-      )}
+          {history.data && (history.data.pages > 1 || transferPage > 1) && (
+            <Pagination page={transferPage} pages={history.data.pages} total={history.data.total} onChange={page => {
+              const next = new URLSearchParams(params)
+              if (page > 1) next.set('transfer_page', String(page))
+              else next.delete('transfer_page')
+              setParams(next)
+            }} />
+          )}
+        </div>
+      </details>
 
-      {validateObd.data && (
-        <div
-          role="status"
-          aria-live="polite"
-          className={`card mb-4 px-4 py-3 text-sm ${
-            validateObd.data.valid ? 'border-state-ok/40' : 'border-state-error/50'
-          }`}
-        >
-          <div
-            className={`font-medium ${
-              validateObd.data.valid ? 'text-state-ok' : 'text-state-error'
-            }`}
-          >
-            {validateObd.data.valid ? 'OBD bundle validated' : 'OBD bundle is still invalid'}
+      <h2 className="mb-3 text-lg font-semibold">Device and diagnostics</h2>
+      <MaintenanceWakeCard />
+      <details className="card mb-3" onToggle={e => setDeviceOpen(e.currentTarget.open)}>
+        <summary className="cursor-pointer px-4 py-3 font-semibold">
+          Camera diagnostics
+          <span className="ml-2 text-xs font-normal text-content-muted">
+            Temperature, movement and screen test
+          </span>
+        </summary>
+        {deviceOpen && (
+          <div className="border-t border-border p-3">
+            <button
+              className="btn mb-3"
+              disabled={showTest.isPending}
+              onClick={() => showTest.mutate()}
+              title="Open this page on the dashcam's own screen right now"
+            >
+              {showTest.isPending ? 'Opening…' : 'Test car screen'}
+            </button>
+            {data?.recorderHealth && data.recorderHealthOk && data.state !== 'disabled' && (
+              <div className="mb-3 text-sm">
+                <div className="font-medium text-state-ok">Recorder healthy</div>
+                <div className="mt-1 text-content-muted">{data.recorderHealth}</div>
+                {data.recorderHealthAt && <div className="text-xs text-content-muted">Checked {formatRelative(data.recorderHealthAt)}</div>}
+              </div>
+            )}
+            <DashcamTemperatureCard />
+            <MovementManifestCard />
           </div>
-          <div className="mt-1 break-words text-content-muted">
-            {validateObd.data.valid
-              ? `The retained archive passed validation. Current state: ${validateObd.data.bundle.state.replaceAll('_', ' ')}.`
-              : (validateObd.data.bundle.lastError ??
-                'The retained archive failed validation again. No data was deleted.')}
-          </div>
-        </div>
-      )}
+        )}
+      </details>
 
-      {validateObd.isError && (
-        <div
-          role="alert"
-          className="card mb-4 border-state-error/50 px-4 py-3 text-sm"
-        >
-          <div className="font-medium text-state-error">OBD validation request failed</div>
-          <div className="mt-1 break-words text-content-muted">
-            {validateObd.error instanceof Error ? validateObd.error.message : 'Something went wrong'}
-          </div>
-        </div>
-      )}
-      {obdBundles.isLoading && <Spinner label="Loading stored OBD bundles…" />}
-      {obdBundles.isError && <ErrorState title="Could not load stored OBD bundles" error={obdBundles.error} retry={() => void obdBundles.refetch()} />}
-
-      {obdBundles.data?.items.length ? (
-        <div className="card overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="text-left text-xs uppercase tracking-wide text-content-faint">
-                <th className="px-4 py-3 font-medium">Drive</th>
-                <th className="px-4 py-3 font-medium">Samples</th>
-                <th className="px-4 py-3 font-medium">State</th>
-                <th className="px-4 py-3 font-medium"><span className="sr-only">Actions</span></th>
-              </tr>
-            </thead>
-            <tbody>
-              {obdBundles.data.items.map((bundle: OBDBundle) => (
-                <tr key={bundle.id} className="border-t border-border">
-                  <td className="whitespace-nowrap px-4 py-3">
-                    {formatDateTime(bundle.driveStartedAt)}
-                    <div className="max-w-56 truncate text-xs text-content-faint">
-                      {bundle.driveId}
-                    </div>
-                  </td>
-                  <td className="tabular px-4 py-3">{bundle.sampleCount}</td>
-                  <td className="px-4 py-3">
-                    <span
-                      className={
-                        bundle.state === 'stored'
-                          ? 'text-state-ok'
-                          : bundle.state === 'failed' || bundle.state === 'quarantined'
-                            ? 'text-state-error'
-                            : 'text-state-warn'
-                      }
-                    >
-                      {bundle.state.replaceAll('_', ' ')}
-                    </span>
-                    {bundle.lastError && (
-                      <div className="mt-0.5 max-w-md truncate text-xs text-content-faint">
-                        {bundle.lastError}
-                      </div>
-                    )}
-                    {!bundle.metadataTrusted && (
-                      <div className="mt-0.5 text-xs text-content-faint">
-                        Manifest untrusted — repair and validate before storage
-                      </div>
-                    )}
-                  </td>
-                  <td className="whitespace-nowrap px-4 py-3 text-right">
-                    <button
-                      className="btn mr-2"
-                      disabled={
-                        validateObd.isPending ||
-                        ['waiting_for_backup', 'copying', 'validating'].includes(
-                          bundle.state,
-                        )
-                      }
-                      onClick={() => {
-                        validateObd.reset()
-                        validateObd.mutate(bundle.id)
-                      }}
-                    >
-                      {validateObd.isPending && validateObd.variables === bundle.id
-                        ? 'Validating…'
-                        : 'Validate'}
-                    </button>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      ) : obdBundles.data ? (
-        <EmptyState title="No stored OBD bundles on this page" description="Completed drive bundles appear here after they are copied from the dashcam." />
-      ) : null}
-      {obdBundles.data && (
-        <div className="mb-8">
-          <Pagination
-            page={obdBundles.data.page}
-            pages={obdBundles.data.pages}
-            total={obdBundles.data.total}
-            onChange={setBundlePage}
-          />
-        </div>
-      )}
-
-      <h2 className="mb-3 text-lg font-semibold">Recent transfers</h2>
-      {history.isError ? (
-        <ErrorState error={history.error} retry={() => history.refetch()} />
-      ) : history.isLoading ? (
-        <Spinner label="Loading transfers…" />
-      ) : !history.data?.items.length ? (
-        <EmptyState
-          title={transferPage > 1 ? 'No transfers on this page' : 'No transfers recorded yet'}
-          description="Automatic backup waits for the car to connect and the ignition to switch off."
-        />
-      ) : (
-        <div className="card overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="text-left text-xs uppercase tracking-wide text-content-faint">
-                <th className="px-4 py-3 font-medium">When</th>
-                <th className="px-4 py-3 font-medium">Result</th>
-                <th className="px-4 py-3 font-medium" title="Found counts eligible clips seen across this run. Remaining uses the latest inventory, less confirmed saves.">Footage</th>
-                <th className="px-4 py-3 font-medium">OBD bundles</th>
-                <th className="px-4 py-3 font-medium">Transfer speed</th>
-                <th className="px-4 py-3 font-medium">Camera and Wi-Fi</th>
-              </tr>
-            </thead>
-            <tbody>
-              {history.data.items.map((run) => (
-                <tr key={run.id} className="border-t border-border">
-                  <td className="whitespace-nowrap px-4 py-3">
-                    <div>Started {formatDateTime(run.startedAt)}</div>
-                    <div className="text-xs text-content-muted">Finished {formatDateTime(run.finishedAt)}</div>
-                  </td>
-                  <td className="px-4 py-3">
-                    <span className={run.state === 'ok' || savedBeforeRecovery(run) ? 'text-state-ok' : 'text-state-warn'}>
-                      {backupRunLabel(run)}
-                    </span>
-                    {run.accounting?.radioRecoveryPending && (
-                      <div className="text-xs text-content-muted">
-                        {recoveryAtFinish} {run.id === latest?.id && recoveryNote}
-                      </div>
-                    )}
-                    {run.error && !savedBeforeRecovery(run) && (
-                      <div className="mt-0.5 max-w-md text-xs text-content-faint">At finish · {run.error}</div>
-                    )}
-                  </td>
-                  <td className="tabular whitespace-nowrap px-4 py-3">
-                    {run.accounting ? (
-                      <>
-                        <div>Found {fileTotal(run.accounting.footageFoundFiles, run.accounting.footageFoundBytes)}</div>
-                        <div>Saved {fileTotal(run.accounting.footageSavedFiles, run.accounting.footageSavedBytes)}</div>
-                        <div>Remaining {fileTotal(run.accounting.footageRemainingFiles, run.accounting.footageRemainingBytes)}</div>
-                        {!!run.accounting.activeSkipped && <div>Still closing at last check {run.accounting.activeSkipped}</div>}
-                        <div className="text-xs text-content-faint">
-                          {run.accounting.lastInventoryAt
-                            ? <>Last inventory {formatDateTime(run.accounting.lastInventoryAt)}</>
-                            : 'No inventory recorded'}
-                        </div>
-                      </>
-                    ) : (
-                      <>
-                        <div>{fileTotal(run.filesTransferred, run.bytesTransferred)} combined</div>
-                        <div className="text-xs text-content-faint">Older run · no inventory breakdown</div>
-                      </>
-                    )}
-                  </td>
-                  <td className="tabular px-4 py-3">
-                    {run.accounting?.obdCopied != null ? (
-                      <>
-                        <div>{run.accounting.obdCopied} saved · {formatBytes(run.accounting.obdCopiedBytes)}</div>
-                        {!!run.accounting.obdDuplicates && <div>{run.accounting.obdDuplicates} already saved</div>}
-                        {!!run.accounting.obdFailed && <div className="text-state-warn">{run.accounting.obdFailed} failed</div>}
-                      </>
-                    ) : 'Unknown'}
-                  </td>
-                  <td className="tabular whitespace-nowrap px-4 py-3">
-                    <div title="Saved bytes divided by elapsed time including setup and checks.">
-                      Overall {run.endToEndMbs != null ? `${run.endToEndMbs.toFixed(1)} MB/s` : '—'}
-                    </div>
-                    <div title="Footage archive bytes divided by time receiving them, including retries and staging writes.">
-                      Receiving {run.footageReceiveMbs != null ? `${run.footageReceiveMbs.toFixed(1)} MB/s` : '—'}
-                      {run.accounting?.receiveSeconds != null && <> over {formatDuration(run.accounting.receiveSeconds)}</>}
-                    </div>
-                  </td>
-                  <td className="tabular whitespace-nowrap px-4 py-3">
-                    <div title={run.accounting?.temperatureObservedAt ? formatDateTime(run.accounting.temperatureObservedAt) : undefined}>
-                      Peak chip temperature {run.accounting?.socTemperatureC != null ? `${run.accounting.socTemperatureC.toFixed(1)} °C` : '—'}
-                    </div>
-                    <div title={run.accounting?.wifiObservedAt ? formatDateTime(run.accounting.wifiObservedAt) : undefined}>
-                      Wi-Fi {run.accounting?.wifiFrequencyMhz != null ? `${run.accounting.wifiFrequencyMhz} MHz` : '—'}
-                      {run.accounting?.wifiSignalDbm != null && <> · {run.accounting.wifiSignalDbm} dBm</>}
-                      {run.accounting?.wifiLinkMbps != null && <div>Link rate {run.accounting.wifiLinkMbps} Mbps</div>}
-                    </div>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-      {history.data && (history.data.pages > 1 || transferPage > 1) && (
-        <Pagination page={transferPage} pages={history.data.pages} total={history.data.total} onChange={page => {
-          const next = new URLSearchParams(params)
-          if (page > 1) next.set('transfer_page', String(page))
-          else next.delete('transfer_page')
-          setParams(next)
-        }} />
-      )}
+      <BackupObd unitOnline={status.isError ? undefined : data?.unitOnline} invalidate={invalidate} />
     </div>
   )
 }

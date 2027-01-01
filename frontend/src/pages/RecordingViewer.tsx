@@ -38,11 +38,11 @@ const REPROCESS_OPTIONS = [
 const EXPORT_CLIP_SECONDS = 30
 const SEEK_STEP_SECONDS = 5
 
-function isInteractiveTarget(target: EventTarget | null): boolean {
-  return target instanceof Element && !!target.closest(
-    'input, textarea, select, button, a, video, summary, [contenteditable], [role="button"], [role="slider"]',
-  )
-}
+const PLAYER_EXCLUSIONS = [
+  'input', 'textarea', 'select', 'button', 'a', 'video', 'audio', 'summary', '[contenteditable]',
+  '[role="button"]', '[role="slider"]', '[role="switch"]', '[role="checkbox"]', '[role="radio"]',
+  '[role="tab"]', '[role="textbox"]', '[role="combobox"]', '[role="listbox"]', '[role="menu"]',
+].join(', ')
 
 function NeighbourLink({ neighbour, direction, loading }: { neighbour: RecordingNeighbour | null | undefined; direction: 'previous' | 'next'; loading: boolean }) {
   const label = direction === 'previous' ? '← Previous clip' : 'Next clip →'
@@ -59,6 +59,7 @@ function NeighbourLink({ neighbour, direction, loading }: { neighbour: Recording
       className={cn('btn min-w-0', direction === 'next' && 'ml-auto')}
       title={`${neighbour.filename}${neighbour.startedAt ? ` · ${formatDateTime(neighbour.startedAt)}` : ''}`}
       rel={direction === 'previous' ? 'prev' : 'next'}
+      aria-keyshortcuts={direction === 'previous' ? 'Shift+ArrowLeft' : 'Shift+ArrowRight'}
     >
       {label}
     </Link>
@@ -321,6 +322,7 @@ function RecordingViewerContent({ recordingId }: { recordingId: number }) {
   const navigate = useNavigate()
   const client = useQueryClient()
   const videoRef = useRef<HTMLVideoElement>(null)
+  const position = useRef(0)
   const [currentTime, setCurrentTime] = useState(0)
   const [playbackFailed, setPlaybackFailed] = useState(false)
   const lastUpdate = useRef(0)
@@ -383,24 +385,26 @@ function RecordingViewerContent({ recordingId }: { recordingId: number }) {
     },
   })
 
-  const seek = useCallback((t: number) => {
+  const seek = useCallback((t: number, play = true) => {
+    if (!Number.isFinite(t)) return
     const video = videoRef.current
-    if (!video) {
-      setCurrentTime(Math.max(0, t))
-      return
-    }
-    video.currentTime = Math.max(0, t)
-    void video.play().catch(() => undefined)
-  }, [])
+    const duration = video && Number.isFinite(video.duration) ? video.duration : recording.data?.durationS
+    const next = Math.max(0, Math.min(t, duration && duration > 0 ? duration : Infinity))
+    position.current = next
+    setCurrentTime(next)
+    if (!video || playbackFailed) return
+    if (video.readyState !== 0) video.currentTime = next
+    if (play) void video.play().catch(() => undefined)
+  }, [playbackFailed, recording.data?.durationS])
 
   // Deep links from plate sightings and journey maps carry ?t=<seconds>.
   const requestedTime = Number(params.get('t') ?? NaN)
+  const lastRequest = useRef<number>()
   useEffect(() => {
-    if (Number.isFinite(requestedTime)) {
-      if (videoRef.current) videoRef.current.currentTime = Math.max(0, requestedTime)
-      else setCurrentTime(Math.max(0, requestedTime))
-    }
-  }, [requestedTime, recording.data?.id])
+    if (!recording.data || Object.is(lastRequest.current, requestedTime)) return
+    lastRequest.current = requestedTime
+    seek(requestedTime, false)
+  }, [requestedTime, recording.data, seek])
 
   // Throttle routine playback only. A seek, pause or end must always be exact.
   const updateTime = (video: HTMLVideoElement, final = false) => {
@@ -417,12 +421,12 @@ function RecordingViewerContent({ recordingId }: { recordingId: number }) {
 
   // Dashcam footage is a chain of fixed-length files; reviewing an incident means
   // stepping along it, which the Back button and a 563-page list cannot do.
-  const previousId = neighbours.data?.previous?.id
-  const nextId = neighbours.data?.next?.id
+  const previousId = neighbours.isSuccess ? neighbours.data.previous?.id : undefined
+  const nextId = neighbours.isSuccess ? neighbours.data.next?.id : undefined
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return
-      if (isInteractiveTarget(event.target)) return
+      if (event.defaultPrevented || event.isComposing || event.metaKey || event.ctrlKey || event.altKey) return
+      if (event.target instanceof Element && event.target.closest(PLAYER_EXCLUSIONS)) return
       const video = videoRef.current
       switch (event.key) {
         case 'ArrowLeft':
@@ -430,21 +434,23 @@ function RecordingViewerContent({ recordingId }: { recordingId: number }) {
           const forward = event.key === 'ArrowRight'
           if (event.shiftKey) {
             const target = forward ? nextId : previousId
-            if (target !== undefined) navigate(`/recordings/${target}`)
+            if (target === undefined || event.repeat) return
+            navigate(`/recordings/${target}`)
             event.preventDefault()
-          } else if (video && event.target !== video) {
-            // The native controls own the arrows while the player is focused.
-            video.currentTime = Math.max(0, video.currentTime + (forward ? SEEK_STEP_SECONDS : -SEEK_STEP_SECONDS))
+          } else if (video) {
+            const offset = playbackFailed || video.readyState === 0 ? position.current : video.currentTime
+            seek(offset + (forward ? SEEK_STEP_SECONDS : -SEEK_STEP_SECONDS), false)
             event.preventDefault()
           }
           return
         }
         case ' ':
         case 'k':
-          if (video && event.target !== video) {
+          if (video && !playbackFailed) {
+            event.preventDefault()
+            if (event.repeat) return
             if (video.paused) void video.play().catch(() => undefined)
             else video.pause()
-            event.preventDefault()
           }
           return
         default:
@@ -453,7 +459,7 @@ function RecordingViewerContent({ recordingId }: { recordingId: number }) {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [navigate, previousId, nextId])
+  }, [navigate, previousId, nextId, playbackFailed, seek])
 
   if (recording.isLoading) return <Spinner label="Loading recording…" className="py-24" />
   if (recording.isError) return <ErrorState error={recording.error} retry={() => recording.refetch()} />
@@ -559,14 +565,17 @@ function RecordingViewerContent({ recordingId }: { recordingId: number }) {
 
       <div className="grid gap-4 lg:grid-cols-[minmax(0,2fr)_minmax(18rem,1fr)]">
         <div className="space-y-3">
-          <nav aria-label="Adjacent recordings" className="flex items-center justify-between gap-3 text-xs">
-            <NeighbourLink neighbour={neighbours.data?.previous} direction="previous" loading={neighbours.isPending} />
-            <span className="hidden font-mono text-2xs text-content-faint sm:inline" title="Space: play / pause · ← →: seek 5 s · Shift+← →: previous / next clip">
-              Space · ← → · Shift+← →
-            </span>
-            <NeighbourLink neighbour={neighbours.data?.next} direction="next" loading={neighbours.isPending} />
-          </nav>
-          {neighbours.isError && <ErrorState title="Could not load adjacent clips" error={neighbours.error} retry={() => void neighbours.refetch()} />}
+          {neighbours.isError ? (
+            <ErrorState title="Could not load adjacent clips" error={neighbours.error} retry={() => void neighbours.refetch()} />
+          ) : (
+            <nav aria-label="Adjacent recordings" aria-busy={neighbours.isPending} className="flex items-center justify-between gap-3 text-xs">
+              <NeighbourLink neighbour={neighbours.data?.previous} direction="previous" loading={neighbours.isPending} />
+              <span className="hidden font-mono text-2xs text-content-faint sm:inline" title="Space: play / pause · ← →: seek 5 s · Shift+← →: previous / next clip">
+                Space · ← → · Shift+← →
+              </span>
+              <NeighbourLink neighbour={neighbours.data?.next} direction="next" loading={neighbours.isPending} />
+            </nav>
+          )}
           {history ? (
             <div className="card space-y-2 p-4 text-sm">
               <h2 className="font-semibold">History only</h2>
@@ -582,6 +591,8 @@ function RecordingViewerContent({ recordingId }: { recordingId: number }) {
             <RecordingVideo
               key={r.id}
               ref={videoRef}
+              position={position}
+              aria-label={`Recording ${r.filename}`}
               className="w-full rounded-lg bg-black"
               recordingId={r.id}
               videoCodec={r.videoCodec}
@@ -592,12 +603,12 @@ function RecordingViewerContent({ recordingId }: { recordingId: number }) {
               onPause={event => updateTime(event.currentTarget, true)}
               onSeeked={event => updateTime(event.currentTarget, true)}
               onEnded={event => updateTime(event.currentTarget, true)}
-              onLoadedMetadata={() => setPlaybackFailed(false)}
-              onError={() => setPlaybackFailed(true)}
+              onLoadedMetadata={() => { setPlaybackFailed(false); setCurrentTime(position.current) }}
+              onError={() => { setPlaybackFailed(true); setCurrentTime(position.current) }}
             />
           )}
           {playbackFailed && !history && (
-            <ErrorState title="Could not play this recording" error={new Error('The video could not be loaded or decoded.')}
+            <ErrorState title="Could not play this recording" error={new Error(`The video could not be loaded or decoded. Retry at ${formatClock(currentTime)} or choose another clip.`)}
               retry={() => videoRef.current?.load()} />
           )}
 

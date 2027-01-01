@@ -4,7 +4,8 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { api } from '@/lib/api'
 import { cn } from '@/lib/cn'
-import { motion } from '@/lib/kiosk'
+import { ActivityContext, activityIndicators } from '@/lib/activity'
+import { ActivityDot } from '@/components/Activity'
 import { invalidateAnalysisQueries, resetForIdentityChange } from '@/lib/queryInvalidation'
 import type { AuthState } from '@/lib/types'
 import type { Theme } from '@/lib/useTheme'
@@ -85,7 +86,18 @@ export default function Layout({
   const stats = queue.data
   const queueUnknown = queue.isPending || queue.isError
 
-  const busy = (stats?.running ?? 0) > 0
+  const live = useQuery({
+    queryKey: ['live-activity'],
+    queryFn: api.activity,
+    retry: 1,
+    refetchInterval: ({ state }) => {
+      const current = state.data
+      return current?.archive?.running || current?.archive?.cpuRetry?.running || current?.backup?.state === 'running' ? 6_000 : 15_000
+    },
+  })
+  const indicators = activityIndicators(queue, live)
+  const analysis = indicators[0]
+  const queueLabel = ['Analysis queue', analysis.value, analysis.detail].filter(Boolean).join(' · ')
   const pending = (stats?.queued ?? 0) + (stats?.running ?? 0)
   const done = stats?.completedToday ?? 0
   const wasBusy = useRef(false)
@@ -193,7 +205,7 @@ export default function Layout({
                 <>
                   <Icon className={cn('h-[18px] w-[18px] transition-colors', isActive ? 'text-accent' : 'text-nav-muted group-hover:text-nav-content')} />
                   <span>{itemLabel}</span>
-                  {to === '/queue' && pending > 0 && (
+                  {to === '/queue' && !queueUnknown && pending > 0 && (
                     <span className="tabular ml-auto rounded-full border border-cyan/40 bg-cyan/15 px-2 py-0.5 text-2xs font-bold text-cyan">
                       {pending}
                     </span>
@@ -255,26 +267,18 @@ export default function Layout({
           {renderNavGroup('System', SYSTEM_NAV)}
         </nav>
 
-        <NavLink
-          to="/queue"
-          onClick={() => setNavOpen(false)}
-          className="mt-4 rounded-xl border border-nav-border/90 bg-nav-raised/50 p-3.5 transition-all hover:border-accent/40 hover:bg-nav-raised"
-        >
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-nav-content">
-              <span className={cn('h-2 w-2 rounded-full', queueUnknown ? 'bg-state-warn' : busy ? cn('bg-cyan shadow-glow-cyan', motion('animate-pulse')) : 'bg-state-ok')} />
-              {queue.isPending ? 'Checking queue' : queue.isError ? 'Queue unavailable' : busy ? 'Processing active' : stats?.paused ? 'Queue paused' : pending > 0 ? 'Jobs waiting' : 'Queue idle'}
-            </div>
-            {busy && (
-              <span className="font-mono text-2xs font-semibold text-cyan">
-                {stats?.running ?? 0} ACTIVE
-              </span>
-            )}
-          </div>
-          <div className="mt-2 font-mono text-2xs text-nav-muted">
-            {queueUnknown ? 'Open Queue for status and retry' : pending > 0 ? `${stats?.running ?? 0} active · ${stats?.queued ?? 0} queued` : 'No background jobs running'}
-          </div>
-        </NavLink>
+        <div className="mt-3 divide-y divide-nav-border rounded-xl border border-nav-border bg-nav-raised/50">
+          {indicators.map(({ label, to, value, detail, tone }) => (
+            <NavLink key={to} to={to} onClick={() => setNavOpen(false)}
+              className="block rounded-lg px-2.5 py-2 hover:bg-nav-raised">
+              <div className="flex items-center justify-between gap-1.5 text-2xs">
+                <span className="flex items-center gap-1.5 text-nav-muted"><ActivityDot tone={tone} />{label}</span>
+                <span className="tabular text-right font-semibold text-nav-content">{value}</span>
+              </div>
+              {detail && tone !== 'normal' && <div className="mt-1 text-right text-2xs text-nav-muted">{detail}</div>}
+            </NavLink>
+          ))}
+        </div>
       </aside>
 
       <div ref={contentRef} className="min-h-full md:pl-64">
@@ -327,10 +331,11 @@ export default function Layout({
             <NavLink
               to="/queue"
               className="flex min-h-10 shrink-0 items-center gap-2 rounded-lg px-2.5 text-content-muted hover:bg-surface-sunken"
-              title={busy ? 'Processing' : 'Queue idle'}
+              title={queueLabel}
+              aria-label={queueLabel}
             >
-              <span className={cn('h-2.5 w-2.5 rounded-full', busy ? cn('bg-state-ok', motion('animate-pulse')) : 'bg-state-idle')} />
-              <span className="tabular text-xs font-semibold">{pending}</span>
+              <ActivityDot tone={analysis.tone} />
+              <span className="tabular text-xs font-semibold">{queueUnknown || analysis.tone === 'fault' ? '—' : pending}</span>
             </NavLink>
 
             <button
@@ -368,7 +373,7 @@ export default function Layout({
 
         <main className="mx-auto w-full max-w-[1600px] px-4 py-6 sm:px-6 sm:py-8 lg:px-8">
           {signOut.isError && <ErrorState title="Could not sign out" error={signOut.error} retry={() => signOut.mutate()} />}
-          {children}
+          <ActivityContext.Provider value={indicators}>{children}</ActivityContext.Provider>
         </main>
       </div>
     </div>

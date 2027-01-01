@@ -268,6 +268,7 @@ async def test_store_deduplicates_by_hashed_source_and_sequence_and_api_filters(
     assert response.status_code == 200
     payload = response.json()
     assert payload["total"] == 1
+    assert payload["items"][0]["id"] == rows[0].id
     assert payload["items"][0]["reason_code"] == "engine_detected"
     assert payload["items"][0]["metrics"] == {"first_sample_ms": 940}
     encoded = response.text

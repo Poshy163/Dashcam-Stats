@@ -13,7 +13,7 @@ const directory = await mkdtemp(fileURLToPath(new URL('../node_modules/.dashboar
 after(() => rm(directory, { recursive: true, force: true }))
 await build({
   stdin: {
-    contents: `export { default as Dashboard } from '@/pages/Dashboard';`,
+    contents: `export { default as Dashboard } from '@/pages/Dashboard'; export { ActivityContext, activityIndicators } from '@/lib/activity';`,
     resolveDir: fileURLToPath(new URL('..', import.meta.url)),
     loader: 'tsx',
   },
@@ -21,7 +21,7 @@ await build({
   external: ['react', 'react/*', 'react-router-dom', '@tanstack/react-query'],
   alias: { '@': fileURLToPath(new URL('../src', import.meta.url)) },
 })
-const { Dashboard } = await import(pathToFileURL(path.join(directory, 'dashboard.mjs')).href)
+const { Dashboard, ActivityContext, activityIndicators } = await import(pathToFileURL(path.join(directory, 'dashboard.mjs')).href)
 
 const hardware = {
   cpu: { model: 'Test CPU', cores: 4 },
@@ -41,7 +41,7 @@ function text(node) {
   return node.children.map(text).join('')
 }
 
-async function mountDashboard(t, { processing = {}, storage = {}, runtime = hardware, features = [], ingest = {}, fail } = {}) {
+async function mountDashboard(t, { processing = {}, storage = {}, runtime = hardware, features = [], ingest = {}, archive = {}, fail } = {}) {
   const status = {
     totals: { recordings: 10, journeys: 2, footageBytes: 1000, durationS: 600, plates: 4 },
     processing: { completed: 10, pending: 0, processing: 0, failed: 0, invalid: 0, settling: 0, recordingsToday: 0, throughputPerHour: null, ...processing },
@@ -68,9 +68,15 @@ async function mountDashboard(t, { processing = {}, storage = {}, runtime = hard
     client.clear()
     globalThis.fetch = oldFetch
   })
-  await act(async () => { root = create(React.createElement(QueryClientProvider, { client }, React.createElement(MemoryRouter, null, React.createElement(Dashboard)))) })
+  const value = activityIndicators(
+    { data: { queued: status.processing.pending, running: status.processing.processing } },
+    { data: { workerAvailable: true, backup: { state: 'offline', ...ingest }, archive: { enabled: true, mainWaiting: false, ...archive } } },
+  )
+  await act(async () => { root = create(React.createElement(QueryClientProvider, { client }, React.createElement(MemoryRouter, null,
+    React.createElement(ActivityContext.Provider, { value }, React.createElement(Dashboard))))) })
   for (let n = 0; n < 4; n++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
-  const banner = root.root.findByProps({ 'aria-label': 'System status' })
+  const banner = root.root.findAllByProps({ 'aria-label': 'System status' })[0]
+  if (!banner) return { root, panel: root.root.findByProps({ 'aria-label': 'Live activity' }) }
   const paragraphs = banner.findAllByType('p')
   return {
     root, banner,
@@ -160,30 +166,61 @@ test('active or waiting processing keeps the attention reason first and the queu
   }
 })
 
-test('healthy active processing reports progress without a secondary line', async t => {
-  const view = await mountDashboard(t, { processing: { processing: 2, pending: 3 } })
-  assert.equal(view.heading, 'Analysis is running')
-  assert.equal(view.summary, '2 streams running · 3 clips waiting')
-  assert.equal(view.progress, undefined)
-  assert.equal(view.action.props.href, '/queue')
+test('live activity distinguishes processing, offline camera and Intel with CPU cooling', async t => {
+  const view = await mountDashboard(t, {
+    processing: { processing: 2, pending: 3 },
+    archive: { running: 2, encoder: 'hevc_vaapi', cpuRetry: { thermalState: 'cooling', temperatureC: 90.3 } },
+  })
+  const rows = view.panel.findAllByType('a')
+  assert.deepEqual(rows.map(row => row.props.href), ['/queue', '/backup', '/settings?category=storage'])
+  assert.match(text(rows[0]), /Analysis2 active3 queued/)
+  assert.match(text(rows[1]), /Camera backupOffline/)
+  assert.match(text(rows[2]), /2 Intel encodesCPU retry cooling · 90°C/)
 })
 
-test('footage over the capacity limit is called out and links to storage settings', async t => {
-  const view = await mountDashboard(t, { storage: { usedBytes: 730 * 1024 ** 3, limitBytes: 200 * 1024 ** 3 } })
-  assert.equal(view.heading, 'System needs attention')
-  assert.equal(view.summary, 'Footage uses 730.0 GB against a 200.0 GB capacity limit and size-policy deletion is report only.')
-  assert.equal(view.action.props.href, '/settings?category=storage')
-  assert.equal(view.action.children.join(''), 'Manage storage')
-  const bar = view.root.root.findByProps({ 'aria-label': 'Footage capacity used' })
-  assert.equal(bar.props['aria-valuenow'], 100)
-  assert.match(bar.children[0].props.className, /bg-state-warn/)
-  const over = view.root.root.findAll(node => node.type === 'span' && text(node).includes('over'))
-  assert.equal(text(over[0]), '· 530.0 GB over')
+test('the reporting threshold is separate from volume usage', async t => {
+  const view = await mountDashboard(t, { storage: {
+    usedBytes: 730 * 1024 ** 3, limitBytes: 200 * 1024 ** 3, volumeFreeBytes: 460,
+    volumeTotalBytes: 1000, reserveBytes: 50,
+  } })
+  assert.equal(view.banner, undefined)
+  const bar = view.root.root.findByProps({ 'aria-label': 'Footage volume used' })
+  assert.equal(bar.props['aria-valuenow'], 54)
+  assert.match(text(view.root.root), /Reporting threshold200.0 GB530.0 GB above/)
+  assert.doesNotMatch(text(view.root.root), /365%/)
 })
 
-test('healthy idle processing preserves the operational message', async t => {
-  const view = await mountDashboard(t)
-  assert.equal(view.heading, 'All systems operational')
-  assert.equal(view.summary, '0 recordings queued')
-  assert.equal(view.action.props.href, '/queue')
+test('zero free space alerts and links to storage, unavailable data never shows a full volume', async t => {
+  const full = await mountDashboard(t, { storage: { volumeFreeBytes: 0, volumeTotalBytes: 1000, reserveBytes: 50 } })
+  assert.equal(full.heading, 'System needs attention')
+  assert.match(full.summary, /Only 0 B free/)
+  assert.equal(full.action.props.href, '/settings?category=storage')
+  const unknown = await mountDashboard(t)
+  assert.match(text(unknown.root.root), /Free space unavailable/)
+  assert.equal(unknown.root.root.findAllByProps({ 'aria-label': 'Footage volume used' }).length, 0)
+})
+
+test('pause, backup, analysis, cooldown, idle and failures cannot masquerade as one another', () => {
+  const idle = { data: { queued: 0, running: 0 } }
+  const live = { data: { workerAvailable: true, backup: { state: 'running', phase: 'scanning' }, archive: { enabled: true, mainWaiting: false } } }
+  const queue = change => activityIndicators({ data: { ...idle.data, ...change } }, live)[0]
+  const archive = change => activityIndicators(idle, { data: { ...live.data, archive: { ...live.data.archive, ...change } } })[2]
+  assert.equal(queue({ paused: true }).value, 'Paused')
+  assert.equal(queue({ queued: 1, backupPriorityActive: true }).value, 'Waiting for backup')
+  assert.equal(queue({}).value, 'Idle')
+  assert.equal(activityIndicators({ ...idle, isError: true }, live)[0].value, 'Unavailable')
+  assert.equal(activityIndicators(idle, live)[1].value, 'Scanning')
+  assert.equal(archive({ paused: true }).value, 'Paused')
+  assert.equal(archive({ analysisActive: true }).value, 'Waiting for analysis')
+  assert.equal(archive({ backupActive: true }).value, 'Waiting for backup')
+  assert.equal(archive({ cpuRetry: { thermalState: 'cooling' } }).value, 'CPU retry cooling')
+  assert.equal(archive({ cpuRetry: { enabled: true, running: 1, thermalState: 'cooling' } }).value, 'CPU retry cooling')
+  assert.equal(archive({ cpuRetry: { enabled: true, running: 1, thermalState: 'sensor_unavailable' } }).value, 'Sensor unavailable')
+  assert.equal(archive({ cpuRetry: { running: 1 } }).value, 'CPU retry active')
+  assert.equal(archive({ mainWaiting: true }).value, 'Ready')
+  assert.equal(archive({}).value, 'Idle')
+  assert.equal(archive({ enabled: false }).value, 'Off')
+  assert.equal(activityIndicators(idle, { ...live, isError: true })[2].value, 'Unavailable')
+  const lost = activityIndicators(idle, { data: { ...live.data, workerAvailable: false } })
+  assert.deepEqual(lost.map(i => i.value), ['Unavailable', 'Scanning', 'Unavailable'])
 })

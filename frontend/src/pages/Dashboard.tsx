@@ -2,6 +2,7 @@ import { useQuery } from '@tanstack/react-query'
 import { Link } from 'react-router-dom'
 
 import Spinner from '@/components/Spinner'
+import { ActivityPanel } from '@/components/Activity'
 import { EmptyState, ErrorState, JobStateBadge, PageHeader, ProgressBar, StatTile } from '@/components/ui'
 import { api } from '@/lib/api'
 import type { IngestStatus } from '@/lib/api'
@@ -58,7 +59,9 @@ export default function Dashboard() {
   if (!status.data) return null
 
   const { totals, processing, storage, latestJourney, hardware, features } = status.data
-  const storagePct = storage.limitBytes ? storage.usedBytes / storage.limitBytes : 0
+  const { volumeFreeBytes: free, volumeTotalBytes: size } = storage
+  const volumeUsed = free != null && size && size > 0 ? Math.max(0, 1 - free / size) : null
+  const lowSpace = free != null && free <= storage.reserveBytes
   const overCapacity = capacityExceeded(storage.usedBytes, storage.limitBytes)
   // Every state the ring draws is in the total it is drawn against. "Unusable" was
   // rendered as a slice of a denominator that excluded it, so the percentages never
@@ -94,11 +97,8 @@ export default function Dashboard() {
     backupWarnings[0] ? {
       summary: backupWarnings[0], to: '/backup', action: 'View backup',
     } : undefined,
-    // Report-only retention is the default, so an over-cap library is the normal way to
-    // discover the policy has never been switched on. Ranked below failures and warnings
-    // from the pipeline because it threatens disk space, not the analysis itself.
-    overCapacity ? {
-      summary: `Footage uses ${formatBytes(storage.usedBytes)} against a ${formatBytes(storage.limitBytes)} capacity limit${storage.deletionEnabled ? '.' : ' and size-policy deletion is report only.'}`,
+    lowSpace ? {
+      summary: `Only ${formatBytes(free)} free on the footage volume. The backup reserve is ${formatBytes(storage.reserveBytes)}.`,
       to: '/settings?category=storage', action: 'Manage storage',
     } : undefined,
     runtimeHardware.isError ? {
@@ -135,12 +135,8 @@ export default function Dashboard() {
         <DashcamStatusBanner status={ingest.data} receivedAt={ingest.dataUpdatedAt} requestFailed={ingest.isError} />
       )}
 
-      <SystemStatus
-        active={processing.processing}
-        waiting={processing.pending}
-        attention={attention}
-        checking={runtimeHardware.isPending || ingest.isPending}
-      />
+      <ActivityPanel />
+      {attention && <SystemStatus active={processing.processing} waiting={processing.pending} attention={attention} />}
 
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4 lg:gap-4">
         <StatTile label="Available recordings" value={totals.recordings.toLocaleString()} hint="Footage still present on disk" icon={<VideoIcon />} />
@@ -219,24 +215,29 @@ export default function Dashboard() {
                 <span className="h-1.5 w-1.5 rounded-full bg-accent"></span>
                 Storage
               </div>
-              <h2 className="section-title mt-1">Footage capacity</h2>
-              <p className="mt-0.5 text-xs font-mono text-content-muted">Dashcam footage library</p>
+              <h2 className="section-title mt-1">Footage storage</h2>
+              <p className="mt-0.5 text-xs font-mono text-content-muted">Space on the shared volume</p>
             </div>
             <span className="grid h-11 w-11 place-items-center rounded-xl border border-accent/30 bg-accent/10 text-accent shadow-sm"><StorageIcon /></span>
           </div>
-          <div className="mt-7">
-            <div className="flex items-end justify-between gap-3">
-              <div>
-                <span className="tabular font-mono text-3xl font-black tracking-tight">{formatBytes(storage.usedBytes)}</span>
-                <span className="ml-2 font-mono text-xs text-content-muted uppercase">used</span>
-              </div>
-              <span className={`tabular font-mono text-sm font-bold ${overCapacity ? 'text-state-warn' : 'text-accent'}`}>{Math.round(storagePct * 100)}%</span>
-            </div>
-            <ProgressBar value={storagePct} label="Footage capacity used" tone={overCapacity ? 'warn' : 'default'} className="mt-4" />
-            <div className="mt-2 font-mono text-2xs text-content-muted">
-              Capacity limit: {formatBytes(storage.limitBytes)}
-              {overCapacity && <span className="ml-2 text-state-warn">· {formatBytes(storage.usedBytes - storage.limitBytes)} over</span>}
-            </div>
+          <div className="mt-5">
+            {volumeUsed == null ? (
+              <p className="text-sm text-content-muted">Free space unavailable. Check the footage mount.</p>
+            ) : (
+              <>
+                <div className="flex flex-wrap items-baseline justify-between gap-2">
+                  <span className="tabular text-2xl font-bold tracking-tight">{formatBytes(free)} free</span>
+                  <span className="tabular text-xs text-content-muted">{Math.round(volumeUsed * 100)}% used</span>
+                </div>
+                <ProgressBar value={volumeUsed} label="Footage volume used" tone={lowSpace ? 'warn' : 'default'} className="mt-3" />
+                <p className="mt-2 text-xs text-content-muted">{formatBytes(size)} total · {formatBytes(storage.reserveBytes)} backup reserve</p>
+              </>
+            )}
+            <dl className="mt-4 space-y-1.5 border-t border-border pt-3 text-sm">
+              <div className="flex justify-between gap-3"><dt>Footage files</dt><dd className="tabular">{formatBytes(storage.usedBytes)}</dd></div>
+              <div className="flex justify-between gap-3"><dt>{storage.deletionEnabled ? 'Retention limit' : 'Reporting threshold'}</dt><dd className="tabular">{storage.limitBytes > 0 ? formatBytes(storage.limitBytes) : 'Off'}</dd></div>
+            </dl>
+            {overCapacity && <p className="mt-1 text-xs text-content-muted">{formatBytes(storage.usedBytes - storage.limitBytes)} above the {storage.deletionEnabled ? 'retention limit' : 'reporting threshold'}.</p>}
           </div>
           <div className="mt-6 rounded-lg border border-border bg-surface-sunken/70 p-3 text-xs font-mono leading-relaxed text-content-muted">
             <dl className="space-y-1"><div>Automatic cleanup schedule: <strong>{policyState(storage.cleanupEnabled)}</strong></div><div>Size / age policy deletion: <strong>{storage.deletionEnabled ? 'Enabled' : 'Report only'}</strong></div><div>Static / empty clip deletion: <strong>{policyState(storage.idleDeleteEnabled)}</strong></div><div>Parked-session deletion: <strong>{policyState(storage.parkedDeleteEnabled)}</strong></div></dl>
@@ -304,6 +305,7 @@ export default function Dashboard() {
               ))}
               {backupWarnings.map((warning) => <AttentionLink key={warning} to="/backup" label={warning} />)}
               {ingest.isError && <ErrorState title="Could not check backup status" error={ingest.error} retry={() => void ingest.refetch()} />}
+              {lowSpace && <AttentionLink to="/settings?category=storage" label="Low free space on the footage volume" />}
               {jobs.isError && <AttentionLink to="/queue" label="Recent processing activity could not be loaded" />}
               {effectiveHardware.notes.map((note) => <div key={note} className="rounded-lg bg-state-warn/10 p-3 text-xs font-mono text-state-warn">{note}</div>)}
               {runtimeHardware.isError && <ErrorState title="Could not check the processing runtime" error={runtimeHardware.error} retry={() => void runtimeHardware.refetch()} />}
@@ -313,7 +315,7 @@ export default function Dashboard() {
           ) : (
             <div className="mt-5 flex items-center gap-3 rounded-lg border border-state-ok/30 bg-state-ok/10 p-4 text-xs font-mono text-state-ok">
               <CheckIcon />
-              <span><strong className="font-bold">No alerts.</strong> Available features are operating normally.</span>
+              <span>No analysis or backup alerts.</span>
             </div>
           )}
           <div className="mt-5 border-t border-border/80 pt-4 font-mono text-xs text-content-muted space-y-2">
@@ -378,33 +380,25 @@ function friendlyStage(stage: string) {
 
 type SystemAttention = { summary: string; to: string; action: string }
 
-function SystemStatus({ active, waiting, attention, checking }: { active: number; waiting: number; attention?: SystemAttention; checking: boolean }) {
-  const needsAttention = attention !== undefined
-  const healthy = !needsAttention
-  const busy = active > 0 || waiting > 0
-  // The queue line is secondary whenever there is a reason to worry: a banner that says
-  // "needs attention" and then only reports throughput tells nobody what is wrong.
+function SystemStatus({ active, waiting, attention }: { active: number; waiting: number; attention: SystemAttention }) {
   const progress = active > 0
     ? `${active} stream${active === 1 ? '' : 's'} running · ${waiting} clips waiting`
     : `${waiting} recording${waiting === 1 ? '' : 's'} queued`
   return (
-    <section aria-label="System status" className={`relative flex flex-wrap items-center gap-4 rounded-xl border p-4 sm:px-5 overflow-hidden ${healthy ? 'border-state-ok/40 bg-state-ok/[0.06]' : 'border-state-warn/40 bg-state-warn/[0.08]'}`}>
-      <div className={`absolute top-0 left-0 right-0 h-[1px] bg-gradient-to-r from-transparent ${healthy ? 'via-state-ok/60' : 'via-state-warn/60'} to-transparent`} />
-      <span className={`grid h-11 w-11 shrink-0 place-items-center rounded-xl text-white shadow-sm ${healthy ? 'bg-state-ok shadow-[0_0_12px_rgba(16,210,130,0.4)]' : 'bg-state-warn shadow-glow-orange'}`}>
-        {healthy ? <CheckIcon /> : <AttentionIcon />}
+    <section aria-label="System status" className="flex flex-wrap items-center gap-4 rounded-xl border border-state-warn/40 bg-state-warn/[0.08] p-4 sm:px-5">
+      <span className="grid h-11 w-11 shrink-0 place-items-center rounded-xl bg-state-warn/15 text-state-warn">
+        <AttentionIcon />
       </span>
-      <div className="min-w-0 flex-1 font-mono">
-        <h2 className={`text-xs sm:text-sm font-bold tracking-wider uppercase ${healthy ? 'text-state-ok' : 'text-state-warn'}`}>
-          {needsAttention ? 'System needs attention' : checking ? 'Checking system status' : active > 0 ? 'Analysis is running' : 'All systems operational'}
-        </h2>
-        <p className="mt-0.5 text-xs text-content-muted">{attention ? attention.summary : progress}</p>
-        {attention && busy && (
+      <div className="min-w-0 flex-1">
+        <h2 className="text-sm font-bold tracking-tight">System needs attention</h2>
+        <p className="mt-0.5 text-xs text-content-muted">{attention.summary}</p>
+        {(active > 0 || waiting > 0) && (
           <p className="mt-0.5 text-2xs text-content-faint">
             Meanwhile: {progress} · <Link to="/queue" className="underline-offset-2 hover:underline">view queue</Link>
           </p>
         )}
       </div>
-      <Link to={attention?.to ?? '/queue'} className={`btn font-mono text-xs font-bold ${healthy ? 'border-state-ok/40 hover:border-state-ok' : 'border-state-warn/40 hover:border-state-warn'}`}>{attention?.action ?? 'View queue'}</Link>
+      <Link to={attention.to} className="btn text-xs font-bold border-state-warn/40 hover:border-state-warn">{attention.action}</Link>
     </section>
   )
 }

@@ -340,6 +340,23 @@ test('Storage groups archive reasons in server order and hides empty groups', as
   assert.match(text(details), /New check failed/)
   await show({ skipReasons: [], errorReasons: [] })
   assert.equal(panel.findAllByType('details').length, 0)
+  await show({ history: {
+    windows: [
+      { hours: 1, arrivals: 4, completed: 50, skipped: 10, errors: 1, monitoredSeconds: 0, coolingSeconds: 0 },
+      { hours: 6, arrivals: 12, completed: 99, skipped: 17, errors: 3, monitoredSeconds: 1200, coolingSeconds: 120 },
+    ],
+    lastSuccessAt: new Date().toISOString(),
+    recentFailures: [{ recordingId: 78, at: new Date().toISOString(), encoder: 'hevc_vaapi', stage: 'comparison',
+      category: 'decode_error', exitCode: 0, elapsedS: 0, sourceDecode: 'ok', candidateDecode: 'failed' }],
+  } })
+  const history = panel.findByProps({ 'aria-label': 'Archive history' })
+  assert.equal(history.findByType('a').props.href, '/recordings/78')
+  assert.match(text(history), /Last hour4 new clips/)
+  assert.match(text(history), /Last 6 hours12 new clips/)
+  assert.match(text(history), /2m of 20m monitored/)
+  assert.match(text(history), /No CPU cooling data/)
+  assert.match(text(history), /Comparison · Decode error · Intel VAAPI · Exit 0 · 0.00s/)
+  assert.match(text(history), /Original decode ok · Converted decode failed/)
 })
 
 test('Storage shows a separate CPU retry ETA with independent samples, saves and activity', async t => {

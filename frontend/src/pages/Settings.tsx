@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useSearchParams } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 
 import Spinner from '@/components/Spinner'
 import { ErrorState, PageHeader } from '@/components/ui'
 import { DISPLAY_SETTINGS_KEY, useDisplaySettings } from '@/lib/useDisplaySettings'
-import { api, ApiError, type HevcArchiveStatus } from '@/lib/api'
+import { api, ApiError, type ArchiveHistory, type HevcArchiveStatus } from '@/lib/api'
 import { cn } from '@/lib/cn'
-import { formatBytes, formatDate, formatDuration, formatRelative } from '@/lib/format'
+import { formatBytes, formatDate, formatDateTime, formatDuration, formatRelative } from '@/lib/format'
 import { invalidateAnalysisQueries } from '@/lib/queryInvalidation'
 import type { RetentionPlan, SettingDef } from '@/lib/types'
 import { removeSavedDraft } from '@/lib/settingsDraft'
@@ -1154,6 +1154,64 @@ function ArchiveCounters({ status, held = false }: { status: HevcArchiveStatus; 
   )
 }
 
+function ArchiveProgress({ history }: { history: ArchiveHistory }) {
+  const { windows, recentFailures, lastSuccessAt } = history
+  return (
+    <div className="space-y-2 border-y border-border py-3 text-xs" aria-label="Archive history">
+      <div className="flex flex-wrap items-baseline justify-between gap-1">
+        <h4 className="font-semibold">Recent progress</h4>
+        <span className="text-content-muted" title={lastSuccessAt ? formatDateTime(lastSuccessAt) : undefined}>
+          {lastSuccessAt ? 'Last conversion ' + formatRelative(lastSuccessAt) : 'No successful conversion recorded'}
+        </span>
+      </div>
+      <div className="grid gap-2 lg:grid-cols-2">
+        {windows.map(w => (
+          <div key={w.hours} className="rounded-lg border border-border bg-surface-raised p-3">
+            <div className="mb-2 flex items-baseline justify-between gap-2">
+              <strong>{w.hours === 1 ? 'Last hour' : 'Last ' + w.hours + ' hours'}</strong>
+              <span className="tabular text-content-muted">{w.arrivals.toLocaleString()} new clips</span>
+            </div>
+            <dl className="grid grid-cols-3 gap-2">
+              {([['Converted', w.completed], ['Skipped', w.skipped], ['Errors', w.errors]] as const).map(([label, value]) => (
+                <div key={label} className="flex flex-col-reverse">
+                  <dt className="text-content-muted">{label}</dt>
+                  <dd className={cn('tabular text-base font-semibold', label === 'Errors' && value > 0 && 'text-state-error')}>{value.toLocaleString()}</dd>
+                </div>
+              ))}
+            </dl>
+            <p className="mt-2 border-t border-border pt-2 text-content-muted">
+              {w.monitoredSeconds > 0
+                ? `CPU retry cooling · ${formatDuration(w.coolingSeconds)} of ${formatDuration(w.monitoredSeconds)} monitored`
+                : 'No CPU cooling data for this period'}
+            </p>
+          </div>
+        ))}
+      </div>
+      <p className="text-content-muted">New clips include all recordings found by the scanner. A skip and a later retry count separately. Cooling time is measured while the current worker is monitoring the CPU.</p>
+      {recentFailures.length > 0 && (
+        <details>
+          <summary className="cursor-pointer font-medium">Latest archive errors ({recentFailures.length})</summary>
+          <p className="mt-2 text-content-muted">A failed comparison means the check could not finish. Low scores appear under skipped clips. Earlier failures may lack diagnostic details.</p>
+          <ul className="divide-y divide-border">
+            {recentFailures.map(f => (
+              <li key={f.recordingId} className="space-y-1 py-2">
+                <div className="flex flex-wrap justify-between gap-x-2">
+                  <Link to={`/recordings/${f.recordingId}`} className="font-medium underline underline-offset-2">Recording #{f.recordingId}</Link>
+                  <time dateTime={f.at} className="text-content-muted">{formatDateTime(f.at)}</time>
+                </div>
+                <div>{[archiveReason(f.stage), archiveReason(f.category), f.encoder === 'hevc_vaapi' ? 'Intel VAAPI' : f.encoder === 'libx265' ? 'CPU x265' : null,
+                  f.exitCode != null ? 'Exit ' + f.exitCode : null,
+                  f.elapsedS != null ? f.elapsedS.toFixed(2) + 's' : null].filter(Boolean).join(' · ')}</div>
+                <div className="text-content-muted">Original decode {f.sourceDecode} · Converted decode {f.candidateDecode}</div>
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+    </div>
+  )
+}
+
 function ArchiveReasons({ status }: { status: HevcArchiveStatus }) {
   const groups = [
     { label: 'Skipped clips', rows: status.skipReasons ?? [] },
@@ -1269,6 +1327,7 @@ function HevcArchivePanel() {
           {status.lastReason && (
             <p className="hint break-words">Latest note · {archiveNote(status.lastReason)}</p>
           )}
+          {status.history && <ArchiveProgress history={status.history} />}
           <ArchiveReasons status={status} />
           <CpuRetryPanel status={status} updatedAt={query.dataUpdatedAt} />
         </>

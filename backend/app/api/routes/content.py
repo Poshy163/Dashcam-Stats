@@ -33,6 +33,7 @@ from app.api.schemas import (
     RecordingNeighbourOut,
     RecordingNeighboursOut,
     RecordingOut,
+    RecordingPage,
     ReprocessRequest,
     SearchResults,
     SplitRequest,
@@ -173,7 +174,7 @@ async def _paginate(session, stmt, page, schema):
 # --------------------------------------------------------------------------------------
 
 
-@router.get("/recordings", response_model=Paginated[RecordingOut])
+@router.get("/recordings", response_model=RecordingPage)
 async def list_recordings(
     session: SessionDep,
     page: PaginationDep,
@@ -206,8 +207,6 @@ async def list_recordings(
         stmt = stmt.where(Recording.state == state)
     if has_gps is not None:
         stmt = stmt.where(Recording.has_gps.is_(has_gps))
-    if availability != "all":
-        stmt = stmt.where(Recording.file_missing.is_(availability == "missing"))
     if has_detections is not None:
         condition = (Recording.vehicle_count > 0) | (Recording.plate_count > 0)
         stmt = stmt.where(condition if has_detections else ~condition)
@@ -232,7 +231,30 @@ async def list_recordings(
         "vehicles_desc": Recording.vehicle_count.desc(),
     }.get(sort, Recording.started_at.desc().nullslast())
 
-    return await _paginate(session, stmt.order_by(order, Recording.id.desc()), page, RecordingOut)
+    # Count both groups in the original count pass so page changes and other filters
+    # never mix a filtered total with global counts or load an extra page of clips.
+    history = or_(Recording.file_missing.is_(True), Recording.state == RecordingState.DELETED)
+    total, missing = (
+        await session.execute(
+            stmt.with_only_columns(func.count(Recording.id), func.count().filter(history))
+        )
+    ).one()
+    available = total - missing
+    if availability != "all":
+        stmt = stmt.where(history if availability == "missing" else ~history)
+        total = missing if availability == "missing" else available
+    rows = await session.scalars(
+        stmt.order_by(order, Recording.id.desc()).offset(page.offset).limit(page.page_size)
+    )
+    return RecordingPage(
+        items=[RecordingOut.model_validate(row) for row in rows],
+        total=total,
+        available_count=available,
+        history_count=missing,
+        page=page.page,
+        page_size=page.page_size,
+        pages=page.pages(total),
+    )
 
 
 @router.get("/recordings/{recording_id}", response_model=RecordingOut)

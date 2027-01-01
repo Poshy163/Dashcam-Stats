@@ -16,7 +16,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import BinaryIO
 
@@ -45,8 +45,10 @@ from app.media import hevc_thermal
 from app.media.hevc_codec import (
     CodecRejected,
     CodecReport,
+    MediaFailure,
     SourceInspection,
     VerificationFailed,
+    failure_summary,
     transcode,
 )
 from app.media.hevc_eta import BETWEEN_CLIPS_S, CPU_SLOTS, ETA_WINDOW, cpu_eta
@@ -64,6 +66,7 @@ MIN_SAVINGS = 0.10
 MIN_SSIM = 0.97
 _gpu_retry_at = 0.0
 _pair_retry_at = 0.0
+_last_scan: tuple[float, bool] | None = None
 EncoderRunner = Callable[[list[str], BinaryIO, Callable[[], bool]], Awaitable[None]]
 
 
@@ -164,17 +167,65 @@ def _retry_candidates(root: Path):
     )
 
 
-async def _archive_totals(session: AsyncSession) -> tuple[dict, dict]:
+def main_waiting() -> bool | None:
+    # Empty scans are 30 seconds apart. Never claim an idle worker from
+    # expired evidence, and never count the whole library for the header.
+    if _last_scan is None or time.monotonic() - _last_scan[0] > 40:
+        return None
+    return _last_scan[1]
+
+
+async def _recent_failures(session: AsyncSession) -> list[dict]:
+    rows = await session.execute(
+        select(
+            HevcArchive.recording_id,
+            HevcArchive.updated_at,
+            HevcArchive.detail,
+            HevcArchive.evidence,
+        )
+        .where(HevcArchive.state == "error")
+        .order_by(HevcArchive.updated_at.desc(), HevcArchive.recording_id.desc())
+        .limit(8)
+    )
+    return [
+        {
+            "recording_id": row.recording_id,
+            "at": row.updated_at.isoformat(),
+            **failure_summary(row.detail, row.evidence),
+        }
+        for row in rows
+    ]
+
+
+async def _archive_totals(session: AsyncSession, cooling: dict) -> tuple[dict, dict]:
     """Group once so both panels and their breakdowns describe the same decisions."""
     retry = _slot().is_not(None)
     saved = HevcArchive.source_bytes - HevcArchive.output_bytes
     proof = HevcArchive.evidence
+    now = utcnow()
+    since = {hours: now - timedelta(hours=hours) for hours in (1, 6)}
+    # A CPU retry owns the original size skip's row. Count that skip at
+    # primary_at (always written in UTC), even midway through the retry.
+    previous = proof["primary_at"].as_string()
     rows = await session.execute(
         select(
             HevcArchive.state,
             HevcArchive.detail,
             func.count().label("total"),
             func.sum(saved).label("saved"),
+            func.max(HevcArchive.updated_at).filter(HevcArchive.updated_at <= now).label("latest"),
+            *(
+                func.count()
+                .filter(HevcArchive.updated_at.between(start, now))
+                .label(f"decisions_{hours}")
+                for hours, start in since.items()
+            ),
+            *(
+                func.count()
+                .filter(retry, previous.between(start.isoformat(), now.isoformat()))
+                .label(f"prior_{hours}")
+                for hours, start in since.items()
+            ),
             func.count().filter(retry).label("retries"),
             func.sum(saved).filter(retry).label("retry_saved"),
             func.count().filter(proof["encoder"].as_string() == "hevc_vaapi").label("intel"),
@@ -187,12 +238,28 @@ async def _archive_totals(session: AsyncSession) -> tuple[dict, dict]:
             .label("fallbacks"),
         ).group_by(HevcArchive.state, HevcArchive.detail)
     )
+    windows = {
+        hours: {
+            "hours": hours,
+            "completed": 0,
+            "skipped": 0,
+            "errors": 0,
+            "cooling_seconds": cooling.get(str(hours), {}).get("cooling_seconds", 0),
+            "monitored_seconds": cooling.get(str(hours), {}).get("monitored_seconds", 0),
+        }
+        for hours in since
+    }
+    latest = None
     cpu = {"completed": 0, "skipped": 0, "errors": 0, "saved_bytes": 0}
     overall = {**cpu, "intel_completed": 0, "parallel_completed": 0, "parallel_fallbacks": 0}
     reasons = {"skipped": [], "error": []}
     for row in rows:
         overall["parallel_fallbacks"] += row.fallbacks
+        for hours, window in windows.items():
+            window["skipped"] += getattr(row, f"prior_{hours}")
         if row.state == "completed":
+            if row.latest and (latest is None or row.latest > latest):
+                latest = row.latest
             overall["intel_completed"] += row.intel
             overall["parallel_completed"] += row.parallel
             overall["saved_bytes"] += int(row.saved or 0)
@@ -202,14 +269,41 @@ async def _archive_totals(session: AsyncSession) -> tuple[dict, dict]:
         else:
             continue
         key = "errors" if row.state == "error" else row.state
+        for hours, window in windows.items():
+            window[key] += getattr(row, f"decisions_{hours}")
         overall[key] += row.total
         cpu[key] += row.retries
     for items in reasons.values():
         items.sort(key=lambda item: (-item["count"], item["reason"]))
+    overall["history"] = {
+        "windows": list(windows.values()),
+        "last_success_at": latest.isoformat() if latest else None,
+        "recent_failures": await _recent_failures(session),
+    }
+    # One recording pass for both eligibility and intake. Arrival means
+    # first discovery in the library, irrespective of subsequent disposition.
+    counts = (
+        await session.execute(
+            select(
+                func.count().filter(_eligible()).label("eligible"),
+                *(
+                    func.count()
+                    .filter(Recording.first_seen_at.between(start, now))
+                    .label(f"new_{hours}")
+                    for hours, start in since.items()
+                ),
+            ).select_from(Recording)
+        )
+    ).one()
+    for hours, window in windows.items():
+        window["arrivals"] = getattr(counts, f"new_{hours}")
+    overall["eligible"] = counts.eligible
     return {**overall, "skip_reasons": reasons["skipped"], "error_reasons": reasons["error"]}, cpu
 
 
-async def _retry_status(session: AsyncSession, active: list[dict], totals: dict) -> dict:
+async def _retry_status(
+    session: AsyncSession, active: list[dict], totals: dict, heat: dict
+) -> dict:
     root = await get_settings_service().footage_dir()
     remaining = await session.scalar(
         _retry_candidates(root).with_only_columns(func.count(Recording.id))
@@ -220,29 +314,14 @@ async def _retry_status(session: AsyncSession, active: list[dict], totals: dict)
         .order_by(HevcArchive.updated_at.desc())
         .limit(ETA_WINDOW)
     )
-    if not _enabled() or not _retry_enabled():
-        heat = {"temperature_c": None, "thermal_state": "idle"}
-    elif roles.runs_analysis():
-        heat = hevc_thermal.snapshot()
-    else:
-        heartbeat = shared_state.read(roles.heartbeat_name(roles.MAIN), max_age_s=6) or {}
-        heat = heartbeat.get("hevc_thermal") or {
-            "temperature_c": None,
-            "thermal_state": "sensor_unavailable",
-        }
     estimate = cpu_eta(list(recent), active, remaining, time.time())
     if heat["thermal_state"] in ("sensor_unavailable", "cooling"):
         estimate.update(eta_seconds=None, clips_per_hour=None)
     return {
         **estimate,
         "worker_limit": CPU_SLOTS,
-        "temperature_c": heat["temperature_c"],
-        "thermal_state": heat["thermal_state"],
-        "pause_c": hevc_thermal.PAUSE_C,
-        "resume_c": hevc_thermal.RESUME_C,
-        "enabled": _retry_enabled(),
+        **heat,
         "eligible": remaining,
-        "running": len(active),
         **totals,
         "last_reason": await session.scalar(
             select(HevcArchive.detail)
@@ -277,27 +356,68 @@ async def _primary_history(session: AsyncSession) -> list[dict]:
     return [job for _, job in ordered[:ETA_WINDOW]]
 
 
-async def status(session: AsyncSession) -> dict:
-    totals, retry_totals = await _archive_totals(session)
-    remaining = await session.scalar(select(func.count(Recording.id)).where(_eligible()))
-    active = list(
+def _worker_sample() -> dict:
+    if not roles.runs_analysis():
+        return shared_state.read(roles.heartbeat_name(roles.MAIN), max_age_s=6) or {}
+    return {
+        "hevc_thermal": hevc_thermal.snapshot(),
+        "hevc_windows": hevc_thermal.history.windows(time.monotonic()),
+        "hevc_waiting": main_waiting(),
+    }
+
+
+async def _activity(session: AsyncSession, worker: dict) -> tuple[dict, list[dict], list[dict]]:
+    jobs = list(
         await session.scalars(select(HevcArchive.evidence).where(HevcArchive.state.in_(ACTIVE)))
     )
-    retries = [job for job in active if "cpu_slot" in job]
-    active = [job for job in active if "cpu_slot" not in job]
+    retries = [job for job in jobs if "cpu_slot" in job]
+    active = [job for job in jobs if "cpu_slot" not in job]
     methods = {job["encoder"] for job in active if job.get("encoder")}
-    return {
-        **_eta(await _primary_history(session), active, remaining, time.time()),
-        "cpu_retry": await _retry_status(session, retries, retry_totals),
+    if not _enabled() or not _retry_enabled():
+        heat = {"temperature_c": None, "thermal_state": "idle"}
+    else:
+        heat = worker.get("hevc_thermal") or {
+            "temperature_c": None,
+            "thermal_state": "sensor_unavailable",
+        }
+    summary = {
         "enabled": _enabled(),
         "paused": queue.is_paused(),
         "backup_active": _transfers_active(),
         "analysis_active": bool(await session.scalar(_analysis_pending())),
-        "eligible": remaining,
         "running": len(active),
+        "main_waiting": worker.get("hevc_waiting") if _enabled() and not active else None,
         "encoder": "mixed" if len(methods) > 1 else next(iter(methods), None),
         "parallel_active": any(job.get("batch_id") for job in active),
         "fallback_active": sum(bool(job.get("fallback")) for job in active),
+        "cpu_retry": {
+            "running": len(retries),
+            "enabled": _retry_enabled(),
+            "temperature_c": heat["temperature_c"],
+            "thermal_state": heat["thermal_state"],
+            "pause_c": hevc_thermal.PAUSE_C,
+            "resume_c": hevc_thermal.RESUME_C,
+        },
+    }
+    return summary, active, retries
+
+
+async def activity(session: AsyncSession) -> dict:
+    """Header activity needs only indexed in-flight rows and an existence check."""
+    summary, _, _ = await _activity(session, _worker_sample())
+    return summary
+
+
+async def status(session: AsyncSession) -> dict:
+    worker = _worker_sample()
+    totals, retry_totals = await _archive_totals(session, worker.get("hevc_windows", {}))
+    active_summary, active, retries = await _activity(session, worker)
+    return {
+        **active_summary,
+        **_eta(await _primary_history(session), active, totals["eligible"], time.time()),
+        "cpu_retry": await _retry_status(
+            session, retries, retry_totals, active_summary["cpu_retry"]
+        ),
         **totals,
         "last_reason": await session.scalar(
             select(HevcArchive.detail)
@@ -898,8 +1018,10 @@ async def _complete(clip: _Clip, root: Path, sample: int, cancel: threading.Even
             "ffmpeg_timeout",
         ):
             detail = str(exc)
+        if isinstance(exc, MediaFailure):
+            job.evidence = {**job.evidence, "diagnostic": exc.diagnostic}
         await _set_state(job, "error", detail)
-        log.exception("HEVC candidate left unchanged", recording_id=rec.id)
+        log.error("HEVC candidate left unchanged", recording_id=rec.id, reason=detail)
         return False
     return True
 
@@ -952,6 +1074,7 @@ async def _claim_retry(
 
 async def process_one(cancel: threading.Event, *, cpu_slot: int | None = None) -> bool:
     """Recover or encode only work owned by the caller's cross-process locks."""
+    global _last_scan
     if cpu_slot is not None and cpu_slot != 0:
         return False
     started = time.time()
@@ -998,6 +1121,7 @@ async def process_one(cancel: threading.Event, *, cpu_slot: int | None = None) -
                     .limit(2 if pair else 1)
                 )
             )
+            _last_scan = (time.monotonic(), bool(records))
     if not records or cancel.is_set():
         return False
     async with session_scope() as session:
