@@ -62,6 +62,50 @@ async function mount(t, initial = 'scanner') {
   return { root, client, button, input, edit, click, alerts, summaryFocus }
 }
 
+test('Advanced shows local snapshot scope and never stages a restore on inventory refresh', async t => {
+  const oldFetch = globalThis.fetch
+  const oldWindow = globalThis.window
+  const requests = []
+  let prompt, inventory = {
+    status: 'available', count: 3, total_bytes: 4194304, latest_bytes: 1048576,
+    latest_modified_at: '2026-12-10T10:20:30Z',
+  }
+  globalThis.window = { confirm: message => { prompt = message; return false } }
+  globalThis.fetch = async (url, init) => {
+    requests.push([url, init?.method ?? 'GET'])
+    return Response.json(url === '/api/system/database' ? { local_backups: inventory } : {})
+  }
+  t.after(() => { globalThis.fetch = oldFetch; globalThis.window = oldWindow })
+  const view = await mount(t, 'advanced')
+  await act(async () => {
+    view.client.setQueryData(['settings'], [{ key: 'advanced', label: 'Advanced', settings: [] }])
+    await new Promise(resolve => setTimeout(resolve, 10))
+  })
+  const section = () => view.root.root.findByProps({ 'aria-label': 'Backup and recovery' })
+  assert.match(text(section()), /1\.00 MiB/)
+  assert.match(text(section()), /3 · 4\.00 MiB total/)
+  assert.match(text(section()), /exclude footage and media/)
+  assert.match(text(section()), /cannot confirm a successful restore, an off-host copy/)
+  assert.match(text(section()), /Stage restore for next restart/)
+  const target = { files: [{}], value: 'test.db' }
+  await act(async () => section().findByType('input').props.onChange({ target }))
+  assert.match(prompt, /replace the live database on the next container restart/)
+  assert.equal(target.value, '')
+  for (const [next, expected] of [
+    [{ status: 'available', count: 0 }, /No local SQLite snapshots/],
+    [{ status: 'unavailable' }, /inventory unavailable/],
+    [{ status: 'external' }, /external database/],
+  ]) {
+    inventory = next
+    await view.click('Refresh inventory')
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 5)) })
+    assert.match(text(section()), expected)
+  }
+  assert.equal(section().findAllByType('input').length, 0)
+  assert.equal(section().findAllByType('a').length, 0)
+  assert.ok(requests.every(([url, method]) => method === 'GET' && !url.endsWith('/restore')))
+})
+
 test('cleanup needs a current three-rule preview and protects edits, failed runs and dangerous resets', async t => {
   const view = await mount(t, 'storage')
   const storage = { key: 'storage', label: 'Storage', settings: [

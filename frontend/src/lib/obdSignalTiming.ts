@@ -24,9 +24,12 @@ const transportSafe = (sample: OBDSeriesSample) => sample.ecuDataStatus !== 'las
 
 /** A reply age belongs to its PID, never to the whole serialized row. */
 export function signalObservation(sample: OBDSeriesSample, signal: string, pollPlanVersion = 7): { at: number | null; basis: SignalTimeBasis } {
+  return observedAt(sample, signal, pollPlanVersion, Date.parse(sample.t))
+}
+
+function observedAt(sample: OBDSeriesSample, signal: string, pollPlanVersion: number, rowAt: number): { at: number | null; basis: SignalTimeBasis } {
   const spec = SIGNALS[signal]
   const value = spec ? sample[spec.field] : null
-  const rowAt = Date.parse(sample.t)
   if (!spec || value == null || typeof value !== 'number' || !Number.isFinite(value) || !Number.isFinite(rowAt) || !transportSafe(sample)) return { at: null, basis: 'unknown' }
   if (spec.pid == null) return { at: rowAt, basis: 'row_recorded' }
   if (sample.quality?.missingPids?.includes(Number.parseInt(spec.pid, 16))) return { at: null, basis: 'unknown' }
@@ -38,13 +41,16 @@ export function signalObservation(sample: OBDSeriesSample, signal: string, pollP
   if (ages == null || typeof ages !== 'object' || Array.isArray(ages)) return { at: null, basis: 'unknown' }
   const age = Object.hasOwn(ages, spec.pid) ? ages[spec.pid] : undefined
   if (typeof age !== 'number' || !Number.isInteger(age) || age < 0 || age > 60_000) return { at: null, basis: 'unknown' }
-  if (signal === 'estimated_fuel_consumption' && signalObservation(sample, 'vehicle_speed', pollPlanVersion).at == null) return { at: null, basis: 'unknown' }
+  if (signal === 'estimated_fuel_consumption' && observedAt(sample, 'vehicle_speed', pollPlanVersion, rowAt).at == null) return { at: null, basis: 'unknown' }
   return { at: rowAt - age, basis: 'reply_completion' }
 }
 
 /** Sequence and row cadence stay separate from a signal's actual completion cadence. */
 export function rowsContinuous(previous: OBDSeriesSample, current: OBDSeriesSample, nominalCycleS: number): boolean {
-  const dt = (Date.parse(current.t) - Date.parse(previous.t)) / 1_000
+  return continuous(previous, current, nominalCycleS, (Date.parse(current.t) - Date.parse(previous.t)) / 1_000)
+}
+
+function continuous(previous: OBDSeriesSample, current: OBDSeriesSample, nominalCycleS: number, dt: number): boolean {
   const legacy = [previous, current].every((sample) => sample.quality == null || !Object.hasOwn(sample.quality, 'pidResponseAgeMs'))
   const sequencesAbsent = legacy && previous.sequence == null && current.sequence == null
   const consecutive = Number.isSafeInteger(previous.sequence) && previous.sequence >= 0 && Number.isSafeInteger(current.sequence) && current.sequence === previous.sequence + 1
@@ -57,11 +63,17 @@ export function buildSignalTimings(samples: OBDSeriesSample[], options: {
   const origin = Date.parse(options.startedAt)
   const windowStart = options.start ? Date.parse(options.start) : -Infinity
   const windowEnd = options.end ? Date.parse(options.end) : Infinity
+  // Each serialized row shares one timestamp and transport state across
+  // all traces. Only the PID age and per-signal ordering differ.
+  const rowTimes = samples.map((sample) => Date.parse(sample.t))
+  const rowBreaks = samples.map((sample, index) => index === 0 || !continuous(
+    samples[index - 1]!, sample, options.nominalCycleS, (rowTimes[index]! - rowTimes[index - 1]!) / 1_000,
+  ))
   return Object.fromEntries(Object.keys(SIGNALS).map((signal) => {
     let lastKnown = -Infinity
     const timeline: SignalTimeline = { timesIso: [], elapsedS: [], basis: [], breakBefore: [] }
     for (const [index, sample] of samples.entries()) {
-      const observation = signalObservation(sample, signal, options.pollPlanVersion)
+      const observation = observedAt(sample, signal, options.pollPlanVersion, rowTimes[index]!)
       const field = SIGNALS[signal]!.field
       const invalidMeasurement = sample[field] != null && observation.at == null
       const at = observation.at
@@ -71,7 +83,7 @@ export function buildSignalTimings(samples: OBDSeriesSample[], options: {
       timeline.timesIso.push(known ? new Date(at).toISOString() : null)
       timeline.elapsedS.push(known ? (at - origin) / 1_000 : null)
       timeline.basis.push(known ? observation.basis : 'unknown')
-      timeline.breakBefore.push(index === 0 || !rowsContinuous(samples[index - 1]!, sample, options.nominalCycleS) || invalidMeasurement || (at != null && !monotonic))
+      timeline.breakBefore.push(rowBreaks[index]! || invalidMeasurement || (at != null && !monotonic))
     }
     return [signal, timeline]
   }))

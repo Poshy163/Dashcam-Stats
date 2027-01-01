@@ -338,7 +338,7 @@ async def ingest_history(session: SessionDep, page: PaginationDep) -> dict[str, 
         (
             await session.execute(
                 select(IngestRun)
-                .order_by(IngestRun.started_at.desc())
+                .order_by(IngestRun.started_at.desc(), IngestRun.id.desc())
                 .offset(page.offset)
                 .limit(page.page_size)
             )

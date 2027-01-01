@@ -7,6 +7,7 @@ import dataclasses
 import hashlib
 import json
 import shutil
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -84,7 +85,7 @@ from app.db.models import (
     TrackedObject,
     UnitLogEntry,
 )
-from app.db.session import current_revision
+from app.db.session import current_revision, get_session_factory
 from app.ingest import carplay_timing, temperature_capture, temperature_history
 from app.pipeline.orchestrator import expand_stages
 from app.retention import current_usage, evaluate_safety, plan_idle, plan_parked
@@ -264,8 +265,120 @@ def _volume_space(require_mount: bool) -> tuple[int | None, int | None]:
         return None, None
 
 
+class _OverviewCache:
+    """One result and one task per application database, owned by the web event loop."""
+
+    def __init__(self, factory):
+        self.factory = factory
+        self.task: asyncio.Task | None = None
+        self.last: StatusOut | None = None
+        self.as_of: datetime | None = None
+        self.failed = False
+        self.next_refresh = 0.0
+        self.costs: dict[str, float] = {}
+
+    async def _refresh(self):
+        timings: dict[str, float] = {}
+        try:
+            # Never borrow the requesting session. A client can leave before this finishes.
+            async with self.factory() as session:
+                result = await _library_status(session, timings, background=True)
+            self.last = result
+            self.costs = timings
+            self.as_of = datetime.now(UTC)
+            self.failed = False
+        except Exception:
+            self.failed = True
+            log.exception("overview refresh failed")
+        finally:
+            self.next_refresh = time.monotonic() + 8
+            self.task = None
+
+    def request(self):
+        if self.task is None and time.monotonic() >= self.next_refresh:
+            self.task = asyncio.create_task(self._refresh(), name="overview-refresh")
+
+
+_overview: _OverviewCache | None = None
+
+
+async def stop_overview() -> None:
+    global _overview
+    previous, _overview = _overview, None
+    if previous is not None and (task := previous.task) is not None:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def _storage_status(used: int, limit: int) -> StatusStorage:
+    settings = get_settings_service()
+    free, total = await asyncio.to_thread(
+        _volume_space, bool(settings.get_nowait("storage.require_mountpoint"))
+    )
+    return StatusStorage(
+        volume_free_bytes=free,
+        volume_total_bytes=total,
+        reserve_bytes=int(float(settings.get_nowait("ingest.min_free_gb")) * 1e9),
+        limit_bytes=limit,
+        used_bytes=used,
+        deletion_enabled=bool(settings.get_nowait("storage.enable_deletion")),
+        cleanup_enabled=bool(settings.get_nowait("storage.cleanup_enabled")),
+        idle_delete_enabled=bool(settings.get_nowait("storage.delete_idle")),
+        parked_delete_enabled=bool(settings.get_nowait("storage.delete_parked_journeys")),
+        footage_writable=None,
+    )
+
+
+@router.get("/overview")
+async def overview(response: Response) -> dict:
+    """Serve live space and health immediately, even on the first library scan."""
+    global _overview
+    factory = get_session_factory()
+    if _overview is None or _overview.factory is not factory:
+        _overview = _OverviewCache(factory)
+    cache = _overview
+    cache.request()
+    response.headers["Cache-Control"] = "private, no-store"
+    # Only the measured library footprint comes from the snapshot. Check the
+    # reserve, mount, cleanup switches and configured limit again on every poll.
+    settings = get_settings_service()
+    limit = int(settings.get_nowait("storage.max_footage_gb")) * 1024**3
+    storage = await _storage_status(0, limit)
+    snapshot = cache.last
+    if snapshot is not None:
+        storage.used_bytes = snapshot.totals.footage_bytes
+        snapshot = snapshot.model_copy(update={"storage": storage})
+    return {
+        "snapshot": snapshot,
+        "as_of": cache.as_of,
+        "refreshing": cache.task is not None,
+        "refresh_failed": cache.failed,
+        "timings_ms": cache.costs,
+        "volume_free_bytes": storage.volume_free_bytes,
+        "volume_total_bytes": storage.volume_total_bytes,
+        "reserve_bytes": storage.reserve_bytes,
+        "worker_available": remote.pool_status()["healthy"] and remote.scheduler_healthy(),
+    }
+
+
 @router.get("/status", response_model=StatusOut)
 async def get_status(session: SessionDep):
+    """Existing clients and explicit reads still get synchronous, up-to-date results."""
+    return await _library_status(session, {})
+
+
+async def _library_status(
+    session: AsyncSession, timings: dict[str, float], *, background: bool = False
+) -> StatusOut:
+    previous = time.perf_counter()
+
+    def measured(name, value):
+        nonlocal previous
+        now = time.perf_counter()
+        timings[name] = round((now - previous) * 1000, 2)
+        previous = now
+        return value
+
     async def count_telemetry() -> int:
         return int(
             (
@@ -290,7 +403,7 @@ async def get_status(session: SessionDep):
             or 0
         )
 
-    rollup = await _recording_rollup(session)
+    rollup = measured("recordings", await _recording_rollup(session))
     newest_point, newest_track, waiting_replacements = (
         await session.execute(
             select(
@@ -310,43 +423,58 @@ async def get_status(session: SessionDep):
         )
     ).one()
 
+    measured("fingerprints", None)
     totals = StatusTotals(
         recordings=rollup.recordings,
         # Drives, not journeys. The parked sessions are hidden from the list beside this
         # tile, and a count that included them would disagree with what the page shows.
-        journeys=int(
-            (
-                await session.execute(
-                    select(func.count(Journey.id)).where(
-                        journey_has_visible_recording(), drive_filter()
+        journeys=measured(
+            "journeys",
+            int(
+                (
+                    await session.execute(
+                        select(func.count(Journey.id)).where(
+                            journey_has_visible_recording(), drive_filter()
+                        )
                     )
-                )
-            ).scalar()
-            or 0
+                ).scalar()
+                or 0
+            ),
         ),
         # The two million-row joins are memoised against what they are counted from.
-        telemetry_points=await map_cache.cached_for(
-            ("status", "telemetry_points"),
-            (newest_point, *rollup.telemetry_stamp),
-            count_telemetry,
+        telemetry_points=measured(
+            "telemetry_points",
+            await map_cache.cached_for(
+                ("status", "telemetry_points"),
+                (newest_point, *rollup.telemetry_stamp),
+                count_telemetry,
+            ),
         ),
-        tracked_objects=await map_cache.cached_for(
-            ("status", "tracked_objects"),
-            (newest_track, *rollup.detection_stamp),
-            count_tracked_objects,
+        tracked_objects=measured(
+            "tracked_objects",
+            await map_cache.cached_for(
+                ("status", "tracked_objects"),
+                (newest_track, *rollup.detection_stamp),
+                count_tracked_objects,
+            ),
         ),
         # Plates with a sighting in a visible recording. Asked plate by plate, because the
         # first visible sighting settles it: the join this replaces visited every
         # observation in the library and then threw all but one per plate away. Not
         # memoised -- a plate merge moves it and is in no stamp -- and it no longer needs
         # to be.
-        plates=int(
-            (
-                await session.execute(
-                    select(func.count()).select_from(Plate).where(plate_has_visible_observation())
-                )
-            ).scalar()
-            or 0
+        plates=measured(
+            "plates",
+            int(
+                (
+                    await session.execute(
+                        select(func.count())
+                        .select_from(Plate)
+                        .where(plate_has_visible_observation())
+                    )
+                ).scalar()
+                or 0
+            ),
         ),
         duration_s=rollup.duration_s,
     )
@@ -354,6 +482,7 @@ async def get_status(session: SessionDep):
     # Cached, because the dashboard polls this every ten seconds and the walk behind it is
     # one stat per file over a network share. See ``FOOTAGE_MEASURE_TTL_S``.
     used, files, limit = await current_usage(session, max_age_s=FOOTAGE_MEASURE_TTL_S)
+    measured("footprint", None)
     totals.footage_bytes = used
     totals.footage_files = files
 
@@ -402,22 +531,12 @@ async def get_status(session: SessionDep):
     )
 
     settings = get_settings_service()
-    # Writability requires creating a probe file. A dashboard read must not do that;
-    # retention still runs its authoritative safety checks before any deletion.
-    free, total = await asyncio.to_thread(
-        _volume_space, bool(settings.get_nowait("storage.require_mountpoint"))
-    )
-    storage = StatusStorage(
-        volume_free_bytes=free,
-        volume_total_bytes=total,
-        reserve_bytes=int(float(settings.get_nowait("ingest.min_free_gb")) * 1e9),
-        limit_bytes=limit,
-        used_bytes=used,
-        deletion_enabled=bool(settings.get_nowait("storage.enable_deletion")),
-        cleanup_enabled=bool(settings.get_nowait("storage.cleanup_enabled")),
-        idle_delete_enabled=bool(settings.get_nowait("storage.delete_idle")),
-        parked_delete_enabled=bool(settings.get_nowait("storage.delete_parked_journeys")),
-        footage_writable=None,
+    measured("processing", processing)
+    # Overview refreshes read free space separately on every request.
+    storage = (
+        StatusStorage(used_bytes=used, limit_bytes=limit)
+        if background
+        else await _storage_status(used, limit)
     )
 
     # "Latest run telemetry" means the last time the car was driven. Without the filter
@@ -428,11 +547,12 @@ async def get_status(session: SessionDep):
         await session.execute(
             select(Journey)
             .where(journey_has_visible_recording(), drive_filter())
-            .order_by(Journey.started_at.desc())
+            .order_by(Journey.started_at.desc(), Journey.id.desc())
             .limit(1)
         )
     ).scalar_one_or_none()
 
+    measured("latest_journey", None)
     # Probed by whichever process runs analysis; in the `web` role, read from the worker's
     # heartbeat rather than probed again here (app.workers.remote).
     hardware_dict = await remote.hardware()
@@ -745,7 +865,7 @@ async def retention_history(session: SessionDep, page: PaginationDep):
         (
             await session.execute(
                 select(RetentionRun)
-                .order_by(RetentionRun.started_at.desc())
+                .order_by(RetentionRun.started_at.desc(), RetentionRun.id.desc())
                 .offset(page.offset)
                 .limit(page.page_size)
             )
@@ -1101,6 +1221,8 @@ async def map_revision(session: SessionDep, response: Response) -> str | None:
 
 @router.get("/system/database")
 async def system_database(session: SessionDep):
+    from app.db.backup import local_backup_inventory
+
     config = get_config()
     size = config.db_path.stat().st_size if config.db_path.exists() else 0
     counts = {}
@@ -1114,6 +1236,7 @@ async def system_database(session: SessionDep):
         "migration_revision": current_revision(),
         "row_counts": counts,
         "restore_max_bytes": config.restore_max_bytes,
+        "local_backups": await asyncio.to_thread(local_backup_inventory),
     }
 
 

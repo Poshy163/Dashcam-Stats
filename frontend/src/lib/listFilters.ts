@@ -1,3 +1,8 @@
+/** List query keys end in the page number. Only reuse a grid with identical filters. */
+export function sameList(filters: readonly unknown[], previous: readonly unknown[] | undefined) {
+  return previous?.length === filters.length + 1 && filters.every((value, i) => value === previous[i])
+}
+
 /** Keep bookmarked pagination inside the backend's [1, MAX_PAGE] contract. */
 export function listPage(value: string | null): number {
   const page = Number(value)

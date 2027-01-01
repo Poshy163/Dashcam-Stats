@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -112,6 +114,56 @@ def backup_dir() -> Path:
     path = get_config().data_dir / "backups"
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+# Legacy second-resolution dashcam/pre-restore files were written directly
+# under their final names and could be incomplete. Only count atomic publications.
+_PUBLISHED_SNAPSHOT = re.compile(
+    r"(?:(?:dashcam|pre-restore|pre-migration-[\w-]+-to-[\w-]+)-"
+    r"[0-9]{8}-[0-9]{6}-[0-9]{6}|before-[a-z0-9-]+)\.db"
+)
+
+
+def local_backup_inventory() -> dict:
+    """Inventory published names by mtime, without opening, creating or verifying files."""
+    config = get_config()
+    if config.database_url:
+        return {"status": "external"}
+    directory = config.data_dir / "backups"  # backup_dir() would create it.
+    count = total = 0
+    latest = None
+    try:
+        try:
+            mode = directory.lstat().st_mode
+        except FileNotFoundError:
+            mode = None
+        if mode is not None:
+            if not stat.S_ISDIR(mode):  # Also reject a symlink to another directory.
+                return {"status": "unavailable"}
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if not _PUBLISHED_SNAPSHOT.fullmatch(entry.name):
+                        continue
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue  # A pre-migration file can be renamed during plate repair.
+                    if not stat.S_ISREG(info.st_mode) or not info.st_size:
+                        continue
+                    count += 1
+                    total += info.st_size
+                    if latest is None or info.st_mtime_ns > latest.st_mtime_ns:
+                        latest = info
+        return {
+            "status": "available",
+            "count": count,
+            "total_bytes": total,
+            "latest_modified_at": datetime.fromtimestamp(latest.st_mtime, UTC) if latest else None,
+            "latest_bytes": latest.st_size if latest else None,
+        }
+    except (OSError, OverflowError, ValueError):
+        # A partial result would be misleading. Never expose filesystem errors or paths.
+        return {"status": "unavailable"}
 
 
 def validate_database(

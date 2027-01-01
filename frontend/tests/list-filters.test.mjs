@@ -26,7 +26,7 @@ async function settle() {
   for (let n = 0; n < 4; n++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
 }
 
-async function mountList(t, Component, initial, { active = false } = {}) {
+async function mountList(t, Component, initial, { active = false, grid } = {}) {
   const requests = []
   const oldFetch = globalThis.fetch
   const oldStorage = globalThis.localStorage
@@ -36,6 +36,7 @@ async function mountList(t, Component, initial, { active = false } = {}) {
     requests.push(request)
     if (request.pathname === '/api/unit-logs/tags') return new Response(JSON.stringify([]))
     if (request.pathname === '/api/plates/quality') return new Response(JSON.stringify({ cameras: [] }))
+    if (grid && ['/api/vehicles', '/api/plates'].includes(request.pathname)) return grid(request)
     // Only the outgoing parameter is under test for these large detail response shapes.
     if (request.pathname === '/api/telemetry/quality' || request.pathname.endsWith('/series')) return new Response(JSON.stringify({ detail: 'Fixture response unavailable' }), { status: 503 })
     if (request.pathname === '/api/jobs/stats') return new Response(JSON.stringify({ queued: 0, running: active ? 1 : 0, failed: 0, completedToday: 0, paused: false }))
@@ -72,6 +73,47 @@ async function mountList(t, Component, initial, { active = false } = {}) {
     async select(index, value) { await act(async () => root.root.findAllByType('select')[index].props.onChange({ target: { value } })); await settle() },
     async next() { await act(async () => root.root.findAllByType('button').find(button => button.children.includes('Next')).props.onClick()); await settle() },
   }
+}
+
+for (const [Component, route, filter, value] of [
+  [Plates, '/plates?q=ABC&flagged=true', 'sort', 'alpha'],
+  [Vehicles, '/vehicles?has_plate=yes&date_from=2026-01-01', 'class_label', 'truck'],
+]) {
+  test(`${route} keeps the previous grid only while paging within the same filters`, async t => {
+    let resolve
+    const response = page => new Response(JSON.stringify({
+      items: [{
+        id: page, classLabel: 'vehicle-' + page, displayText: 'ABC' + page,
+        observationCount: 1, journeyCount: 1, bestConfidence: 0.9,
+      }],
+      page, pages: 3, total: 60, pageSize: 24,
+    }))
+    const view = await mountList(t, Component, route, {
+      grid: request => request.searchParams.get('page') === '2' || request.searchParams.get(filter) === value
+        ? new Promise(r => { resolve = r }) : response(1),
+    })
+    const tree = () => JSON.stringify(view.root.toJSON())
+    const name = page => (Component === Plates ? 'ABC' : 'vehicle-') + page
+    await view.next()
+    assert.equal(view.params.get('page'), '2')
+    for (const [key, val] of new URL(route, 'http://localhost').searchParams) assert.equal(view.params.get(key), val)
+    assert.ok(tree().includes(name(1)))
+    assert.match(tree(), /Loading page 2… Showing page 1/)
+    assert.equal(view.root.root.findAllByProps({ 'aria-busy': true }).length, 1)
+    assert.equal(view.root.root.findByType('fieldset').props.disabled, true)
+    await act(async () => resolve(response(2)))
+    await settle()
+    assert.ok(tree().includes(name(2)))
+    assert.equal(view.root.root.findByType('fieldset').props.disabled, false)
+    await view.select(0, value)
+    assert.equal(view.params.has('page'), false)
+    assert.equal(view.params.get(filter), value)
+    assert.ok(!tree().includes(name(2)))
+    assert.doesNotMatch(tree(), /Loading page/)
+    await act(async () => resolve(response(1)))
+    await settle()
+    assert.ok(tree().includes(name(1)))
+  })
 }
 
 test('list page parsing matches the server page ceiling without accepting malformed numbers', () => {

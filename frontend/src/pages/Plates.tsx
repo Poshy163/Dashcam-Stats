@@ -6,7 +6,7 @@ import Spinner from '@/components/Spinner'
 import { EmptyState, ErrorState, PageHeader, Pagination, PlateText } from '@/components/ui'
 import { api, mediaUrl } from '@/lib/api'
 import { formatDateTime } from '@/lib/format'
-import { listPage } from '@/lib/listFilters'
+import { listPage, sameList } from '@/lib/listFilters'
 
 export default function Plates() {
   const [params, setParams] = useSearchParams()
@@ -43,8 +43,10 @@ export default function Plates() {
     return () => clearTimeout(timer)
   }, [term, q, params, setParams])
 
+  const filters = ['plates', q, sort, flagged] as const
   const query = useQuery({
-    queryKey: ['plates', q, page, sort, flagged],
+    queryKey: [...filters, page],
+    placeholderData: (previous, source) => sameList(filters, source?.queryKey) ? previous : undefined,
     queryFn: () => api.plates.list({ q: q || undefined, page, pageSize: 24, sort, flagged }),
     refetchInterval: 15_000,
   })
@@ -138,7 +140,7 @@ export default function Plates() {
         />
       )}
 
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+      <div aria-busy={query.isPlaceholderData} className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
         {query.data?.items.map((plate) => {
           const crop = mediaUrl(plate.representativeCropPath)
           const vehicle = mediaUrl(plate.representativeVehiclePath)
@@ -182,6 +184,7 @@ export default function Plates() {
       {query.data && (
         <Pagination
           page={query.data.page}
+          loadingPage={query.isPlaceholderData ? page : undefined}
           pages={query.data.pages}
           total={query.data.total}
           onChange={setPage}

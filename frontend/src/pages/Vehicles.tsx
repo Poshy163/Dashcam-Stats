@@ -5,7 +5,7 @@ import Spinner from '@/components/Spinner'
 import { EmptyState, ErrorState, PageHeader, Pagination, PlateText } from '@/components/ui'
 import { api, mediaUrl } from '@/lib/api'
 import { formatDateTime } from '@/lib/format'
-import { listPage } from '@/lib/listFilters'
+import { listPage, sameList } from '@/lib/listFilters'
 
 const CLASSES = ['', 'car', 'truck', 'bus', 'motorcycle']
 const classLabelText = (value: string) =>
@@ -21,8 +21,10 @@ export default function Vehicles() {
   const dateFrom = params.get('date_from') ?? ''
   const dateTo = params.get('date_to') ?? ''
 
+  const filters = ['vehicles', classLabel, hasPlate, dateFrom, dateTo] as const
   const query = useQuery({
-    queryKey: ['vehicles', page, classLabel, hasPlate, dateFrom, dateTo],
+    queryKey: [...filters, page],
+    placeholderData: (previous, source) => sameList(filters, source?.queryKey) ? previous : undefined,
     queryFn: () =>
       api.vehicles.list({
         page,
@@ -109,7 +111,7 @@ export default function Vehicles() {
         />
       )}
 
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+      <div aria-busy={query.isPlaceholderData} className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
         {query.data?.items.map((vehicle) => {
           const crop = mediaUrl(vehicle.representativeCropPath)
           // make/model/colour stay null unless a classifier produced them. Showing the
@@ -178,6 +180,7 @@ export default function Vehicles() {
       {query.data && (
         <Pagination
           page={query.data.page}
+          loadingPage={query.isPlaceholderData ? page : undefined}
           pages={query.data.pages}
           total={query.data.total}
           onChange={(p) => {

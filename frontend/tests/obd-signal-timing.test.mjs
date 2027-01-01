@@ -167,8 +167,8 @@ test('drive time-window inputs accept seconds and preserve second-precision book
       nominalCycleS: 3, signals: [], transport: { totalGapDurationS: 0 } } },
     samples: [], signalMetadata: [], diagnostics: [], diagnosticTotal: 0, diagnosticPage: 1, diagnosticPages: 0,
   }
-  client.setQueryData(['obd-drive', 'timing-window', start, end, 1], data)
-  client.setQueryData(['obd-drive', 'timing-window', start, iso(12), 1], data)
+  client.setQueryData(['obd-drive', 'timing-window', start, end], data)
+  client.setQueryData(['obd-drive', 'timing-window', start, iso(12)], data)
   client.setQueryData(['obd-app-events', 'timing-window'], { pages: [{ items: [], total: 0, page: 1, pages: 1 }], pageParams: [1] })
   function Location() { return React.createElement('output', { 'data-location': true }, useLocation().search) }
   let root
@@ -190,4 +190,127 @@ test('drive time-window inputs accept seconds and preserve second-precision book
   assert.equal(next.get('start'), start)
   assert.equal(next.get('end'), iso(12))
   assert.equal(fields().find(input => input.props.name === 'end').props.defaultValue, '2026-10-22T00:00:12')
+})
+
+
+test('two dense sampled signals keep 4,000 independent markers in two paths, with inspectable spikes', async t => {
+  const elapsedS = Array.from({ length: 2_000 }, (_, index) => index * 5)
+  const timesIso = elapsedS.map(iso)
+  const spike = 1_442
+  const values = elapsedS.map((_, i) => i === spike ? 220 : i % 60)
+  let reads = 0
+  const observed = new Proxy(values, { get: (array, key) => {
+    if (typeof key === 'string' && /^\d+$/.test(key)) reads++
+    return array[key]
+  } })
+  const series = [
+    { label: 'Top', colorClass: 'text-accent', values: observed },
+    { label: 'Second', colorClass: 'text-cyan', values: elapsedS.map(() => 50) },
+  ]
+  const props = { title: 'Dense', unit: 'km/h', elapsedS, timesIso, series, cadences: {}, downsampled: true }
+  let root
+  await act(async () => { root = create(React.createElement(TimeChart, props),
+    { createNodeMock: element => element.type === 'svg' ? { getBoundingClientRect: () => ({ width: 360, left: 0 }) } : null }) })
+  t.after(async () => act(async () => root.unmount()))
+  const paths = root.root.findAllByType('path')
+  assert.equal(paths.length, 2)
+  for (const path of paths) {
+    assert.equal(path.props.strokeLinecap, 'round')
+    assert.equal(path.props.d.match(/h0/g).length, 2_000)
+    assert.equal(path.props.d.match(/M/g).length, 2_000)
+  }
+  assert.equal(root.root.findAllByType('circle').length, 0)
+  assert.equal(root.root.findAllByType('polyline').length, 0)
+  const ys = paths[0].props.d.split('M').slice(1).map(point => Number(point.split(',')[1].slice(0, -2)))
+  assert.equal(ys.indexOf(Math.min(...ys)), spike)
+  reads = 0
+  await act(async () => root.root.findByType('svg').props.onPointerMove({ clientX: (44 + (spike / 1999) * 666) / 2 }))
+  assert.ok(reads < 40, 'scrubbing must not re-read every sample or recalculate geometry')
+  const slider = root.root.findByType('input')
+  assert.equal(slider.props.value, spike)
+  assert.match(slider.props['aria-valuetext'], /220 km\/h/)
+  assert.equal(root.root.findAllByType('circle').length, 2)
+  await act(async () => root.root.findByType('details').props.onToggle({ currentTarget: { open: true } }))
+  assert.equal(root.root.findByType('tbody').findAllByType('tr').length, 25)
+})
+
+test('many full-resolution outages keep independent subpaths and isolated observations', () => {
+  const elapsedS = Array.from({ length: 300 }, (_, i) => Math.floor(i / 3) * 30 + [0, 5, 15][i % 3])
+  const html = renderToStaticMarkup(React.createElement(TimeChart, {
+    title: 'Speed', unit: 'km/h', elapsedS, timesIso: elapsedS.map(iso), downsampled: false,
+    series: [{ label: 'Speed', values: elapsedS.map((_, i) => i % 20), colorClass: 'text-cyan' }], cadences: {},
+  }))
+  const paths = [...html.matchAll(/<path d="([^"]+)"/g)].map(match => match[1])
+  assert.equal(paths.length, 2)
+  assert.equal(paths[0].match(/M/g).length, 100)
+  assert.equal(paths[1].match(/h0/g).length, 100)
+})
+
+test('paging diagnostics preserves the selected sample, loads one event page and updates the fault evidence', async t => {
+  const start = iso(0)
+  const end = iso(100)
+  const driveId = 'paged'
+  const requests = []
+  const firstPage = {
+    drive: { driveId, vehicleId: 'fixture', startedAt: start, finishedAt: end, lifecycleStatus: 'complete',
+      summarySource: 'derived', connectionLossCount: 0, validationWarnings: [], sampleCount: 2, gapCount: 0, errorCount: 0, dtcsObserved: [] },
+    samples: [row(0, 0), row(5, 1)], signalMetadata: [], diagnostics: [{ kind: 'connection', payload: { event: 'connected' } }],
+    diagnosticTotal: 101, diagnosticPage: 1, diagnosticPages: 2,
+  }
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } })
+  const oldFetch = globalThis.fetch
+  let root, send
+  t.after(async () => { await act(async () => root?.unmount()); globalThis.fetch = oldFetch; client.clear() })
+  globalThis.fetch = async url => {
+    const request = new URL(url, 'http://localhost')
+    requests.push(request)
+    if (request.pathname.endsWith('/series')) return Response.json(firstPage)
+    if (request.pathname.endsWith('/diagnostics')) return new Promise(resolve => { send = resolve })
+    if (request.pathname.endsWith('/events')) return Response.json({ items: [], page: 1, pages: 1, total: 0 })
+    return Response.json({ detail: 'Optional card unavailable' }, { status: 503 })
+  }
+  const settle = async () => { for (let n = 0; n < 4; n++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) }) }
+  await act(async () => { root = create(React.createElement(QueryClientProvider, { client }, React.createElement(MemoryRouter,
+    { initialEntries: [`/obd/${driveId}?start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}`] },
+    React.createElement(Routes, null, React.createElement(Route, { path: '/obd/:driveId', element: React.createElement(ObdDriveDetail) }))))) })
+  await settle()
+  const slider = () => root.root.findAllByProps({ type: 'range' })[0]
+  const button = label => root.root.findAllByType('button').find(node => node.children.includes(label))
+  const display = () => JSON.stringify(root.toJSON())
+  await act(async () => slider().props.onChange({ target: { value: '1' } }))
+  const count = requests.length
+  await act(async () => button('Next').props.onClick())
+  await settle()
+  assert.equal(requests.length, count + 1)
+  const next = requests.at(-1)
+  assert.equal(next.pathname, '/api/obd/drives/paged/diagnostics')
+  assert.equal(next.searchParams.get('diagnostic_page'), '2')
+  assert.equal(next.searchParams.get('start'), start)
+  assert.equal(next.searchParams.get('end'), end)
+  assert.match(display(), /Loading page 2/)
+  assert.equal(slider().props.value, 1)
+  await act(async () => send(Response.json({ diagnostics: [{ kind: 'mil_state', payload: { on: true } }],
+    diagnostic_page: 2, diagnostic_total: 101, diagnostic_pages: 2 })))
+  await settle()
+  assert.match(display(), /Page 2 of 2/)
+  assert.match(display(), /Observed on/)
+  assert.equal(slider().props.value, 1)
+  await act(async () => button('Previous').props.onClick())
+  await settle()
+  assert.equal(requests.length, count + 1)
+  assert.match(display(), /Page 1 of 2/)
+  assert.doesNotMatch(display(), /Observed on/)
+  assert.equal(slider().props.value, 1)
+  // A later diagnostics failure leaves the chart in place and offers a way back.
+  await act(async () => button('Next').props.onClick())
+  await settle()
+  await act(async () => send(Response.json({ detail: 'Events unavailable' }, { status: 503 })))
+  await settle()
+  assert.match(display(), /Could not load diagnostic events/)
+  assert.equal(slider().props.value, 1)
+  await act(async () => button('First diagnostic page').props.onClick())
+  await settle()
+  assert.match(display(), /Page 1 of 2/)
+  assert.equal(slider().props.value, 1)
+  assert.equal(requests.filter(request => request.pathname.endsWith('/series')).length, 1)
 })

@@ -616,6 +616,85 @@ async def _journey_for_drive(session, drive: OBDDrive) -> dict[str, object] | No
     return {"id": best.id, "title": best.title, "overlap_s": best_overlap}
 
 
+def _series_window(
+    start: datetime | None, end: datetime | None
+) -> tuple[datetime | None, datetime | None]:
+    start, end = _series_time(start), _series_time(end)
+    if start is not None and end is not None and end < start:
+        raise HTTPException(422, "Series end must be at or after start")
+    return start, end
+
+
+async def _diagnostic_page(
+    session: SessionDep,
+    drive_db_id: int,
+    start: datetime | None,
+    end: datetime | None,
+    diagnostic_page: int,
+    diagnostic_page_size: int,
+) -> dict[str, object]:
+    # Unlike a sample, an event has no separate reply age. Use the exact
+    # inclusive window. Undated events are visible only on the whole drive.
+    diagnostic_filters = [OBDDiagnostic.drive_db_id == drive_db_id]
+    if start is not None:
+        diagnostic_filters.append(OBDDiagnostic.observed_at >= start)
+    if end is not None:
+        diagnostic_filters.append(OBDDiagnostic.observed_at <= end)
+    diagnostic_total = int(
+        await session.scalar(
+            select(func.count()).select_from(OBDDiagnostic).where(*diagnostic_filters)
+        )
+        or 0
+    )
+    diagnostics = (
+        (
+            await session.execute(
+                select(OBDDiagnostic)
+                .where(*diagnostic_filters)
+                .order_by(OBDDiagnostic.observed_at.asc().nulls_last(), OBDDiagnostic.id.asc())
+                .offset((diagnostic_page - 1) * diagnostic_page_size)
+                .limit(diagnostic_page_size)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return {
+        "diagnostic_total": diagnostic_total,
+        "diagnostic_page": diagnostic_page,
+        "diagnostic_pages": max(1, -(-diagnostic_total // diagnostic_page_size)),
+        "diagnostics": [
+            {
+                "observed_at": row.observed_at.isoformat() if row.observed_at else None,
+                "kind": row.kind,
+                "payload": row.payload_json,
+            }
+            for row in diagnostics
+        ],
+    }
+
+
+@router.get(
+    "/drives/{drive_id}/diagnostics",
+    summary="Page diagnostic events without reading drive samples",
+)
+async def drive_diagnostics(
+    drive_id: str,
+    session: SessionDep,
+    start: datetime | None = None,
+    end: datetime | None = None,
+    diagnostic_page: int = Query(1, ge=1, le=1_000_000_000),
+    diagnostic_page_size: int = Query(500, ge=1, le=1000),
+) -> dict[str, object]:
+    start, end = _series_window(start, end)
+    drive_db_id = await session.scalar(select(OBDDrive.id).where(OBDDrive.drive_id == drive_id))
+    if drive_db_id is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "OBD drive was not found")
+    return await _diagnostic_page(
+        session, drive_db_id, start, end, diagnostic_page, diagnostic_page_size
+    )
+
+
 @router.get(
     "/drives/{drive_id}/series",
     summary="Full-resolution samples and diagnostic events for one drive",
@@ -630,9 +709,7 @@ async def drive_series(
     diagnostic_page: int = Query(1, ge=1, le=1_000_000_000),
     diagnostic_page_size: int = Query(500, ge=1, le=1000),
 ) -> dict[str, object]:
-    start, end = _series_time(start), _series_time(end)
-    if start is not None and end is not None and end < start:
-        raise HTTPException(422, "Series end must be at or after start")
+    start, end = _series_window(start, end)
     drive = (
         (
             await session.execute(
@@ -659,17 +736,14 @@ async def drive_series(
             raise HTTPException(422, "Select valid signal names from signal_metadata")
         specs = tuple(spec for spec in specs if spec.name in names)
     sample_filters = [OBDSample.drive_db_id == drive.id]
-    diagnostic_filters = [OBDDiagnostic.drive_db_id == drive.id]
     if start is not None:
         sample_filters.append(OBDSample.captured_at >= start)
-        diagnostic_filters.append(OBDDiagnostic.observed_at >= start)
     if end is not None:
         try:
             latest_row = end + timedelta(seconds=60)
         except OverflowError:
             latest_row = datetime.max.replace(tzinfo=UTC)
         sample_filters.append(OBDSample.captured_at <= latest_row)
-        diagnostic_filters.append(OBDDiagnostic.observed_at <= end)
     total_samples = int(
         await session.scalar(select(func.count()).select_from(OBDSample).where(*sample_filters))
         or 0
@@ -742,25 +816,6 @@ async def drive_series(
     if windowed:
         total_samples = matched_samples
         sampled = sampler is not None
-    diagnostic_total = int(
-        await session.scalar(
-            select(func.count()).select_from(OBDDiagnostic).where(*diagnostic_filters)
-        )
-        or 0
-    )
-    diagnostics = (
-        (
-            await session.execute(
-                select(OBDDiagnostic)
-                .where(*diagnostic_filters)
-                .order_by(OBDDiagnostic.observed_at.asc(), OBDDiagnostic.id.asc())
-                .offset((diagnostic_page - 1) * diagnostic_page_size)
-                .limit(diagnostic_page_size)
-            )
-        )
-        .scalars()
-        .all()
-    )
     contexts = await recording_gap_context(session, [drive], include_after=True)
     return {
         "drive": _drive(drive, include_quality=True, recording_context=contexts[drive.id]),
@@ -796,17 +851,9 @@ async def drive_series(
             "downsampled": sampled,
             "method": "minmax-per-bucket" if sampled else "full-resolution",
         },
-        "diagnostic_total": diagnostic_total,
-        "diagnostic_page": diagnostic_page,
-        "diagnostic_pages": max(1, -(-diagnostic_total // diagnostic_page_size)),
-        "diagnostics": [
-            {
-                "observed_at": row.observed_at.isoformat() if row.observed_at else None,
-                "kind": row.kind,
-                "payload": row.payload_json,
-            }
-            for row in diagnostics
-        ],
+        **await _diagnostic_page(
+            session, drive.id, start, end, diagnostic_page, diagnostic_page_size
+        ),
     }
 
 
@@ -952,7 +999,7 @@ async def obd_status(session: SessionDep) -> dict[str, object]:
             await session.execute(
                 select(OBDBundle)
                 .where(OBDBundle.last_error.is_not(None))
-                .order_by(OBDBundle.updated_at.desc())
+                .order_by(OBDBundle.updated_at.desc(), OBDBundle.id.desc())
                 .limit(1)
             )
         )

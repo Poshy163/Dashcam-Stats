@@ -10,7 +10,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, insert, select, update
 
 from app.db.models import (
     OBDBundle,
@@ -269,3 +269,120 @@ async def test_the_endpoints(db_session, client):
     assert recent.status_code == 200
     # Relative to the real clock the fixture drive may be outside the week; the shape holds.
     assert isinstance(recent.json()["frozen"], list)
+
+
+async def _one_clip(session, name, start=BASE, *, moving=False, seconds=60):
+    clip = Recording(
+        rel_path=f"{name}.ts",
+        filename=f"{name}.ts",
+        started_at=start,
+        state=RecordingState.COMPLETED,
+        telemetry_state=StageState.DONE,
+    )
+    session.add(clip)
+    await session.flush()
+    await session.execute(
+        insert(TelemetryPoint),
+        [
+            {
+                "recording_id": clip.id,
+                "t_offset_s": i,
+                "captured_at": start + timedelta(seconds=i),
+                "has_fix": True,
+                "speed_kmh": 40 if moving else 0,
+            }
+            for i in range(seconds)
+        ],
+    )
+    return clip
+
+
+async def test_recent_queries_are_batched_and_the_verdict_cache_is_bounded(db_session, monkeypatch):
+    now = BASE + timedelta(hours=6)
+    for i in range(5):
+        start = BASE + timedelta(hours=i)
+        await _drive(db_session, f"batch-{i}", start=start)
+        await _one_clip(db_session, f"batch-{i}", start=start, moving=True)
+    await db_session.commit()
+
+    statements = []
+
+    def count(_conn, _cursor, statement, *_):
+        if statement.strip().upper().startswith(("SELECT", "WITH")):
+            statements.append(statement)
+
+    engine = db_session.get_bind()
+    event.listen(engine, "before_cursor_execute", count)
+    try:
+        assert await camera_gps.recent_frozen_drives(db_session, now=now) == []
+        assert len(statements) == 3
+        statements.clear()
+        assert await camera_gps.recent_frozen_drives(db_session, now=now) == []
+        assert len(statements) == 2
+        statements.clear()
+        monkeypatch.setattr(camera_gps, "_BATCH", 2)
+        monkeypatch.setattr(camera_gps, "_CACHE_LIMIT", 3)
+        camera_gps.forget_verdicts()
+        assert await camera_gps.recent_frozen_drives(db_session, now=now) == []
+        assert len(statements) == 7
+        assert list(camera_gps._settled) == ["batch-4", "batch-3", "batch-2"]
+        assert await camera_gps.recent_frozen_drives(db_session, now=now + camera_gps.RECENT) == []
+        assert not camera_gps._settled
+    finally:
+        event.remove(engine, "before_cursor_execute", count)
+
+
+async def test_recent_rechecks_new_footage_repairs_and_changed_drive(db_session, monkeypatch):
+    warnings = []
+    monkeypatch.setattr(
+        camera_gps.log, "warning", lambda message, **context: warnings.append(context)
+    )
+    drive = await _drive(db_session, "recheck")
+    now = BASE + timedelta(hours=2)
+
+    async def frozen():
+        await db_session.commit()
+        return [
+            row["drive_id"] for row in await camera_gps.recent_frozen_drives(db_session, now=now)
+        ]
+
+    assert await frozen() == []
+    clip = await _one_clip(db_session, "appeared")
+    assert await frozen() == ["recheck"]
+    second = await _one_clip(db_session, "second", moving=True)
+    second.telemetry_state = StageState.RUNNING
+    assert await frozen() == []
+    assert "recheck" not in camera_gps._settled
+    second.telemetry_state = StageState.DONE
+    assert await frozen() == []
+    second.ignored = True
+    assert await frozen() == ["recheck"]
+
+    # Repair in place, without changing the clip revision or its number of points.
+    fix = update(TelemetryPoint).where(TelemetryPoint.recording_id == clip.id)
+    await db_session.execute(fix.values(speed_kmh=34))
+    assert await frozen() == []
+    await db_session.execute(fix.values(speed_kmh=0))
+    assert await frozen() == ["recheck"]
+    drive.first_sample_at = BASE + timedelta(seconds=1)
+    assert await frozen() == []  # only 59 readings lie inside the new window
+    drive.first_sample_at = BASE
+    assert await frozen() == ["recheck"]
+    await db_session.execute(
+        update(OBDSample).where(OBDSample.drive_db_id == drive.id).values(vehicle_speed_kmh=0)
+    )
+    assert await frozen() == []
+    assert [w["drive_id"] for w in warnings] == ["recheck"]
+
+
+async def test_overlapping_drive_windows_match_detail_and_have_stable_ties(db_session):
+    # A clip starting two minutes early is included, but only in-window fixes count.
+    same = [await _drive(db_session, f"same-{i}") for i in range(2)]
+    later = await _drive(db_session, "one-second-later", start=BASE + timedelta(seconds=1))
+    await _one_clip(db_session, "lead", BASE - timedelta(minutes=2), seconds=180)
+    await db_session.commit()
+    for drive in same:
+        assert (await camera_gps.camera_gps_check(db_session, drive))["status"] == "frozen"
+    assert (await camera_gps.camera_gps_check(db_session, later))["status"] == "no_footage"
+    recent = await camera_gps.recent_frozen_drives(db_session, now=BASE + timedelta(hours=1))
+    assert [row["drive_id"] for row in recent] == ["same-1", "same-0"]

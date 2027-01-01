@@ -16,7 +16,7 @@ import { EmptyState, ErrorState, PageHeader, Pagination, StatTile } from '@/comp
 import { api, type OBDBattery, type OBDSeriesSample } from '@/lib/api'
 import { formatDateTime, formatDateTimeMillis, formatDuration, formatRelative, formatSpeed, formatTime, utcInputValue } from '@/lib/format'
 import { formatFuelEconomy } from '@/lib/obdFuelEconomy'
-import { listPage } from '@/lib/listFilters'
+import { listPage, sameList } from '@/lib/listFilters'
 import { buildSignalTimings, deriveDrivingStats, signalSegments } from '@/lib/obdSignalTiming'
 import type { SignalTimeline } from '@/lib/obdSignalTiming'
 
@@ -214,23 +214,7 @@ function BatteryCard({ battery }: { battery: OBDBattery }) {
   )
 }
 
-/**
- * Full-resolution windows show nulls and cadence gaps as breaks. A sampled window uses
- * separate points because omitted readings cannot establish continuity. Pointer moves
- * (mouse or the head unit's touchscreen) pin the nearest sample and show its values;
- * `touch-action: pan-y` keeps vertical page scrolling alive while a finger scrubs.
- */
-export function TimeChart({
-  title,
-  unit,
-  elapsedS,
-  timesIso,
-  series,
-  cadences,
-  downsampled,
-  signalTimings,
-  windowBounds,
-}: {
+type ChartProps = {
   title: string
   unit: string
   elapsedS: number[]
@@ -242,13 +226,11 @@ export function TimeChart({
   downsampled: boolean
   signalTimings?: Record<string, SignalTimeline>
   windowBounds?: { startS?: number; endS?: number }
-}) {
-  const selectionId = useId()
-  const svgRef = useRef<SVGSVGElement>(null)
-  const [hover, setHover] = useState<number | null>(null)
-  const [tableOpen, setTableOpen] = useState(false)
-  const [tablePage, setTablePage] = useState(1)
+}
 
+function chartGeometry({
+  elapsedS, timesIso, series, cadences, downsampled, signalTimings, windowBounds,
+}: Omit<ChartProps, 'title' | 'unit'>) {
   // The logger's cadence for this trace, or the fast-tier default when a series is drawn
   // from something the poll plan does not name (a locally derived trace, say).
   const cadenceOf = (item: Series) =>
@@ -260,27 +242,40 @@ export function TimeChart({
     const value = item.values[index]
     return value != null && Number.isFinite(value) && timing.elapsedS[index] != null && Number.isFinite(timing.elapsedS[index]) && timing.timesIso[index] != null ? value : null
   }
-  const observationLabel = (item: Series, index: number) => {
-    const timing = timingOf(item)
-    const at = timing.timesIso[index]
-    if (valueFor(item, index) == null || at == null) return item.values[index] == null ? 'Unavailable' : 'Response time unavailable'
-    const basis = timing.basis[index]
-    return `${basis === 'reply_completion' ? 'Reply completed' : basis === 'row_recorded' ? 'Row recorded' : 'Legacy row time'} ${formatDateTimeMillis(at)}`
-  }
-
   const drawn = series.filter((s) => s.values.some((v) => v != null))
   const firstRow = elapsedS[0]
   const lastRow = elapsedS[elapsedS.length - 1]
   if (drawn.length === 0 || firstRow == null || lastRow == null) return null
-  const observedTimes = drawn.flatMap((item) => timingOf(item).elapsedS.filter((at, index): at is number => at != null && valueFor(item, index) != null))
-  const tFirst = windowBounds?.startS ?? Math.min(firstRow, ...observedTimes)
-  const tLast = windowBounds?.endS ?? Math.max(lastRow, ...observedTimes)
-
-  const all = drawn.flatMap((item) => item.values.map((_, index) => valueFor(item, index))).filter((v): v is number => v != null)
-  if (all.length === 0) return <EmptyState title={`${title}: response times unavailable`} description="Values with missing or invalid reply timing are not shown at the row timestamp." />
-  const rawMin = Math.min(...all)
+  // Reply times from different signals can interleave. Sort the measured
+  // observations once, then binary search instead of scanning on every move.
+  const readings: { time: number; index: number }[] = []
+  let rawMin = Infinity
+  let max = -Infinity
+  const summaries = drawn.map((signal) => {
+    const timing = timingOf(signal)
+    let low = Infinity
+    let high = -Infinity
+    let last = 0
+    let lastAt: number | null = null
+    for (const [index, time] of timing.elapsedS.entries()) {
+      const value = valueFor(signal, index)
+      if (time == null || value == null) continue
+      readings.push({ time, index })
+      low = Math.min(low, value)
+      high = Math.max(high, value)
+      last = value
+      lastAt = time
+    }
+    if (lastAt == null) return null
+    rawMin = Math.min(rawMin, low)
+    max = Math.max(max, high)
+    return { min: low, max: high, last, lastAt }
+  })
+  if (!readings.length) return { unavailable: true } as const
+  readings.sort((a, b) => a.time - b.time)
+  const tFirst = windowBounds?.startS ?? Math.min(firstRow, readings[0]!.time)
+  const tLast = windowBounds?.endS ?? Math.max(lastRow, readings[readings.length - 1]!.time)
   let min = rawMin
-  let max = Math.max(...all)
   if (min === max) {
     min -= 1
     max += 1
@@ -301,7 +296,7 @@ export function TimeChart({
   // Not every metric arrives every cycle. Connect only across the explicit logger-plan
   // cadence plus its fixed tolerance: sparse traces cannot teach the UI that a long outage
   // was normal. Anything left isolated is drawn as a measured dot.
-  const segments = (item: Series): { lines: string[]; dots: [number, number][] } => {
+  const segments = (item: Series) => {
     const timing = timingOf(item)
     const lines: string[] = []
     const dots: [number, number][] = []
@@ -309,21 +304,73 @@ export function TimeChart({
       if (indices.length > 1) lines.push(indices.map((index) => `${x(timing.elapsedS[index]!).toFixed(1)},${y(item.values[index]!).toFixed(1)}`).join(' '))
       else if (indices[0] != null) dots.push([x(timing.elapsedS[indices[0]]!), y(item.values[indices[0]]!)])
     }
-    return { lines, dots }
+    // Separate moves keep outages open. A zero-length stroke with round
+    // caps is a single dot, so even sampled windows retain every extreme.
+    if (dots.length + lines.length > 64) {
+      return {
+        linePath: lines.map((points) => `M${points}`).join(''),
+        dotPath: dots.map(([cx, cy]) => `M${cx.toFixed(1)},${cy.toFixed(1)}h0`).join(''),
+        lines: [], dots: [],
+      }
+    }
+    return { lines, dots, linePath: '', dotPath: '' }
   }
 
-  const stats = (item: Series) => {
-    const present = item.values
-      .map((_, index) => ({ value: valueFor(item, index), index }))
-      .filter((item): item is { value: number; index: number } => item.value != null)
-    const last = present[present.length - 1]
-    if (!last) return null
-    return {
-      min: Math.min(...present.map((item) => item.value)),
-      max: Math.max(...present.map((item) => item.value)),
-      last: last?.value ?? 0,
-      lastAt: timingOf(item).elapsedS[last.index] ?? null,
+  const nearest = (time: number) => {
+    let lo = 0
+    let hi = readings.length
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1
+      if (readings[mid]!.time < time) lo = mid + 1
+      else hi = mid
     }
+    const left = readings[lo - 1]
+    const right = readings[lo]
+    if (!left) return right!.index
+    if (!right || time - left.time <= right.time - time) return left.index
+    return right.index
+  }
+  const traces = drawn.map((item, index) => ({ item, summary: summaries[index], ...segments(item) }))
+  return { unavailable: false, traces, drawn, x, y, min, max, tFirst, tLast, domain,
+    gridValues, tickTimes, nearest, cadenceOf, timingOf, valueFor } as const
+}
+
+/**
+ * Full-resolution windows show nulls and cadence gaps as breaks. A sampled window uses
+ * separate points because omitted readings cannot establish continuity. Pointer moves
+ * (mouse or the head unit's touchscreen) pin the nearest sample and show its values;
+ * `touch-action: pan-y` keeps vertical page scrolling alive while a finger scrubs.
+ */
+export function TimeChart({
+  title,
+  unit,
+  elapsedS,
+  timesIso,
+  series,
+  cadences,
+  downsampled,
+  signalTimings,
+  windowBounds,
+}: ChartProps) {
+  const selectionId = useId()
+  const svgRef = useRef<SVGSVGElement>(null)
+  const [hover, setHover] = useState<number | null>(null)
+  const [tableOpen, setTableOpen] = useState(false)
+  const [tablePage, setTablePage] = useState(1)
+
+  const geometry = useMemo(() => chartGeometry({
+    elapsedS, timesIso, series, cadences, downsampled, signalTimings, windowBounds,
+  }), [elapsedS, timesIso, series, cadences, downsampled, signalTimings, windowBounds])
+  if (!geometry) return null
+  if (geometry.unavailable) return <EmptyState title={`${title}: response times unavailable`} description="Values with missing or invalid reply timing are not shown at the row timestamp." />
+  const { traces, drawn, x, y, min, max, tFirst, tLast, domain,
+    gridValues, tickTimes, nearest, cadenceOf, timingOf, valueFor } = geometry
+  const observationLabel = (item: Series, index: number) => {
+    const timing = timingOf(item)
+    const at = timing.timesIso[index]
+    if (valueFor(item, index) == null || at == null) return item.values[index] == null ? 'Unavailable' : 'Response time unavailable'
+    const basis = timing.basis[index]
+    return `${basis === 'reply_completion' ? 'Reply completed' : basis === 'row_recorded' ? 'Row recorded' : 'Legacy row time'} ${formatDateTimeMillis(at)}`
   }
 
   const onPointerMove = (event: ReactPointerEvent<SVGSVGElement>) => {
@@ -334,14 +381,7 @@ export function TimeChart({
     const t = tFirst + (((event.clientX - rect.left) / rect.width) * CHART_W - PAD_L) * (domain / (CHART_W - PAD_L - PAD_R))
     // A valid reply can be saved after a selected window ends. Select the nearest
     // actual plotted reply, rather than searching the row timestamps outside that window.
-    let nearest = Infinity
-    let index = 0
-    for (const signal of drawn) for (const [candidate, at] of timingOf(signal).elapsedS.entries()) {
-      if (at == null || valueFor(signal, candidate) == null) continue
-      const delta = Math.abs(at - t)
-      if (delta < nearest) { nearest = delta; index = candidate }
-    }
-    setHover(index)
+    setHover(nearest(t))
   }
 
   const hoverT = hover == null ? null : drawn.map((signal) => valueFor(signal, hover) == null ? null : timingOf(signal).elapsedS[hover]).find((at) => at != null) ?? null
@@ -381,8 +421,7 @@ export function TimeChart({
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <h2 className="section-title">{title}</h2>
         <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-content-muted">
-          {drawn.map((s) => {
-            const summary = stats(s)
+          {traces.map(({ item: s, summary }) => {
             if (!summary) return <span key={s.label}>{s.label}: response times unavailable</span>
             const { min: lo, max: hi, last, lastAt } = summary
             const stale =
@@ -447,10 +486,11 @@ export function TimeChart({
             {formatElapsed(t)}
           </text>
         ))}
-        {drawn.map((s) => {
-          const { lines, dots } = segments(s)
+        {traces.map(({ item: s, lines, dots, linePath, dotPath }) => {
           return (
             <g key={s.label} className={s.colorClass}>
+              {linePath && <path d={linePath} fill="none" stroke="currentColor" strokeWidth={1.75} strokeLinejoin="round" strokeLinecap="round" />}
+              {dotPath && <path d={dotPath} fill="none" stroke="currentColor" strokeWidth={5} strokeLinecap="round" />}
               {lines.map((points, i) => (
                 <polyline
                   key={i}
@@ -580,6 +620,131 @@ function BandBars({ title, bands }: { title: string; bands: { label: string; sec
 const metric = (samples: OBDSeriesSample[], pick: (s: OBDSeriesSample) => number | null) =>
   samples.map(pick)
 
+function chartSeries(samples: OBDSeriesSample[]): { title: string; unit: string; series: Series[] }[] {
+  // Instantaneous L/100 km is meaningless while (nearly) stopped — the divisor is the
+  // speed — so the trace only claims the moving parts of the drive.
+  const movingConsumption = samples.map((s) =>
+    s.vehicleSpeedKmh != null && s.vehicleSpeedKmh >= 5 ? s.estimatedFuelConsumptionL100km : null,
+  )
+
+  return [
+    { title: 'Speed', unit: 'km/h', series: [
+      {
+        label: 'Vehicle speed',
+        colorClass: 'text-accent',
+        values: metric(samples, (s) => s.vehicleSpeedKmh),
+        signal: 'vehicle_speed',
+      },
+    ] },
+    { title: 'Engine RPM', unit: 'rpm', series: [
+      {
+        label: 'RPM',
+        colorClass: 'text-accent',
+        values: metric(samples, (s) => s.engineRpm),
+        signal: 'engine_rpm',
+      },
+    ] },
+    { title: 'Temperatures', unit: '°C', series: [
+      {
+        label: 'Coolant',
+        colorClass: 'text-state-error',
+        values: metric(samples, (s) => s.coolantTemperatureC),
+        signal: 'coolant_temperature',
+      },
+      {
+        label: 'Intake air',
+        colorClass: 'text-accent',
+        values: metric(samples, (s) => s.intakeAirTemperatureC),
+        signal: 'intake_air_temperature',
+      },
+    ] },
+    { title: 'Adapter voltage', unit: 'V', series: [
+      {
+        label: 'Voltage',
+        colorClass: 'text-state-ok',
+        values: metric(samples, (s) => s.adapterVoltageV),
+        signal: 'adapter_voltage',
+      },
+    ] },
+    { title: 'Load and throttle', unit: '%', series: [
+      {
+        label: 'Engine load',
+        colorClass: 'text-accent',
+        values: metric(samples, (s) => s.engineLoadPct),
+        signal: 'engine_load',
+      },
+      {
+        label: 'Throttle',
+        colorClass: 'text-state-warn',
+        values: metric(samples, (s) => s.throttlePositionPct),
+        signal: 'throttle_position',
+      },
+    ] },
+    { title: 'Fuel trims', unit: '%', series: [
+      {
+        label: 'Short term',
+        colorClass: 'text-accent',
+        values: metric(samples, (s) => s.shortTermFuelTrimPct),
+        signal: 'short_term_fuel_trim_bank_1',
+      },
+      {
+        label: 'Long term',
+        colorClass: 'text-state-warn',
+        values: metric(samples, (s) => s.longTermFuelTrimPct),
+        signal: 'long_term_fuel_trim_bank_1',
+      },
+    ] },
+    { title: 'Fuel rate', unit: 'L/h', series: [
+      {
+        label: 'Estimated fuel rate',
+        colorClass: 'text-accent',
+        values: metric(samples, (s) => s.estimatedFuelRateLH),
+        signal: 'estimated_fuel_rate',
+        provenance: 'derived',
+      },
+    ] },
+    { title: 'Consumption while moving', unit: 'L/100 km', series: [
+      {
+        label: 'Est. consumption (5+ km/h)',
+        colorClass: 'text-accent',
+        values: movingConsumption,
+        signal: 'estimated_fuel_consumption',
+        provenance: 'derived',
+      },
+    ] },
+    { title: 'Oxygen sensors', unit: 'V', series: [
+      {
+        label: 'Sensor 1',
+        colorClass: 'text-accent',
+        values: metric(samples, (s) => s.oxygenSensor1VoltageV),
+        signal: 'oxygen_sensor_1_voltage',
+      },
+      {
+        label: 'Sensor 2',
+        colorClass: 'text-state-warn',
+        values: metric(samples, (s) => s.oxygenSensor2VoltageV),
+        signal: 'oxygen_sensor_2_voltage',
+      },
+    ] },
+    { title: 'Mass air flow and timing', unit: 'g/s · °', series: [
+      {
+        label: 'MAF',
+        colorClass: 'text-accent',
+        values: metric(samples, (s) => s.massAirFlowGS),
+        signal: 'mass_air_flow',
+        unit: 'g/s',
+      },
+      {
+        label: 'Timing advance',
+        colorClass: 'text-state-warn',
+        values: metric(samples, (s) => s.timingAdvanceDeg),
+        signal: 'timing_advance',
+        unit: '°',
+      },
+    ] },
+  ]
+}
+
 export default function ObdDriveDetail() {
   const { driveId } = useParams()
   const [params, setParams] = useSearchParams()
@@ -587,10 +752,28 @@ export default function ObdDriveDetail() {
   const end = params.get('end') || undefined
   const diagnosticPage = listPage(params.get('diagnostic_page'))
   const query = useQuery({
-    queryKey: ['obd-drive', driveId, start, end, diagnosticPage],
-    queryFn: () => api.obd.driveSeries(driveId ?? '', { start, end, maxPoints: 2000, diagnosticPage, diagnosticPageSize: 100 }),
+    // The first diagnostic page is already in the series response. Keep it
+    // attached to the sampled window and fetch later pages independently.
+    queryKey: ['obd-drive', driveId, start, end],
+    queryFn: () => api.obd.driveSeries(driveId ?? '', { start, end, maxPoints: 2000, diagnosticPage: 1, diagnosticPageSize: 100 }),
     enabled: Boolean(driveId),
   })
+  const diagnosticKey = ['obd-diagnostics', driveId, start, end] as const
+  const diagnosticQuery = useQuery({
+    queryKey: [...diagnosticKey, diagnosticPage],
+    queryFn: () => api.obd.driveDiagnostics(driveId ?? '', { start, end, diagnosticPage, diagnosticPageSize: 100 }),
+    enabled: Boolean(driveId) && diagnosticPage > 1,
+    placeholderData: (previous, previousQuery) => {
+      if (diagnosticPage === 1) return undefined
+      if (previous && sameList(diagnosticKey, previousQuery?.queryKey)) return previous
+      if (!query.data) return undefined
+      const { diagnostics, diagnosticTotal, diagnosticPages } = query.data
+      return { diagnostics, diagnosticPage: 1, diagnosticTotal, diagnosticPages }
+    },
+  })
+  const pageData = diagnosticPage === 1 ? query.data : diagnosticQuery.data
+  const diagnostics = pageData?.diagnostics ?? []
+  const loadingPage = diagnosticPage > 1 && diagnosticQuery.isPlaceholderData ? diagnosticPage : undefined
   const appEvents = useInfiniteQuery({
     queryKey: ['obd-app-events', driveId],
     queryFn: ({ pageParam }) => api.obd.events({ driveId, page: pageParam, pageSize: 100 }),
@@ -602,6 +785,8 @@ export default function ObdDriveDetail() {
   const appEventItems = appEvents.data?.pages.flatMap((page) => page.items) ?? []
   const appEventTotal = appEvents.data?.pages[0]?.total ?? 0
 
+  const timesIso = useMemo(() => query.data?.samples.map((sample) => sample.t) ?? [], [query.data?.samples])
+  const plots = useMemo(() => chartSeries(query.data?.samples ?? []), [query.data?.samples])
   const elapsedS = useMemo(() => {
     const samples = query.data?.samples ?? []
     const first = samples[0]
@@ -636,16 +821,8 @@ export default function ObdDriveDetail() {
   if (query.isLoading) return <Spinner label="Loading drive…" className="py-24" />
   if (query.isError) return <div className="space-y-4"><ErrorState error={query.error} retry={() => query.refetch()} />{(start || end || diagnosticPage > 1) && <button className="btn" onClick={() => setParams({})}>Clear drive filters</button>}</div>
   if (!query.data) return null
-  const { drive, journey, samples, diagnostics, battery } = query.data
+  const { drive, journey, samples, battery } = query.data
   const downsampled = query.data.sampling?.downsampled === true
-  const timesIso = samples.map((s) => s.t)
-
-  // Instantaneous L/100 km is meaningless while (nearly) stopped — the divisor is the
-  // speed — so the trace only claims the moving parts of the drive.
-  const movingConsumption = samples.map((s) =>
-    s.vehicleSpeedKmh != null && s.vehicleSpeedKmh >= 5 ? s.estimatedFuelConsumptionL100km : null,
-  )
-
   return (
     <div className="space-y-4 pb-6">
       <PageHeader
@@ -759,7 +936,12 @@ export default function ObdDriveDetail() {
         )}
       </section>
 
-      <ObdFaultSummary data={query.data} filtered={Boolean(start || end)} />
+      <ObdFaultSummary
+        data={diagnosticPage === 1 ? query.data : {
+          ...query.data, diagnostics: [], diagnosticPage, ...pageData,
+        }}
+        filtered={Boolean(start || end)}
+      />
 
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-6">
         <StatTile label="Duration" value={formatDuration(drive.durationS)} />
@@ -952,266 +1134,90 @@ export default function ObdDriveDetail() {
         />
       ) : (
         <>
-          <div className="grid gap-4 xl:grid-cols-2">
-            <TimeChart
-              title="Speed"
-              unit="km/h"
-              elapsedS={elapsedS}
-              timesIso={timesIso}
-              cadences={cadences}
-              signalTimings={signalTimings}
-              windowBounds={windowBounds}
-              downsampled={downsampled}
-              series={[
-                {
-                  label: 'Vehicle speed',
-                  colorClass: 'text-accent',
-                  values: metric(samples, (s) => s.vehicleSpeedKmh),
-                  signal: 'vehicle_speed',
-                },
-              ]}
-            />
-            <TimeChart
-              title="Engine RPM"
-              unit="rpm"
-              elapsedS={elapsedS}
-              timesIso={timesIso}
-              cadences={cadences}
-              signalTimings={signalTimings}
-              windowBounds={windowBounds}
-              downsampled={downsampled}
-              series={[
-                {
-                  label: 'RPM',
-                  colorClass: 'text-accent',
-                  values: metric(samples, (s) => s.engineRpm),
-                  signal: 'engine_rpm',
-                },
-              ]}
-            />
-            <TimeChart
-              title="Temperatures"
-              unit="°C"
-              elapsedS={elapsedS}
-              timesIso={timesIso}
-              cadences={cadences}
-              signalTimings={signalTimings}
-              windowBounds={windowBounds}
-              downsampled={downsampled}
-              series={[
-                {
-                  label: 'Coolant',
-                  colorClass: 'text-state-error',
-                  values: metric(samples, (s) => s.coolantTemperatureC),
-                  signal: 'coolant_temperature',
-                },
-                {
-                  label: 'Intake air',
-                  colorClass: 'text-accent',
-                  values: metric(samples, (s) => s.intakeAirTemperatureC),
-                  signal: 'intake_air_temperature',
-                },
-              ]}
-            />
-            <TimeChart
-              title="Adapter voltage"
-              unit="V"
-              elapsedS={elapsedS}
-              timesIso={timesIso}
-              cadences={cadences}
-              signalTimings={signalTimings}
-              windowBounds={windowBounds}
-              downsampled={downsampled}
-              series={[
-                {
-                  label: 'Voltage',
-                  colorClass: 'text-state-ok',
-                  values: metric(samples, (s) => s.adapterVoltageV),
-                  signal: 'adapter_voltage',
-                },
-              ]}
-            />
-            <TimeChart
-              title="Load and throttle"
-              unit="%"
-              elapsedS={elapsedS}
-              timesIso={timesIso}
-              cadences={cadences}
-              signalTimings={signalTimings}
-              windowBounds={windowBounds}
-              downsampled={downsampled}
-              series={[
-                {
-                  label: 'Engine load',
-                  colorClass: 'text-accent',
-                  values: metric(samples, (s) => s.engineLoadPct),
-                  signal: 'engine_load',
-                },
-                {
-                  label: 'Throttle',
-                  colorClass: 'text-state-warn',
-                  values: metric(samples, (s) => s.throttlePositionPct),
-                  signal: 'throttle_position',
-                },
-              ]}
-            />
-            <TimeChart
-              title="Fuel trims"
-              unit="%"
-              elapsedS={elapsedS}
-              timesIso={timesIso}
-              cadences={cadences}
-              signalTimings={signalTimings}
-              windowBounds={windowBounds}
-              downsampled={downsampled}
-              series={[
-                {
-                  label: 'Short term',
-                  colorClass: 'text-accent',
-                  values: metric(samples, (s) => s.shortTermFuelTrimPct),
-                  signal: 'short_term_fuel_trim_bank_1',
-                },
-                {
-                  label: 'Long term',
-                  colorClass: 'text-state-warn',
-                  values: metric(samples, (s) => s.longTermFuelTrimPct),
-                  signal: 'long_term_fuel_trim_bank_1',
-                },
-              ]}
-            />
-            <TimeChart
-              title="Fuel rate"
-              unit="L/h"
-              elapsedS={elapsedS}
-              timesIso={timesIso}
-              cadences={cadences}
-              signalTimings={signalTimings}
-              windowBounds={windowBounds}
-              downsampled={downsampled}
-              series={[
-                {
-                  label: 'Estimated fuel rate',
-                  colorClass: 'text-accent',
-                  values: metric(samples, (s) => s.estimatedFuelRateLH),
-                  signal: 'estimated_fuel_rate',
-                  provenance: 'derived',
-                },
-              ]}
-            />
-            <TimeChart
-              title="Consumption while moving"
-              unit="L/100 km"
-              elapsedS={elapsedS}
-              timesIso={timesIso}
-              cadences={cadences}
-              signalTimings={signalTimings}
-              windowBounds={windowBounds}
-              downsampled={downsampled}
-              series={[
-                {
-                  label: 'Est. consumption (5+ km/h)',
-                  colorClass: 'text-accent',
-                  values: movingConsumption,
-                  signal: 'estimated_fuel_consumption',
-                  provenance: 'derived',
-                },
-              ]}
-            />
-            <TimeChart
-              title="Oxygen sensors"
-              unit="V"
-              elapsedS={elapsedS}
-              timesIso={timesIso}
-              cadences={cadences}
-              signalTimings={signalTimings}
-              windowBounds={windowBounds}
-              downsampled={downsampled}
-              series={[
-                {
-                  label: 'Sensor 1',
-                  colorClass: 'text-accent',
-                  values: metric(samples, (s) => s.oxygenSensor1VoltageV),
-                  signal: 'oxygen_sensor_1_voltage',
-                },
-                {
-                  label: 'Sensor 2',
-                  colorClass: 'text-state-warn',
-                  values: metric(samples, (s) => s.oxygenSensor2VoltageV),
-                  signal: 'oxygen_sensor_2_voltage',
-                },
-              ]}
-            />
-            <TimeChart
-              title="Mass air flow and timing"
-              unit="g/s · °"
-              elapsedS={elapsedS}
-              timesIso={timesIso}
-              cadences={cadences}
-              signalTimings={signalTimings}
-              windowBounds={windowBounds}
-              downsampled={downsampled}
-              series={[
-                {
-                  label: 'MAF',
-                  colorClass: 'text-accent',
-                  values: metric(samples, (s) => s.massAirFlowGS),
-                  signal: 'mass_air_flow',
-                  unit: 'g/s',
-                },
-                {
-                  label: 'Timing advance',
-                  colorClass: 'text-state-warn',
-                  values: metric(samples, (s) => s.timingAdvanceDeg),
-                  signal: 'timing_advance',
-                  unit: '°',
-                },
-              ]}
-            />
+          <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+            {plots.map((plot) => (
+              <TimeChart
+                key={`${driveId}-${start}-${end}-${plot.title}`}
+                {...plot}
+                elapsedS={elapsedS}
+                timesIso={timesIso}
+                cadences={cadences}
+                signalTimings={signalTimings}
+                windowBounds={windowBounds}
+                downsampled={downsampled}
+              />
+            ))}
           </div>
 
-          {!downsampled && !start && !end && <div className="grid gap-4 xl:grid-cols-2">
+          {!downsampled && !start && !end && <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
             <BandBars title="Time at speed" bands={derived.speedBands} />
             <BandBars title="Time at RPM" bands={derived.rpmBands} />
           </div>}
         </>
       )}
 
-      {(diagnostics.length > 0 || (query.data.diagnosticTotal ?? 0) > 0) && (
-        <div className="card overflow-x-auto">
+      {diagnosticPage > 1 && diagnosticQuery.isPending && (
+        <Spinner label="Loading diagnostic events…" className="py-8" />
+      )}
+      {diagnosticPage > 1 && diagnosticQuery.isError && (
+        <section className="card space-y-3 p-4">
+          <h2 className="section-title">Diagnostic events</h2>
+          <ErrorState title="Could not load diagnostic events" error={diagnosticQuery.error} retry={() => diagnosticQuery.refetch()} />
+          <button className="btn" onClick={() => {
+            const next = new URLSearchParams(params)
+            next.delete('diagnostic_page')
+            setParams(next)
+          }}>First diagnostic page</button>
+        </section>
+      )}
+      {pageData && (diagnostics.length > 0 || (pageData.diagnosticTotal ?? 0) > 0) && (
+        <div className="card" aria-busy={loadingPage !== undefined}>
           <div className="border-b border-border p-3">
             <h2 className="section-title">Diagnostic events</h2>
           </div>
-          <table className="w-full min-w-[36rem] text-sm">
-            <thead className="border-b border-border text-left text-xs text-content-muted">
-              <tr>
-                <th className="p-2 font-medium">Observed</th>
-                <th className="p-2 font-medium">Kind</th>
-                <th className="p-2 font-medium">Detail</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-border">
-              {diagnostics.map((event, i) => (
-                <tr key={i} className="hover:bg-surface-sunken">
-                  <td className="tabular p-2 text-content-muted">
-                    {event.observedAt ? formatTime(event.observedAt) : '—'}
-                  </td>
-                  <td className="p-2">{event.kind.replace(/_/g, ' ')}</td>
-                  <td className="p-2 text-xs text-content-muted">
-                    {event.kind === 'poll_timing' ? (
-                      <ObdPollTiming payload={event.payload} />
-                    ) : event.kind === 'parser_failure' &&
-                      typeof event.payload.category === 'string' && event.payload.category.startsWith('downstream_o2_') &&
-                      typeof event.payload.message === 'string' ? (
-                      event.payload.message
-                    ) : (
-                      <code>{JSON.stringify(event.payload)}</code>
-                    )}
-                  </td>
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[36rem] text-sm">
+              <thead className="border-b border-border text-left text-xs text-content-muted">
+                <tr>
+                  <th className="p-2 font-medium">Observed</th>
+                  <th className="p-2 font-medium">Kind</th>
+                  <th className="p-2 font-medium">Detail</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
-          <Pagination page={query.data.diagnosticPage ?? diagnosticPage} pages={query.data.diagnosticPages ?? 1} total={query.data.diagnosticTotal ?? diagnostics.length} onChange={(page) => { const next = new URLSearchParams(params); next.set('diagnostic_page', String(page)); setParams(next) }} />
+              </thead>
+              <tbody className="divide-y divide-border">
+                {diagnostics.map((event, i) => (
+                  <tr key={`${pageData.diagnosticPage}-${i}`} className="hover:bg-surface-sunken">
+                    <td className="tabular p-2 text-content-muted">
+                      {event.observedAt ? formatTime(event.observedAt) : '—'}
+                    </td>
+                    <td className="p-2">{event.kind.replace(/_/g, ' ')}</td>
+                    <td className="p-2 text-xs text-content-muted">
+                      {event.kind === 'poll_timing' ? (
+                        <ObdPollTiming payload={event.payload} />
+                      ) : event.kind === 'parser_failure' &&
+                        typeof event.payload.category === 'string' && event.payload.category.startsWith('downstream_o2_') &&
+                        typeof event.payload.message === 'string' ? (
+                        event.payload.message
+                      ) : (
+                        <code className="[overflow-wrap:anywhere]">{JSON.stringify(event.payload)}</code>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <Pagination
+            page={pageData.diagnosticPage ?? diagnosticPage}
+            loadingPage={loadingPage}
+            pages={pageData.diagnosticPages ?? 1}
+            total={pageData.diagnosticTotal ?? diagnostics.length}
+            onChange={(page) => {
+              const next = new URLSearchParams(params)
+              next.set('diagnostic_page', String(page))
+              setParams(next)
+            }}
+          />
         </div>
       )}
 

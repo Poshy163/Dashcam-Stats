@@ -15,7 +15,7 @@ from sqlalchemy import and_, case, func, or_, select, tuple_, union_all, update
 from sqlalchemy.orm import aliased, load_only, selectinload
 
 from app.ai.normalise_au import normalise
-from app.api.deps import MAX_PAGE, PaginationDep, RowId, RowIdFilter, SessionDep
+from app.api.deps import MAX_PAGE, Pagination, PaginationDep, RowId, RowIdFilter, SessionDep
 from app.api.geometry import build_polyline_indices
 from app.api.schemas import (
     JobOut,
@@ -1202,9 +1202,9 @@ async def list_plates(
     min_confidence: float | None = None,
     sort: str = Query("last_seen_desc"),
 ):
-    stmt, count = _published_plates(q, flagged, min_confidence, sort)
+    stmt, count = _published_plates(q, flagged, min_confidence, sort, page=page)
     total = int(await session.scalar(count) or 0)
-    rows = (await session.execute(stmt.offset(page.offset).limit(page.page_size))).all()
+    rows = (await session.execute(stmt)).all() if page.offset < total else []
     return Paginated[PlateOut](
         items=await _plate_results(session, rows),
         total=total,
@@ -1214,7 +1214,14 @@ async def list_plates(
     )
 
 
-def _published_plates(q=None, flagged=None, min_confidence=None, sort="last_seen_desc"):
+def _published_plates(
+    q=None,
+    flagged=None,
+    min_confidence=None,
+    sort="last_seen_desc",
+    *,
+    page: Pagination | None = None,
+):
     filters = []
     if q:
         pattern = f"%{q.strip().upper().replace(' ', '')}%"
@@ -1224,18 +1231,27 @@ def _published_plates(q=None, flagged=None, min_confidence=None, sort="last_seen
 
     # Counting needs only the first matching observation. Narrow the aggregation
     # to matching identities before computing every visible sighting and date.
-    count = (
-        select(func.count())
-        .select_from(Plate)
-        .where(*filters, plate_has_visible_observation(min_confidence))
-    )
+    visible_ids = select(Plate.id).where(*filters, plate_has_visible_observation(min_confidence))
+    count = select(func.count()).select_from(visible_ids.subquery())
     grouped = _visible_plate_rollups()
-    if filters:
+    alpha_page = sort == "alpha" and page is not None
+    if alpha_page:
+        # Alphabetical order depends only on identity. Find the page before reading
+        # all sightings. The membership test already covers visibility and confidence.
+        selected = (
+            visible_ids.order_by(Plate.normalised_text.asc(), Plate.id.desc())
+            .offset(page.offset)
+            .limit(page.page_size)
+        )
+        grouped = grouped.where(PlateObservation.plate_id.in_(selected))
+    elif min_confidence is not None:
+        # One qualifying visible read admits the identity. Its lower-confidence
+        # sightings still contribute to its dates, counts and journey totals.
+        grouped = grouped.where(PlateObservation.plate_id.in_(visible_ids))
+    elif filters:
         grouped = grouped.where(PlateObservation.plate_id.in_(select(Plate.id).where(*filters)))
     rollups = grouped.subquery()
     stmt = select(Plate, rollups).join(rollups, rollups.c.plate_id == Plate.id)
-    if min_confidence is not None:
-        stmt = stmt.where(rollups.c.confidence >= min_confidence)
     order = {
         "last_seen_desc": rollups.c.last_seen.desc().nullslast(),
         "first_seen_desc": rollups.c.first_seen.desc().nullslast(),
@@ -1243,7 +1259,10 @@ def _published_plates(q=None, flagged=None, min_confidence=None, sort="last_seen
         "confidence_desc": rollups.c.confidence.desc(),
         "alpha": Plate.normalised_text.asc(),
     }.get(sort, rollups.c.last_seen.desc().nullslast())
-    return stmt.order_by(order, Plate.id.desc()), count
+    stmt = stmt.order_by(order, Plate.id.desc())
+    if page is not None and not alpha_page:
+        stmt = stmt.offset(page.offset).limit(page.page_size)
+    return stmt, count
 
 
 async def _plate_results(session, rows):
@@ -1613,18 +1632,23 @@ async def list_vehicles(
         ).scalar()
         or 0
     )
-    tracks = list(
-        (
-            await session.execute(
-                stmt.order_by(
-                    TrackedObject.first_seen_at.desc().nullslast(), TrackedObject.id.desc()
-                )
-                .offset(page.offset)
-                .limit(page.page_size)
+    # At deep offsets SQLite otherwise sorts and spills every preceding track's
+    # crops and box metadata. Keep that sort on index keys, fetching only the page.
+    order = (TrackedObject.first_seen_at.desc().nullslast(), TrackedObject.id.desc())
+    page_ids = (
+        stmt.with_only_columns(TrackedObject.id)
+        .order_by(*order)
+        .offset(page.offset)
+        .limit(page.page_size)
+    )
+    tracks = (
+        list(
+            await session.scalars(
+                select(TrackedObject).where(TrackedObject.id.in_(page_ids)).order_by(*order)
             )
         )
-        .scalars()
-        .all()
+        if page.offset < total
+        else []
     )
     plates = await _plates_for_tracks(session, [t.id for t in tracks])
     return Paginated[VehicleOut](

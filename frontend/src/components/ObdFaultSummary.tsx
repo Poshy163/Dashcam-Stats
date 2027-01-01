@@ -1,8 +1,10 @@
+import { useMemo } from 'react'
 import type { OBDDriveSeries } from '@/lib/api'
-import { obdDiagnosticState } from '@/lib/obdDiagnostics'
+import { obdDiagnosticState, sampleFaultEvidence } from '@/lib/obdDiagnostics'
 
 export default function ObdFaultSummary({ data, filtered = false }: { data: OBDDriveSeries; filtered?: boolean }) {
-  const state = obdDiagnosticState(data, filtered)
+  const evidence = useMemo(() => sampleFaultEvidence(data.samples), [data.samples])
+  const state = obdDiagnosticState(data, filtered, evidence)
   return (
     <section className="card p-4 sm:p-5" aria-label="Engine diagnostics">
       <h2 className="section-title">Engine diagnostics</h2>

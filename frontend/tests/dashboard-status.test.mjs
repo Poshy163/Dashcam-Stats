@@ -41,19 +41,20 @@ function text(node) {
   return node.children.map(text).join('')
 }
 
-async function mountDashboard(t, { processing = {}, storage = {}, runtime = hardware, features = [], ingest = {}, archive = {}, fail } = {}) {
+async function mountDashboard(t, { processing = {}, storage = {}, runtime = hardware, features = [], ingest = {}, archive = {}, overview = {}, fail, cached = false, activityPending = false } = {}) {
   const status = {
     totals: { recordings: 10, journeys: 2, footageBytes: 1000, durationS: 600, plates: 4 },
     processing: { completed: 10, pending: 0, processing: 0, failed: 0, invalid: 0, settling: 0, recordingsToday: 0, throughputPerHour: null, ...processing },
     storage: { usedBytes: 1000, limitBytes: 10000, cleanupEnabled: false, deletionEnabled: false, idleDeleteEnabled: false, parkedDeleteEnabled: false, ...storage },
     latestJourney: null, hardware, features,
   }
+  const result = { snapshot: status, asOf: '2026-12-11T04:00:00Z', workerAvailable: true, ...overview }
   const oldFetch = globalThis.fetch
   globalThis.fetch = async url => {
     const { pathname } = new URL(url, 'http://localhost')
     if (pathname === fail) return new Response(JSON.stringify({ detail: 'The test service is unavailable' }), { status: 503 })
     const data = {
-      '/api/status': status,
+      '/api/overview': result,
       '/api/ingest/status': { state: 'offline', unitOnline: false, lastError: null, backlogKnown: true, backlogFiles: 0, lastSuccessTs: null, ...ingest },
       '/api/system/hardware': runtime,
       '/api/jobs': { items: [], page: 1, pages: 0, total: 0 },
@@ -62,13 +63,14 @@ async function mountDashboard(t, { processing = {}, storage = {}, runtime = hard
     return new Response(JSON.stringify(data))
   }
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } })
+  if (cached) client.setQueryData(['status', 'overview'], result)
   let root
   t.after(async () => {
     if (root) await act(async () => root.unmount())
     client.clear()
     globalThis.fetch = oldFetch
   })
-  const value = activityIndicators(
+  const value = activityPending ? activityIndicators({}, {}) : activityIndicators(
     { data: { queued: status.processing.pending, running: status.processing.processing } },
     { data: { workerAvailable: true, backup: { state: 'offline', ...ingest }, archive: { enabled: true, mainWaiting: false, ...archive } } },
   )
@@ -176,6 +178,64 @@ test('live activity distinguishes processing, offline camera and Intel with CPU 
   assert.match(text(rows[0]), /Analysis2 active3 queued/)
   assert.match(text(rows[1]), /Camera backupOffline/)
   assert.match(text(rows[2]), /2 Intel encodesCPU retry cooling · 90°C/)
+})
+
+test('cold counts never hide live activity, capacity or a failed refresh', async t => {
+  const view = await mountDashboard(t, { overview: { snapshot: null, refreshing: true, volumeFreeBytes: 0, reserveBytes: 5e9 } })
+  assert.ok(view.panel)
+  const content = text(view.root.root)
+  assert.match(content, /0 B free · 5.0 GB backup reserve/)
+  assert.doesNotMatch(content, /Available recordings/)
+  const stale = await mountDashboard(t, { overview: { refreshFailed: true } })
+  assert.match(text(stale.root.root), /last successful counts/)
+  assert.match(text(stale.root.root), /Available recordings10/)
+})
+
+test('a failed overview request cannot advertise cached deletion controls or a stale worker', async t => {
+  const view = await mountDashboard(t, {
+    cached: true, fail: '/api/overview', runtime: cpuFallback,
+    overview: { workerAvailable: false }, processing: { processing: 2, pending: 3 },
+    storage: { usedBytes: 99999, limitBytes: 100, volumeFreeBytes: 0, volumeTotalBytes: 200000,
+      reserveBytes: 5000, cleanupEnabled: true, idleDeleteEnabled: true },
+  })
+  const content = text(view.root.root)
+  assert.match(content, /Available recordings10/)
+  assert.match(content, /overview request failed/)
+  assert.match(content, /Current cleanup and deletion settings are unavailable/)
+  assert.doesNotMatch(content, /Report only|Automatic cleanup schedule|Reporting threshold|above the reporting threshold/)
+  assert.doesNotMatch(content, /Worker offline|Check the footage mount|Only 0 B free|Meanwhile/)
+  assert.equal(view.progress, undefined)
+})
+
+test('a count refresh failure preserves live space and policy but hides stale running progress', async t => {
+  const view = await mountDashboard(t, {
+    overview: { refreshFailed: true }, processing: { processing: 2, pending: 3 },
+    storage: { cleanupEnabled: true, deletionEnabled: true, volumeFreeBytes: 0, volumeTotalBytes: 100, reserveBytes: 10 },
+  })
+  const content = text(view.root.root)
+  assert.match(content, /Automatic cleanup schedule: Enabled/)
+  assert.match(content, /Size \/ age policy deletion: Enabled/)
+  assert.match(view.summary, /Only 0 B free/)
+  assert.equal(view.progress, undefined)
+})
+
+test('the overview detects a missing worker before counts or activity arrive and keeps backup independent', async t => {
+  const cold = await mountDashboard(t, {
+    activityPending: true, overview: { snapshot: null, refreshing: true, workerAvailable: false },
+  })
+  const rows = cold.panel.findAllByType('a').map(text)
+  assert.match(rows[0], /Worker offline/)
+  assert.match(rows[1], /Checking/)
+  assert.match(rows[2], /Worker offline/)
+  const loaded = await mountDashboard(t, {
+    overview: { workerAvailable: false }, processing: { processing: 1 }, runtime: cpuFallback,
+    archive: { running: 2, encoder: 'hevc_vaapi' },
+  })
+  const content = text(loaded.root.root)
+  assert.match(content, /Worker offline/)
+  assert.match(content, /Camera backupOffline/)
+  assert.doesNotMatch(content, /1 active|Intel encodes|Meanwhile/)
+  assert.equal(loaded.progress, undefined)
 })
 
 test('the reporting threshold is separate from volume usage', async t => {

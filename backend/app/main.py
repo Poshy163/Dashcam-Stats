@@ -215,6 +215,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await task
+            await system.stop_overview()
             await get_poller().stop()
             await maintenance.shutdown()
             # Leaving the stack stops analysis (`all`) or the worker and the map warm-up

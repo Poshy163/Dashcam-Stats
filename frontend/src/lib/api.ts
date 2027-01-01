@@ -986,6 +986,15 @@ export interface RecordingFilters extends Query {
 
 export const api = {
   status: () => request<Status>('/status'),
+  overview: () => request<{
+    snapshot: Status | null
+    asOf: string | null
+    refreshing: boolean
+    refreshFailed: boolean
+    volumeFreeBytes: number | null
+    reserveBytes: number
+    workerAvailable: boolean
+  }>('/overview'),
   activity: () => request<LiveActivity>('/activity'),
   health: () => fetch('/health').then((r) => r.json()),
 
@@ -1134,6 +1143,10 @@ export const api = {
       request<OBDIgnitionCoverage>(`/obd/drives/${encodeURIComponent(driveId)}/ignition-coverage`),
     driveSeries: (driveId: string, query?: { start?: string; end?: string; signals?: string; maxPoints?: number; diagnosticPage?: number; diagnosticPageSize?: number }) =>
       request<OBDDriveSeries>(`/obd/drives/${encodeURIComponent(driveId)}/series`, { query }),
+    driveDiagnostics: (driveId: string, query: { start?: string; end?: string; diagnosticPage: number; diagnosticPageSize: number }) =>
+      request<Pick<OBDDriveSeries, 'diagnostics' | 'diagnosticPage' | 'diagnosticPages' | 'diagnosticTotal'>>(
+        `/obd/drives/${encodeURIComponent(driveId)}/diagnostics`, { query },
+      ),
     driveForJourney: (journeyId: number) =>
       request<{ drive: OBDDriveSummary | null; overlapS: number | null; matchedDistanceKm?: number }>(
         `/obd/drives/for-journey/${journeyId}`,
@@ -1208,7 +1221,12 @@ export const api = {
   system: {
     hardware: () => request<Status['hardware']>('/system/hardware'),
     info: () => request<Record<string, unknown>>('/system/info'),
-    database: () => request<Record<string, unknown>>('/system/database'),
+    database: () => request<Record<string, unknown> & {
+      localBackups?: { status: 'external' | 'unavailable' } | {
+        status: 'available'; count: number; totalBytes: number
+        latestModifiedAt: string | null; latestBytes: number | null
+      }
+    }>('/system/database'),
     backupUrl: () => '/api/system/database/backup',
     restore: (file: File) =>
       request<{ validated: boolean; restartRequired: boolean; message: string }>('/system/database/restore', {

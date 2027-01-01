@@ -15,12 +15,21 @@ the stamp is what is wrong. This compares the two over each drive and says so.
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from typing import NamedTuple
 
-from sqlalchemy import select
+from sqlalchemy import and_, column, func, select, values
 
 from app.core.logging import get_logger
 from app.core.settings_service import get_settings_service
-from app.db.models import OBDDrive, OBDSample, Recording, StageState, TelemetryPoint
+from app.db.models import (
+    Int64,
+    OBDDrive,
+    OBDSample,
+    Recording,
+    StageState,
+    TelemetryPoint,
+    UtcDateTime,
+)
 
 log = get_logger(__name__)
 
@@ -78,6 +87,33 @@ def _status(
     return "ok"
 
 
+async def _engine_seconds(session, drive_ids: list[int]) -> dict[int, float]:
+    """Stream one ordered batch, never carrying moving time across a drive boundary."""
+    seconds = dict.fromkeys(drive_ids, 0.0)
+    previous: tuple[int, datetime, float | None] | None = None
+    samples = await session.stream(
+        select(OBDSample.drive_db_id, OBDSample.captured_at, OBDSample.vehicle_speed_kmh)
+        .where(OBDSample.drive_db_id.in_(drive_ids))
+        .order_by(OBDSample.drive_db_id, OBDSample.captured_at, OBDSample.id)
+        .execution_options(yield_per=1024)
+    )
+    try:
+        async for drive_id, at, speed in samples:
+            if (
+                previous is not None
+                and previous[0] == drive_id
+                and speed is not None
+                and previous[2] is not None
+                and speed >= OBD_MOVING_KMH
+                and previous[2] >= OBD_MOVING_KMH
+            ):
+                seconds[drive_id] += min((at - previous[1]).total_seconds(), MAX_SAMPLE_GAP_S)
+            previous = (drive_id, at, speed)
+    finally:
+        await samples.close()
+    return seconds
+
+
 async def camera_gps_check(session, drive: OBDDrive) -> dict:
     """Compare the engine's moving time with the camera stamp's speeds over one drive.
 
@@ -104,27 +140,7 @@ async def camera_gps_check(session, drive: OBDDrive) -> dict:
         return result
     window_s = (end - start).total_seconds()
 
-    obd_moving_s = 0.0
-    previous: tuple[datetime, float | None] | None = None
-    samples = await session.stream(
-        select(OBDSample.captured_at, OBDSample.vehicle_speed_kmh)
-        .where(OBDSample.drive_db_id == drive.id)
-        .order_by(OBDSample.captured_at)
-        .execution_options(yield_per=1024)
-    )
-    try:
-        async for at, speed in samples:
-            if (
-                previous is not None
-                and speed is not None
-                and previous[1] is not None
-                and speed >= OBD_MOVING_KMH
-                and previous[1] >= OBD_MOVING_KMH
-            ):
-                obd_moving_s += min((at - previous[0]).total_seconds(), MAX_SAMPLE_GAP_S)
-            previous = (at, speed)
-    finally:
-        await samples.close()
+    obd_moving_s = (await _engine_seconds(session, [drive.id]))[drive.id]
 
     clips = (
         await session.execute(
@@ -180,8 +196,91 @@ async def camera_gps_check(session, drive: OBDDrive) -> dict:
 
 #: How far back the scheduled check and the recent summary look.
 RECENT = timedelta(days=7)
-#: Drives already given a final verdict this process, so a scan does not recompute them.
-_settled: dict[str, str] = {}
+# Four bind parameters per drive. Stay within even SQLite's old 999-variable limit.
+_BATCH = 128
+_CACHE_LIMIT = 512
+
+
+class _Drive(NamedTuple):
+    id: int
+    drive_id: str
+    started_at: datetime
+    distance_km: float | None
+    start: datetime
+    end: datetime
+    bundle_id: int
+    created_at: datetime
+    summary_generated_at: datetime | None
+    sample_count: int
+    stored_samples: int
+    moving_samples: int
+    last_sample_id: int | None
+
+
+class _Stamp(NamedTuple):
+    readings: int = 0
+    moving: int = 0
+    pending: bool = False
+    newest_recording: int | None = None
+    processed_at: datetime | None = None
+
+
+# Only the latest week's most recent settled drives. Keep small immutable summaries,
+# never sessions, mapped objects, raw positions, manifests or sample arrays.
+_settled: dict[str, tuple[_Drive, _Stamp, str]] = {}
+
+
+async def _stamps(session, drives: list[_Drive]) -> dict[int, _Stamp]:
+    """One row per drive, even for overlapping windows or two simultaneous cameras.
+
+    Use actual counts on each scan. A repair may change speeds or reject positions
+    without changing the recording's revision. The detailed endpoint alone needs
+    individual positions or percentile speeds.
+    """
+    windows = (
+        values(
+            column("drive", Int64),
+            column("lead", UtcDateTime),
+            column("begin_at", UtcDateTime),
+            column("end_at", UtcDateTime),
+        )
+        .data([(d.id, d.start - CLIP_LEAD, d.start, d.end) for d in drives])
+        .cte("windows")
+    )
+    # Keep the fix check in the aggregates. On SQLite, putting it in the join
+    # can scan the entire drive's time range again for every matching clip.
+    fix = TelemetryPoint.has_fix.is_(True)
+    pending = Recording.telemetry_state.in_((StageState.PENDING, StageState.RUNNING))
+    rows = await session.execute(
+        select(
+            windows.c.drive,
+            func.count(TelemetryPoint.speed_kmh).filter(fix),
+            func.count().filter(fix, TelemetryPoint.speed_kmh >= OVERLAY_MOVING_KMH),
+            func.count().filter(pending) > 0,
+            func.max(Recording.id),
+            func.max(Recording.processed_at),
+        )
+        .select_from(windows)
+        .join(
+            Recording,
+            and_(
+                Recording.started_at.between(windows.c.lead, windows.c.end_at),
+                Recording.ignored.is_(False),
+            ),
+        )
+        # A pending clip has no points yet. Keep it in the group even then.
+        .outerjoin(
+            TelemetryPoint,
+            and_(
+                TelemetryPoint.recording_id == Recording.id,
+                TelemetryPoint.captured_at.between(windows.c.begin_at, windows.c.end_at),
+            ),
+        )
+        .group_by(windows.c.drive)
+    )
+    return {drive_id: _Stamp(*counts) for drive_id, *counts in rows}
+
+
 #: Drives already warned about, kept in settings so a restart does not warn again. Every
 #: restart used to re-log the whole week's frozen drives; two deploys in one night logged the
 #: same eight warnings three times.
@@ -207,34 +306,69 @@ async def _remember_warned(drive_ids: set[str]) -> None:
 async def recent_frozen_drives(session, *, now: datetime | None = None) -> list[dict]:
     """Every drive of the last week whose stamp the engine contradicts, newest first.
 
-    Verdicts other than ``pending`` are final for a finished drive and are kept for the life
-    of the process; ``pending`` is asked again on the next call. A newly frozen drive is
-    logged as a warning once, ever: the warned set survives restarts and only ever holds the
-    week's drives.
+    Compare each finished drive with its own matching footage. A pending stamp
+    always gets another check. Warnings survive restarts, independently of caching.
     """
     cutoff = (now or datetime.now(UTC)) - RECENT
-    drives = (
-        (
-            await session.execute(
-                select(OBDDrive)
-                .where(OBDDrive.finished_at.is_not(None), OBDDrive.started_at >= cutoff)
-                .order_by(OBDDrive.started_at.desc())
-            )
+    # OBD bundles are immutable, but a drive can be re-imported or its effective
+    # window adjusted. Include the bundle and sample evidence, not just its public ID.
+    rows = await session.execute(
+        select(
+            OBDDrive.id,
+            OBDDrive.drive_id,
+            OBDDrive.started_at,
+            OBDDrive.distance_km,
+            func.coalesce(OBDDrive.first_sample_at, OBDDrive.started_at),
+            func.coalesce(OBDDrive.last_sample_at, OBDDrive.finished_at),
+            OBDDrive.bundle_id,
+            OBDDrive.created_at,
+            OBDDrive.summary_generated_at,
+            OBDDrive.sample_count,
+            func.count(OBDSample.id),
+            func.count().filter(OBDSample.vehicle_speed_kmh >= OBD_MOVING_KMH),
+            func.max(OBDSample.id),
         )
-        .scalars()
-        .all()
+        .outerjoin(OBDSample, OBDSample.drive_db_id == OBDDrive.id)
+        .where(OBDDrive.finished_at.is_not(None), OBDDrive.started_at >= cutoff)
+        .group_by(OBDDrive.id)
+        .order_by(OBDDrive.started_at.desc(), OBDDrive.id.desc())
     )
+    drives = [_Drive(*row) for row in rows]
     frozen = []
     warned = _warned()
     newly_warned = False
-    for drive in drives:
-        verdict = _settled.get(drive.drive_id)
-        check = None
-        if verdict is None:
-            check = await camera_gps_check(session, drive)
-            verdict = str(check["status"])
-            if verdict != "pending":
-                _settled[drive.drive_id] = verdict
+    settled = {}
+    for offset in range(0, len(drives), _BATCH):
+        batch = [d for d in drives[offset : offset + _BATCH] if d.end > d.start]
+        if not batch:
+            continue
+        stamps = await _stamps(session, batch)
+        cached = {}
+        for drive in batch:
+            stamp = stamps.setdefault(drive.id, _Stamp())
+            entry = _settled.get(drive.drive_id)
+            if entry and entry[:2] == (drive, stamp):
+                cached[drive.id] = entry[2]
+        # Neither a pending stamp nor a stamp with insufficient readings can
+        # trigger an alert. Both are checked from the live groups next time.
+        missing = [
+            d.id
+            for d in batch
+            if d.id not in cached
+            and not stamps[d.id].pending
+            and stamps[d.id].readings >= MIN_OVERLAY_READINGS
+        ]
+        seconds = await _engine_seconds(session, missing) if missing else {}
+        for drive in batch:
+            stamp = stamps[drive.id]
+            verdict = cached.get(drive.id)
+            if verdict is None:
+                if drive.id not in seconds:
+                    continue
+                moving_s = seconds[drive.id]
+                moving_share = min(1.0, moving_s / (drive.end - drive.start).total_seconds())
+                overlay_share = stamp.moving / stamp.readings
+                verdict = _status(moving_s, moving_share, stamp.readings, overlay_share, 0)
                 if verdict == "frozen" and drive.drive_id not in warned:
                     warned.add(drive.drive_id)
                     newly_warned = True
@@ -243,17 +377,21 @@ async def recent_frozen_drives(session, *, now: datetime | None = None) -> list[
                         "was moving",
                         drive_id=drive.drive_id,
                         started_at=drive.started_at.isoformat(),
-                        obd_moving_s=check["obd_moving_s"],
-                        overlay_moving_share=check["overlay_moving_share"],
+                        obd_moving_s=round(moving_s, 1),
+                        overlay_moving_share=round(overlay_share, 3),
                     )
-        if verdict == "frozen":
-            frozen.append(
-                {
-                    "drive_id": drive.drive_id,
-                    "started_at": drive.started_at.isoformat(),
-                    "distance_km": drive.distance_km,
-                }
-            )
+            if len(settled) < _CACHE_LIMIT:
+                settled[drive.drive_id] = (drive, stamp, verdict)
+            if verdict == "frozen":
+                frozen.append(
+                    {
+                        "drive_id": drive.drive_id,
+                        "started_at": drive.started_at.isoformat(),
+                        "distance_km": drive.distance_km,
+                    }
+                )
+    _settled.clear()
+    _settled.update(settled)
     if newly_warned:
         # Only the week's drives: older ones can never be listed, so never warned again.
         await _remember_warned(warned & {drive.drive_id for drive in drives})

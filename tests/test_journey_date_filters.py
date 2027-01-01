@@ -187,3 +187,27 @@ async def test_date_filter_preserves_manual_history_visibility_and_pagination(
     response = await client.get("/api/journeys", params=params)
     assert response.status_code == 200, response.text
     assert [item["id"] for item in response.json()["items"]] == [manual.id, retained.id, parked.id]
+
+
+async def test_tied_journey_sort_is_stable_across_pages_and_new_inserts(client, db_session):
+    start = datetime(2026, 8, 8, tzinfo=UTC)
+    ids = []
+    for n in range(5):
+        journey, _ = await _journey(db_session, f"tie-{n}", start)
+        ids.insert(0, journey.id)
+    await db_session.commit()
+
+    async def page_ids(sort, page):
+        response = await client.get(
+            "/api/journeys", params={"sort": sort, "page_size": 2, "page": page}
+        )
+        assert response.status_code == 200, response.text
+        return [item["id"] for item in response.json()["items"]]
+
+    for sort in ("started_desc", "started_asc", "duration_desc", "distance_desc"):
+        assert [id_ for page in (1, 2, 3) for id_ in await page_ids(sort, page)] == ids
+    # Offset pagination follows the current snapshot. A new tied drive sorts first.
+    new, _ = await _journey(db_session, "inserted", start)
+    await db_session.commit()
+    assert await page_ids("started_desc", 1) == [new.id, ids[0]]
+    assert await page_ids("started_desc", 3) == ids[-2:]

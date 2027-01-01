@@ -1,9 +1,11 @@
+import { useContext } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Link } from 'react-router-dom'
 
 import Spinner from '@/components/Spinner'
 import { ActivityPanel } from '@/components/Activity'
 import { EmptyState, ErrorState, JobStateBadge, PageHeader, ProgressBar, StatTile } from '@/components/ui'
+import { ActivityContext } from '@/lib/activity'
 import { api } from '@/lib/api'
 import type { IngestStatus } from '@/lib/api'
 import { hardwareSummary } from '@/lib/hardware'
@@ -21,9 +23,9 @@ import {
 
 export default function Dashboard() {
   const status = useQuery({
-    queryKey: ['status'],
-    queryFn: api.status,
-    refetchInterval: 10_000,
+    queryKey: ['status', 'overview'],
+    queryFn: api.overview,
+    refetchInterval: query => query.state.data?.refreshing && !query.state.error ? 1_000 : 10_000,
   })
   const ingest = useQuery({
     queryKey: ['ingest-status'],
@@ -54,15 +56,46 @@ export default function Dashboard() {
     refetchInterval: 10_000,
   })
 
-  if (status.isLoading) return <Spinner label="Loading your dashboard…" className="py-24" />
-  if (status.isError) return <ErrorState error={status.error} retry={() => status.refetch()} />
-  if (!status.data) return null
+  const live = status.data
+  const activity = useContext(ActivityContext)
+  // Overview can receive a fresh heartbeat result before the separate activity
+  // request completes. The web process handles camera backups independently.
+  const workerOffline = !status.isError && live?.workerAvailable === false
+  const activityPanel = workerOffline ? (
+    <ActivityContext.Provider value={activity.map(item => item.to === '/backup' ? item : {
+      ...item, tone: 'fault', value: 'Unavailable', detail: 'Worker offline',
+    })}>
+      <ActivityPanel />
+    </ActivityContext.Provider>
+  ) : <ActivityPanel />
+  if (!live?.snapshot) {
+    const free = live?.volumeFreeBytes
+    return (
+      <div className="space-y-6">
+        <PageHeader title="Overview" />
+        {activityPanel}
+        {live && !status.isError && (
+          <Link className="card block p-4" to="/settings?category=storage">
+            <h2 className="section-title">Footage storage</h2>
+            <p className={free != null && free <= live.reserveBytes ? 'text-state-warn' : 'text-content-muted'}>
+              {free == null ? 'Free space unavailable' : formatBytes(free, 2, 'si') + ' free'}
+              {' · '}{formatBytes(live.reserveBytes, 1, 'si')} backup reserve
+            </p>
+          </Link>
+        )}
+        {status.isError ? <ErrorState error={status.error} retry={() => status.refetch()} />
+          : live?.refreshFailed ? <p role="alert">Library counts unavailable. Retrying automatically.</p>
+          : <Spinner label="Counting the library…" className="py-12" />}
+      </div>
+    )
+  }
 
-  const { totals, processing, storage, latestJourney, hardware, features } = status.data
+  const { totals, processing, storage, latestJourney, hardware, features } = live.snapshot
   const { volumeFreeBytes: free, volumeTotalBytes: size } = storage
-  const volumeUsed = free != null && size && size > 0 ? Math.max(0, 1 - free / size) : null
-  const lowSpace = free != null && free <= storage.reserveBytes
-  const overCapacity = capacityExceeded(storage.usedBytes, storage.limitBytes)
+  const volumeUsed = !status.isError && free != null && size && size > 0 ? Math.max(0, 1 - free / size) : null
+  const lowSpace = !status.isError && free != null && free <= storage.reserveBytes
+  const overCapacity = !status.isError && capacityExceeded(storage.usedBytes, storage.limitBytes)
+  const showProgress = !status.isError && !live.refreshFailed && !workerOffline && activity[0]?.tone !== 'fault'
   // Every state the ring draws is in the total it is drawn against. "Unusable" was
   // rendered as a slice of a denominator that excluded it, so the percentages never
   // summed to the ring and the centre number disagreed with the Recordings tile above.
@@ -135,8 +168,18 @@ export default function Dashboard() {
         <DashcamStatusBanner status={ingest.data} receivedAt={ingest.dataUpdatedAt} requestFailed={ingest.isError} />
       )}
 
-      <ActivityPanel />
-      {attention && <SystemStatus active={processing.processing} waiting={processing.pending} attention={attention} />}
+      {activityPanel}
+      <p className="text-xs text-content-muted">
+        Library totals as of <time dateTime={live.asOf ?? undefined}>{formatDateTime(live.asOf)}</time>
+        {status.isError || live.refreshFailed
+          ? <span role="alert" className="text-state-warn"> · Refresh failed. Showing the last successful counts.</span>
+          : live.refreshing && ' · Updating…'}
+      </p>
+      {attention && <SystemStatus
+        active={showProgress ? processing.processing : 0}
+        waiting={showProgress ? processing.pending : 0}
+        attention={attention}
+      />}
 
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4 lg:gap-4">
         <StatTile label="Available recordings" value={totals.recordings.toLocaleString()} hint="Footage still present on disk" icon={<VideoIcon />} />
@@ -221,7 +264,9 @@ export default function Dashboard() {
             <span className="grid h-11 w-11 place-items-center rounded-xl border border-accent/30 bg-accent/10 text-accent shadow-sm"><StorageIcon /></span>
           </div>
           <div className="mt-5">
-            {volumeUsed == null ? (
+            {status.isError ? (
+              <p className="text-sm text-state-warn">The overview request failed. Current free space is unavailable.</p>
+            ) : volumeUsed == null ? (
               <p className="text-sm text-content-muted">Free space unavailable. Check the footage mount.</p>
             ) : (
               <>
@@ -235,13 +280,27 @@ export default function Dashboard() {
             )}
             <dl className="mt-4 space-y-1.5 border-t border-border pt-3 text-sm">
               <div className="flex justify-between gap-3"><dt>Footage files</dt><dd className="tabular">{formatBytes(storage.usedBytes, 1, 'iec')}</dd></div>
-              <div className="flex justify-between gap-3"><dt>{storage.deletionEnabled ? 'Retention limit' : 'Reporting threshold'}</dt><dd className="tabular">{storage.limitBytes > 0 ? formatBytes(storage.limitBytes, 1, 'iec') : 'Off'}</dd></div>
+              {!status.isError && <div className="flex justify-between gap-3">
+                <dt>{storage.deletionEnabled ? 'Retention limit' : 'Reporting threshold'}</dt>
+                <dd className="tabular">{storage.limitBytes > 0 ? formatBytes(storage.limitBytes, 1, 'iec') : 'Off'}</dd>
+              </div>}
             </dl>
             {overCapacity && <p className="mt-1 text-xs text-content-muted">{formatBytes(storage.usedBytes - storage.limitBytes, 1, 'iec')} above the {storage.deletionEnabled ? 'retention limit' : 'reporting threshold'}.</p>}
           </div>
           <div className="mt-6 rounded-lg border border-border bg-surface-sunken/70 p-3 text-xs font-mono leading-relaxed text-content-muted">
-            <dl className="space-y-1"><div>Automatic cleanup schedule: <strong>{policyState(storage.cleanupEnabled)}</strong></div><div>Size / age policy deletion: <strong>{storage.deletionEnabled ? 'Enabled' : 'Report only'}</strong></div><div>Static / empty clip deletion: <strong>{policyState(storage.idleDeleteEnabled)}</strong></div><div>Parked-session deletion: <strong>{policyState(storage.parkedDeleteEnabled)}</strong></div></dl>
-            <p className="mt-2">The static and parked rules operate independently of size-policy deletion. Every deletion still requires its safety checks.</p>
+            {status.isError ? (
+              <p>Current cleanup and deletion settings are unavailable.</p>
+            ) : (
+              <>
+                <dl className="space-y-1">
+                  <div>Automatic cleanup schedule: <strong>{policyState(storage.cleanupEnabled)}</strong></div>
+                  <div>Size / age policy deletion: <strong>{storage.deletionEnabled ? 'Enabled' : 'Report only'}</strong></div>
+                  <div>Static / empty clip deletion: <strong>{policyState(storage.idleDeleteEnabled)}</strong></div>
+                  <div>Parked-session deletion: <strong>{policyState(storage.parkedDeleteEnabled)}</strong></div>
+                </dl>
+                <p className="mt-2">The static and parked rules operate independently of size-policy deletion. Every deletion still requires its safety checks.</p>
+              </>
+            )}
           </div>
           <Link to="/settings?category=storage" className="mt-4 inline-flex items-center gap-1.5 font-mono text-xs font-bold text-accent hover:underline">
             Manage storage <ArrowIcon />

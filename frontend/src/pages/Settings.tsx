@@ -159,6 +159,7 @@ export default function Settings() {
     queryFn: api.system.database,
     enabled: active === 'advanced',
   })
+  const snapshots = database.isError ? undefined : database.data?.localBackups
   const systemInfo = useQuery({ queryKey: ['system-info'], queryFn: api.system.info, enabled: active === 'advanced' })
 
   if (query.isLoading) return <Spinner label="Loading settings…" className="py-24" />
@@ -492,35 +493,63 @@ export default function Settings() {
                   {JSON.stringify(database.data, null, 2)}
                 </pre>
               )}
-              <div className="border-t border-border pt-3">
-                <h3 className="text-sm font-semibold">Backup and recovery</h3>
-                <p className="hint mt-1">
-                  Backups are consistent while analysis is running. A validated restore is applied on the next container restart, and the current database is retained as a pre-restore backup.
-                </p>
-                {typeof database.data?.restoreMaxBytes === 'number' && <p className="hint">Maximum restore upload: {formatBytes(database.data.restoreMaxBytes)}.</p>}
-                <div className="mt-2 flex flex-wrap items-center gap-2">
-                  <a className="btn" href={api.system.backupUrl()}>Download database backup</a>
-                  <label className="btn cursor-pointer">
-                    Validate restore…
-                    <input
-                      className="sr-only"
-                      type="file"
-                      accept=".db,.sqlite,.sqlite3,application/vnd.sqlite3"
-                      disabled={restore.isPending}
-                      onChange={(event) => {
-                        const file = event.target.files?.[0]
-                        if (file && window.confirm('Validate and stage this database for restore on the next restart?')) {
-                          restore.mutate(file)
-                        }
-                        event.target.value = ''
-                      }}
-                    />
-                  </label>
+              <section aria-label="Backup and recovery" className="space-y-2 border-t border-border pt-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-sm font-semibold">Backup and recovery</h3>
+                  {snapshots?.status !== 'external' && (
+                    <button type="button" className="btn" disabled={database.isFetching} onClick={() => void database.refetch()}>
+                      {database.isFetching ? 'Checking…' : 'Refresh inventory'}
+                    </button>
+                  )}
                 </div>
-                {restore.isPending && <p className="hint mt-2">Validating backup…</p>}
-                {restore.data && <p className="mt-2 text-sm text-state-ok">{restore.data.message}</p>}
-                {restore.isError && <p className="mt-2 text-sm text-state-error">{restore.error.message}</p>}
-              </div>
+                {snapshots?.status === 'external' ? (
+                  <p className="hint">This deployment uses an external database. Check backups and restores with its database administrator.</p>
+                ) : (
+                  <>
+                    <div role="status" className="rounded-md bg-surface-sunken p-3 text-sm">
+                      {database.isLoading ? 'Checking local SQLite snapshots…'
+                        : snapshots?.status !== 'available' ? 'Local snapshot inventory unavailable.'
+                        : snapshots.count === 0 ? 'No local SQLite snapshots found in the current backup format.'
+                        : (
+                          <dl className="grid gap-3 sm:grid-cols-2">
+                            <div><dt className="label">Latest local snapshot · modified</dt>
+                              <dd>{formatDateTime(snapshots.latestModifiedAt)} · {formatBytes(snapshots.latestBytes, 2, 'iec')}</dd>
+                            </div>
+                            <div><dt className="label">Local SQLite snapshots</dt>
+                              <dd>{snapshots.count.toLocaleString()} · {formatBytes(snapshots.totalBytes, 2, 'iec')} total</dd>
+                            </div>
+                          </dl>
+                        )}
+                    </div>
+                    <p className="hint">Only snapshots published in the current backup format are counted. These database snapshots exclude footage and media. This inventory cannot confirm a successful restore, an off-host copy or how long backups are kept.</p>
+                    <p className="hint">Uploading a valid database schedules it to replace the current database on the next container restart. The current database is saved first.</p>
+                    {typeof database.data?.restoreMaxBytes === 'number' && <p className="hint">Maximum restore upload: {formatBytes(database.data.restoreMaxBytes, 2, 'iec')}.</p>}
+                    <div className="mt-2 flex flex-wrap items-center gap-2">
+                      <a className="btn" href={api.system.backupUrl()}>Download database backup</a>
+                      <label className="btn cursor-pointer focus-within:ring-2 focus-within:ring-accent">
+                        Stage restore for next restart…
+                        <input
+                          className="sr-only"
+                          type="file"
+                          accept=".db,.sqlite,.sqlite3,application/vnd.sqlite3"
+                          disabled={restore.isPending}
+                          onChange={(event) => {
+                            const file = event.target.files?.[0]
+                            if (file && window.confirm('Validate and stage this upload? If valid, it replaces any staged restore and will replace the live database on the next container restart.')) {
+                              restore.reset()
+                              restore.mutate(file)
+                            }
+                            event.target.value = ''
+                          }}
+                        />
+                      </label>
+                    </div>
+                    {restore.isPending && <p className="hint mt-2">Validating and staging the restore…</p>}
+                    {restore.data && <p className="mt-2 text-sm text-state-ok">{restore.data.message}</p>}
+                    {restore.isError && <p className="mt-2 text-sm text-state-error">{restore.error.message}</p>}
+                  </>
+                )}
+              </section>
             </section>
           )}
         </div>

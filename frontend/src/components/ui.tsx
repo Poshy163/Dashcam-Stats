@@ -224,11 +224,13 @@ export function ErrorState({ error, retry, title = 'Could not load this page' }:
 
 export function Pagination({
   page,
+  loadingPage,
   pages,
   total,
   onChange,
 }: {
   page: number
+  loadingPage?: number
   pages: number
   total: number
   onChange: (page: number) => void
@@ -236,17 +238,19 @@ export function Pagination({
   const last = Math.max(1, pages)
   const go = (next: number) => {
     const clamped = Math.min(last, Math.max(1, next))
-    if (clamped !== page) onChange(clamped)
+    if (loadingPage === undefined && clamped !== page) onChange(clamped)
   }
-  if (pages <= 1 && page <= 1) {
+  if (pages <= 1 && page <= 1 && loadingPage === undefined) {
     return <div className="tabular py-3 text-xs text-content-faint">{total} results</div>
   }
   return (
     <nav className="flex flex-wrap items-center justify-between gap-3 py-3" aria-label="Pagination">
-      <div className="tabular text-xs text-content-faint">
-        Page {page} of {last} · {total} results
+      <div className="tabular text-xs text-content-faint" aria-live="polite">
+        {loadingPage === undefined
+          ? `Page ${page} of ${last} · ${total} results`
+          : `Loading page ${loadingPage}… Showing page ${page}`}
       </div>
-      <div className="flex flex-wrap items-center gap-1.5">
+      <fieldset disabled={loadingPage !== undefined} className="flex min-w-0 flex-wrap items-center gap-1.5">
         <button className="btn" disabled={page <= 1} onClick={() => go(1)} aria-label="First page" title="First page">
           «
         </button>
@@ -260,7 +264,7 @@ export function Pagination({
         <button className="btn" disabled={page >= last} onClick={() => go(last)} aria-label="Last page" title="Last page">
           »
         </button>
-      </div>
+      </fieldset>
     </nav>
   )
 }
