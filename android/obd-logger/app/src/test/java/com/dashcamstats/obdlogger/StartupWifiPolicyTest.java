@@ -1,8 +1,10 @@
 package com.dashcamstats.obdlogger;
 
+import com.dashcamstats.obdlogger.WifiStartupGuard.ReconnectStage;
 import org.junit.Test;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 public class StartupWifiPolicyTest {
@@ -18,6 +20,94 @@ public class StartupWifiPolicyTest {
         assertTrue(policy.takeLateRetry(107_500));
         policy.acceptLeasePlan(1_000, 73_000, 110_000);
         assertFalse(policy.takeLateRetry(110_000));
+    }
+
+    @Test public void stalledChecksFollowTheWakeEvenWhenIapPreventedPlanning() {
+        StartupWifiPolicy policy = new StartupWifiPolicy();
+        policy.observe(false, 0);
+        long wake = 18_345;
+        policy.observe(true, wake);
+        StringBuilder probes = new StringBuilder();
+        for (long age = 250; age <= 250_000; age += 250) {
+            long now = wake + age;
+            policy.observe(true, now);
+            if (policy.takeReconnectWake(now) >= 0) probes.append(" early@").append(age);
+            if (policy.takeLeasePlan(now)) probes.append(" plan@").append(age);
+            // Reproduce 1 January. The planner saw iAP progress and returned no deadline.
+            assertFalse(policy.takeLateRetry(now));
+            if (policy.takeStalledCheck(now)) probes.append(" stalled@").append(age);
+        }
+        assertEquals(" early@35000 plan@70000 stalled@92000 stalled@150000 stalled@210000",
+                probes.toString());
+        assertEquals(235_000, StartupWifiPolicy.RECONNECT_WINDOW_MILLIS);
+    }
+
+    @Test public void fiveSecondToleranceNeverReplaysMissedSlotsOrConsumesTheWaitingDeadline() {
+        StartupWifiPolicy policy = new StartupWifiPolicy();
+        policy.observe(false, 0);
+        policy.observe(true, 1_000);
+        assertTrue(policy.takeLeasePlan(71_000));
+        assertTrue(policy.acceptLeasePlan(1_000, 72_000, 108_500));
+        assertFalse(policy.takeStalledCheck(92_999));
+        assertTrue(policy.takeStalledCheck(98_000));
+        assertFalse(policy.takeStalledCheck(98_000));
+        assertTrue(policy.takeLateRetry(108_500));
+        assertFalse(policy.takeStalledCheck(156_001));
+        assertFalse(policy.takeStalledCheck(210_999));
+        assertTrue(policy.takeStalledCheck(211_000));
+        assertFalse(policy.takeStalledCheck(211_250));
+    }
+
+    @Test public void stalledChecksRequireContinuousIgnitionAndResetOnlyOnANewEdge() {
+        StartupWifiPolicy policy = new StartupWifiPolicy();
+        policy.observe(true, 0);
+        assertFalse(policy.takeStalledCheck(92_000));
+        policy.observe(false, 100_000);
+        policy.observe(true, 101_000);
+        policy.observe(true, 106_001); // missed polls
+        assertFalse(policy.takeStalledCheck(193_000));
+        policy.observe(false, 200_000);
+        policy.observe(true, 201_000);
+        policy.observe(null, 202_000);
+        policy.observe(true, 203_000);
+        assertFalse(policy.takeStalledCheck(293_000));
+        policy.observe(false, 300_000);
+        policy.observe(true, 301_000);
+        assertTrue(policy.takeStalledCheck(393_000));
+        policy.observe(false, 394_000);
+        assertFalse(policy.takeStalledCheck(451_000));
+        policy.observe(true, 500_000);
+        assertTrue(policy.takeStalledCheck(592_000));
+    }
+
+    @Test public void stalledAndWaitingProbesShareTheTokenAndOriginalPhoneEvents() {
+        assertEquals("stalled", ReconnectStage.STALLED.mode);
+        assertEquals("waiting", ReconnectStage.LATE.mode);
+        for (ReconnectStage stage : new ReconnectStage[]{ReconnectStage.STALLED, ReconnectStage.LATE}) {
+            assertTrue(stage.needsTokenArgument());
+            assertEquals("zlink_phone_waiting_connect_requested", stage.phoneEvent("waiting_connect_requested"));
+            assertEquals("zlink_phone_waiting_cycle_requested", stage.phoneEvent("waiting_cycle_requested"));
+            assertEquals("requested", stage.reason("waiting_cycle_requested"));
+            assertNull(stage.phoneEvent("reconnect_requested"));
+        }
+        assertEquals("zlink_phone_reconnect_requested", ReconnectStage.EARLY.phoneEvent("reconnect_requested"));
+        assertNull(ReconnectStage.PLAN.phoneEvent("waiting_connect_requested"));
+        assertFalse(ReconnectStage.PLAN.needsTokenArgument());
+        assertFalse(ReconnectStage.EARLY.needsTokenArgument());
+    }
+
+    @Test public void reconnectEventsNeverEchoUnexpectedShellOutput() {
+        for (String reason : new String[]{"stalled", "activity", "peer_busy", "recent", "identity",
+                "handshake", "progress", "lease", "projection", "backup", "foreground"}) {
+            assertEquals(reason, ReconnectStage.STALLED.reason("skip_" + reason));
+        }
+        for (ReconnectStage stage : ReconnectStage.values()) {
+            for (String reply : new String[]{"", "skip_", "skip_phone 02:00:00:00:00:01",
+                    "waiting_cycle_requested\nextra", "late_due 1798801200", "skip_unknown_detail"}) {
+                assertEquals("unknown", stage.reason(reply));
+                assertNull(stage.phoneEvent(reply));
+            }
+        }
     }
 
     @Test public void ignoresOldPlannersAndAbandonedDeadlines() {

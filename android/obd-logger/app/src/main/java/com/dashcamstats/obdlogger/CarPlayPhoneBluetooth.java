@@ -191,10 +191,10 @@ public final class CarPlayPhoneBluetooth implements BluetoothProfile.ServiceList
 
     // Reuse the signed watcher's read-only predicate after profile proxy setup. A successful
     // callback must still refer to this wake, ZLink process, historical peer and waiting page.
-    private static boolean stillWaiting(String edge, String phone, String pid, String token) throws Exception {
+    private static boolean stillWaiting(String mode, String edge, String phone, String pid, String token) throws Exception {
         String command = "unzip -p \"$CLASSPATH\" assets/zlink_reconnect.sh | /system/bin/sh -s -- \"$@\"";
         java.lang.Process probe = new ProcessBuilder("/system/bin/sh", "-c", command, "verify",
-                edge, "waiting-verify", phone, pid, token).redirectError(new File("/dev/null")).start();
+                edge, mode + "-verify", phone, pid, token).redirectError(new File("/dev/null")).start();
         try (BufferedReader reply = new BufferedReader(new InputStreamReader(probe.getInputStream(),
                 java.nio.charset.StandardCharsets.US_ASCII))) {
             return probe.waitFor(15, TimeUnit.SECONDS) && probe.exitValue() == 0
@@ -221,7 +221,7 @@ public final class CarPlayPhoneBluetooth implements BluetoothProfile.ServiceList
     }
 
     private String run(Context context, String[] args) throws Exception {
-        boolean waiting = "waiting".equals(args[0]);
+        boolean waiting = "waiting".equals(args[0]) || "stalled".equals(args[0]);
         boolean retry = "retry".equals(args[0]);
         String address = args[1].toUpperCase(Locale.ROOT);
         String token = args.length > 2 ? args[args.length - 1] : null;
@@ -255,7 +255,7 @@ public final class CarPlayPhoneBluetooth implements BluetoothProfile.ServiceList
             if (waiting) {
                 Method isConnected = BluetoothDevice.class.getMethod("isConnected");
                 return actIfStillWaiting(() -> waitingPeer(context, adapter, phone, handle, isConnected),
-                        () -> stillWaiting(args[2], address, args[3], token),
+                        () -> stillWaiting(args[0], args[2], address, args[3], token),
                         () -> veto(context) == null && ReconnectWake.claim(token),
                         () -> restore(adapter, phone, connect),
                         () -> cycle(adapter, phone, handle, connect, disconnect));
@@ -312,6 +312,7 @@ public final class CarPlayPhoneBluetooth implements BluetoothProfile.ServiceList
             case "check": return args.length == 2;
             case "retry": return args.length == 2 || (args.length == 3 && ReconnectWake.validToken(args[2]));
             case "waiting":
+            case "stalled":
                 return args.length == 5 && args[2].matches("[1-9][0-9]{0,10}")
                         && args[3].matches("[1-9][0-9]{0,9}") && ReconnectWake.validToken(args[4]);
             default: return false;

@@ -4,12 +4,15 @@ package com.dashcamstats.obdlogger;
 final class StartupWifiPolicy {
     static final long HOLD_MILLIS = 30_000;
     private static final long RECONNECT_CHECK_MILLIS = 35_000;
+    private static final long[] STALLED_CHECKS_MILLIS = {92_000, 150_000, 210_000};
+    static final long RECONNECT_WINDOW_MILLIS = 235_000;
     private Boolean previous;
     private long deadline;
     private long pendingWake = -1;
     private long wake = -1;
     private boolean planStarted;
     private long lateDue = -1;
+    private int nextStalled;
     private long lastObservation = -1;
 
     long observe(Boolean ignitionOn, long elapsedMillis) {
@@ -31,6 +34,7 @@ final class StartupWifiPolicy {
             deadline = elapsedMillis + HOLD_MILLIS;
             pendingWake = elapsedMillis;
             wake = elapsedMillis;
+            nextStalled = 0;
         }
         previous = ignitionOn;
         if (elapsedMillis >= deadline) deadline = 0;
@@ -54,11 +58,13 @@ final class StartupWifiPolicy {
         return now - wake <= 75_000;
     }
 
-    void acceptLeasePlan(long plannedWake, long now, long due) {
+    boolean acceptLeasePlan(long plannedWake, long now, long due) {
         if (wake >= 0 && plannedWake == wake && planStarted && lateDue == -1
                 && now - wake <= 100_000 && due >= wake + 90_000 && due <= wake + 200_000) {
             lateDue = due;
+            return true;
         }
+        return false;
     }
 
     boolean takeLateRetry(long now) {
@@ -66,5 +72,18 @@ final class StartupWifiPolicy {
         long due = lateDue;
         lateDue = -2;
         return now - due <= 5_000 && now - wake <= 200_000;
+    }
+
+    /** Check for a stalled handoff even if iAP activity ruled out a waiting-phone plan.
+     * Never catch up a missed slot. All probes share the same one-shot phone claim. */
+    boolean takeStalledCheck(long now) {
+        if (wake < 0) return false;
+        while (nextStalled < STALLED_CHECKS_MILLIS.length) {
+            long delay = now - wake - STALLED_CHECKS_MILLIS[nextStalled];
+            if (delay < 0) return false;
+            nextStalled++;
+            if (delay <= 5_000) return true;
+        }
+        return false;
     }
 }

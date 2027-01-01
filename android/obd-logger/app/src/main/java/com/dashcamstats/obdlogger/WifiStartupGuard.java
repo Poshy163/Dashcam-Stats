@@ -15,6 +15,9 @@ import java.lang.reflect.Proxy;
 import java.nio.channels.FileLock;
 import java.nio.file.Files;
 import java.nio.charset.StandardCharsets;
+import java.util.EnumMap;
+import java.util.Iterator;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -235,11 +238,64 @@ public final class WifiStartupGuard {
         }
     }
 
+    enum ReconnectStage {
+        EARLY("early", ""), PLAN("plan", "waiting-plan"),
+        LATE("late", "waiting"), STALLED("stalled", "stalled");
+
+        final String tag;
+        final String mode;
+
+        ReconnectStage(String tag, String mode) {
+            this.tag = tag;
+            this.mode = mode;
+        }
+
+        boolean needsTokenArgument() { return this == LATE || this == STALLED; }
+
+        // Only an expected reply for this stage produces a phone event. The parked
+        // collector reads these legacy tags, so keep them separate from probe status.
+        String phoneEvent(String reply) {
+            if (this == EARLY && "reconnect_requested".equals(reply)) {
+                return "zlink_phone_reconnect_requested";
+            }
+            if (needsTokenArgument()) {
+                if ("waiting_connect_requested".equals(reply)) return "zlink_phone_waiting_connect_requested";
+                if ("waiting_cycle_requested".equals(reply)) return "zlink_phone_waiting_cycle_requested";
+            }
+            return null;
+        }
+
+        String reason(String reply) {
+            if (phoneEvent(reply) != null) return "requested";
+            switch (reply) {
+                case "skip_handshake": return "handshake";
+                case "skip_progress": return "progress";
+                case "skip_lease": return "lease";
+                case "skip_stalled": return "stalled";
+                case "skip_recent": return "recent";
+                case "skip_activity": return "activity";
+                case "skip_peer_busy": return "peer_busy";
+                case "skip_peer": return "peer";
+                case "skip_projection": return "projection";
+                case "skip_foreground": return "foreground";
+                case "skip_bluetooth": return "bluetooth";
+                case "skip_backup": return "backup";
+                case "skip_ignition": return "ignition";
+                case "skip_decoder": case "skip_decoder_history": return "decoder";
+                case "skip_identity": case "skip_saved_peer": return "identity";
+                case "skip_disabled": case "skip_process": case "skip_gate": return "gate";
+                case "skip_phone": return "phone";
+                case "skip_clock": case "skip_stale": return "clock";
+                default: return "unknown";
+            }
+        }
+    }
+
     private static final class ReconnectChecks implements AutoCloseable {
         private long activeWake = -1;
         private long wakeWallMillis;
         private ReconnectWake owner;
-        private java.lang.Process plan;
+        private final Map<ReconnectStage, java.lang.Process> checks = new EnumMap<>(ReconnectStage.class);
         private static final String SCRIPT =
                 "unzip -p \"$CLASSPATH\" assets/zlink_reconnect.sh | /system/bin/sh -s -- \"$@\"";
 
@@ -248,30 +304,61 @@ public final class WifiStartupGuard {
                 try { owner.close(); } catch (IOException ignored) { }
                 owner = null;
             }
-            if (plan != null) {
-                // This process only reads control/lease evidence. Never kill the phone helper.
-                if (plan.isAlive()) plan.destroy();
-                try { plan.getInputStream().close(); } catch (IOException ignored) { }
-                plan = null;
+            for (Map.Entry<ReconnectStage, java.lang.Process> entry : checks.entrySet()) {
+                // Only the planner is read-only. Invalidate ownership above, but never
+                // kill a helper while it could be restoring a phone's Bluetooth link.
+                java.lang.Process child = entry.getValue();
+                if (entry.getKey() == ReconnectStage.PLAN && child.isAlive()) child.destroy();
+                try { child.getInputStream().close(); } catch (IOException ignored) { }
             }
+            checks.clear();
         }
 
-        private java.lang.Process start(String mode) throws IOException {
-            boolean planning = "waiting-plan".equals(mode);
-            String command = planning ? SCRIPT : "result=$(" + SCRIPT + "); case \"$result\" in "
-                    + "reconnect_requested) log -p e -t WifiStartupGuard zlink_phone_reconnect_requested;; "
-                    + "waiting_connect_requested|waiting_cycle_requested) log -p e -t WifiStartupGuard "
-                    + "\"zlink_phone_${result}\";; esac";
+        private void start(ReconnectStage stage) throws IOException {
+            if (owner.wasClaimed() || checks.containsKey(stage)) return;
             java.util.ArrayList<String> args = new java.util.ArrayList<>();
-            java.util.Collections.addAll(args, "/system/bin/sh", "-c", command, "zlink-reconnect",
+            java.util.Collections.addAll(args, "/system/bin/sh", "-c", SCRIPT, "zlink-reconnect",
                     Long.toString(wakeWallMillis / 1000));
-            if (!mode.isEmpty()) args.add(mode);
-            if ("waiting".equals(mode)) args.add(owner.token);
+            if (!stage.mode.isEmpty()) args.add(stage.mode);
+            if (stage.needsTokenArgument()) args.add(owner.token);
             ProcessBuilder builder = new ProcessBuilder(args);
             builder.environment().put("DASHCAM_RECONNECT_WAKE", owner.token);
             builder.redirectInput(new File("/dev/null")).redirectError(new File("/dev/null"));
-            if (!planning) builder.redirectOutput(new File("/dev/null"));
-            return builder.start();
+            checks.put(stage, builder.start());
+        }
+
+        private void collect(StartupWifiPolicy policy, long now) throws IOException {
+            if (checks.isEmpty()) return;
+            Iterator<Map.Entry<ReconnectStage, java.lang.Process>> pending = checks.entrySet().iterator();
+            while (pending.hasNext()) {
+                Map.Entry<ReconnectStage, java.lang.Process> entry = pending.next();
+                java.lang.Process child = entry.getValue();
+                if (child.isAlive()) continue;
+                ReconnectStage stage = entry.getKey();
+                pending.remove();
+                String reply = "";
+                try (java.io.InputStream input = child.getInputStream()) {
+                    // Every probe emits one short ASCII line. Reject partial or extra output.
+                    byte[] bytes = new byte[64];
+                    int length = input.read(bytes);
+                    if (child.exitValue() == 0 && length > 1 && length < bytes.length
+                            && bytes[length - 1] == '\n' && input.read() < 0) {
+                        reply = new String(bytes, 0, length - 1, StandardCharsets.US_ASCII);
+                    }
+                }
+                String reason;
+                if (stage == ReconnectStage.PLAN && reply.matches("late_due [1-9][0-9]{8,10}")) {
+                    long epoch = Long.parseLong(reply.substring(9));
+                    boolean scheduled = policy.acceptLeasePlan(activeWake, now,
+                            activeWake + epoch * 1000 - wakeWallMillis);
+                    reason = scheduled ? "ready" : "clock";
+                } else {
+                    String phoneEvent = stage.phoneEvent(reply);
+                    if (phoneEvent != null) event(phoneEvent);
+                    reason = stage.reason(reply);
+                }
+                event("zlink_check_" + stage.tag + "_" + reason);
+            }
         }
 
         void observe(StartupWifiPolicy policy, long now) {
@@ -286,28 +373,16 @@ public final class WifiStartupGuard {
                     }
                 }
                 if (owner == null) return;
-                if (now - wake > 200_000 || !RECONNECT_ENABLED.isFile()
+                if (now - wake > StartupWifiPolicy.RECONNECT_WINDOW_MILLIS || !RECONNECT_ENABLED.isFile()
                         || Math.abs(System.currentTimeMillis() - wakeWallMillis - (now - wake)) > 2_000) {
                     close();
                     return;
                 }
-                if (policy.takeReconnectWake(now) >= 0) start("");
-                if (policy.takeLeasePlan(now) && !owner.wasClaimed()) plan = start("waiting-plan");
-                if (plan != null && !plan.isAlive()) {
-                    try (java.io.InputStream input = plan.getInputStream()) {
-                        // A completed read-only process prints one small line with no peer identifiers.
-                        byte[] bytes = new byte[32];
-                        int length = input.read(bytes);
-                        if (plan.exitValue() == 0 && length > 0 && length < bytes.length && input.read() < 0) {
-                            String reply = new String(bytes, 0, length, StandardCharsets.US_ASCII);
-                            if (reply.matches("late_due [1-9][0-9]{8,10}\\n")) {
-                                long epoch = Long.parseLong(reply.substring(9).trim());
-                                policy.acceptLeasePlan(wake, now, wake + epoch * 1000 - wakeWallMillis);
-                            }
-                        }
-                    } finally { plan = null; }
-                }
-                if (policy.takeLateRetry(now) && !owner.wasClaimed()) start("waiting");
+                collect(policy, now);
+                if (policy.takeReconnectWake(now) >= 0) start(ReconnectStage.EARLY);
+                if (policy.takeLeasePlan(now)) start(ReconnectStage.PLAN);
+                if (policy.takeLateRetry(now)) start(ReconnectStage.LATE);
+                if (policy.takeStalledCheck(now)) start(ReconnectStage.STALLED);
             } catch (IOException | RuntimeException ignored) {
                 // A failed optional probe must never interrupt the Wi-Fi lease or try again.
                 close();

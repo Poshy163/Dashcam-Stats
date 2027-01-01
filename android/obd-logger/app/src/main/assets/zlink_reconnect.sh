@@ -22,6 +22,7 @@ clock_now() {
     case "$mode" in
         early) min_age=20; max_age=55 ;;
         waiting-plan) min_age=60; max_age=100 ;;
+        stalled|stalled-verify) min_age=90; max_age=235 ;;
         *) min_age=90; max_age=200 ;;
     esac
     [ "$age" -ge "$min_age" ] && [ "$age" -le "$max_age" ] || skip stale
@@ -149,11 +150,63 @@ waiting_for_phone() {
     '
 }
 
-# Return the first *safe* integer epoch after 90 seconds of a stable lease.
+# ZLink 6.1.02 announces the iAP service before it tries to open the socket.
+# Only a complete per-thread retry sequence and its final connect failure are
+# actionable. A new service attempt invalidates all earlier failures. Never
+# infer failure from the mere absence of projection, or interrupt a handoff.
+stalled_phone() {
+    { timeout 3 logcat -d -b main -v epoch "--pid=$pid" -s zj:E 2>/dev/null && echo __complete__; } |
+        awk -v edge="$edge" -v now="$now" -v pid="$pid" -v phone="$classic" -v lease="$((due - 20))" '
+        /^__complete__$/ { complete=1 }
+        $1 ~ /^[0-9]+\.[0-9][0-9][0-9]$/ && $2 == pid && $4 == "E" && $5 == "zj" && $6 == ":" && $1+0 >= edge-8 {
+            t=$1+0
+            if (t >= now+1) conflict=1
+            if (index($0,"SystemEventsBroadcastReceiver ACTION_POWER_ON")) {
+                if (t > edge+8 || anchor) conflict=1
+                anchor=1
+            }
+            if (index($0,"SystemEventsBroadcastReceiver ACTION_POWER_OFF") ||
+                    index($0,"bt socket closed") || index($0,"获取到图片数据")) conflict=1
+            if (index($0,"[zjBtService]device:")) {
+                # A new announcement cannot prove an earlier worker stopped.
+                if (pending || !anchor || t < edge || toupper($7) != "[ZJBTSERVICE]DEVICE:" phone ||
+                        tolower($8) != "uuid:00000000-deca-fade-deca-deafdecacafe") conflict=1
+                attempt=t
+                generation++
+                failed=0
+            }
+            if (!attempt) next
+            worker=generation ":" $3
+            if (index($0,"IPhone or auto connect rfcomm fail, retry count:")) {
+                if ($NF !~ /^[1-4]$/ || $NF+0 != retries[worker]+1 || t < attempt) conflict=1
+                if ($NF == 1) pending++
+                retries[worker]=$NF
+                errorAt[worker]=0
+            }
+            if (index($0,"java.io.IOException: read failed, socket might closed or timeout, read ret: -1")) {
+                errorAt[worker]=t
+            }
+            if (index($0,"at android.bluetooth.BluetoothSocket.connect(") && retries[worker]==4 &&
+                    errorAt[worker] && t >= errorAt[worker] && t-errorAt[worker]<=1) {
+                pending--
+                failed=t
+                retries[worker]=0
+                errorAt[worker]=0
+            }
+        }
+        END {
+            if (!complete || conflict || !anchor || !failed || pending || failed < lease || failed < attempt ||
+                    failed-attempt > 75 || now-failed > 90) exit 1
+            if (now-failed < 15) exit 2
+        }
+    '
+}
+
+# Return the first safe integer epoch after the required lease grace.
 # A renewal restarts the grace period. A second client's own address is unrelated;
 # handing the phone's address to another client makes its evidence ambiguous.
 waiting_lease_due() {
-    dump 3 network_stack | awk -v mac="$wifi_mac" -v edge="$edge" -v start="$start" -v stop="$stop" -v now="$now" '
+    dump 3 network_stack | awk -v mac="$wifi_mac" -v edge="$edge" -v start="$start" -v stop="$stop" -v now="$now" -v grace="$grace" '
         function daytime(stamp) { return substr(stamp,12,2)*3600 + substr(stamp,15,2)*60 + substr(stamp,18,2) }
         function field(record,prefix) {
             if (!index(record,prefix)) return ""
@@ -192,7 +245,7 @@ waiting_lease_due() {
             if (!complete || timed_out || conflict || !latest || (saved_ip in others) || interruption >= latest ||
                     substr(start,1,10) != substr(stop,1,10) || daytime(stop)-daytime(start) != now-edge ||
                     length(latest) < 21 || substr(latest,20,1) != "." || substr(latest,21) !~ /^[0-9]+$/) exit 1
-            due=edge+daytime(latest)-daytime(start)+90+(substr(latest,21)+0 > 0)
+            due=edge+daytime(latest)-daytime(start)+grace+(substr(latest,21)+0 > 0)
             printf "%.0f\n", due
         }
     '
@@ -201,8 +254,8 @@ waiting_lease_due() {
 case "${2-}" in
     '') [ "$#" = 1 ] || skip arguments; mode=early ;;
     waiting-plan) [ "$#" = 2 ] || skip arguments; mode=$2 ;;
-    waiting) [ "$#" = 3 ] && [ -n "$3" ] || skip arguments; mode=$2; token=$3 ;;
-    waiting-verify) [ "$#" = 5 ] && [ -n "$5" ] || skip arguments; mode=$2 ;;
+    waiting|stalled) [ "$#" = 3 ] && [ -n "$3" ] || skip arguments; mode=$2; token=$3 ;;
+    waiting-verify|stalled-verify) [ "$#" = 5 ] && [ -n "$5" ] || skip arguments; mode=$2 ;;
     *) skip arguments ;;
 esac
 edge=$1
@@ -221,7 +274,8 @@ printf '%s\n' "$wifi_mac" | awk -F: '
 ' || skip saved_peer
 
 if [ "$mode" != early ]; then
-    [ "$mode" != waiting-verify ] || [ "$pid" = "$4" ] || skip process
+    case "$mode" in *-verify) [ "$pid" = "$4" ] || skip process ;; esac
+    case "$mode" in stalled*) grace=20 ;; *) grace=90 ;; esac
     start=$(local_time "$edge") && stop=$(local_time "$now") || skip clock
     due=$(waiting_lease_due) && [ -n "$due" ] || skip lease
     if [ "$mode" = waiting-plan ]; then
@@ -238,7 +292,7 @@ if [ "$mode" != early ]; then
         }
         END { exit !(NR==1 && valid) }
     ' || skip identity
-    [ "$mode" != waiting-verify ] || [ "$classic" = "$3" ] || skip identity
+    case "$mode" in *-verify) [ "$classic" = "$3" ] || skip identity ;; esac
 else
     evidence=$(bluetooth_evidence)
     [ -n "$evidence" ] || skip handshake
@@ -260,7 +314,10 @@ media_stop=$(printf '%s' "${stop#*-}" | tr T ' ').999
 no_completed_session || skip decoder_history
 if [ "$mode" != early ]; then
     clock_now
-    waiting_for_phone || skip progress
+    case "$mode" in
+        stalled*) stalled_phone || { result=$?; [ "$result" != 2 ] || skip recent; skip stalled; } ;;
+        *) waiting_for_phone || skip progress ;;
+    esac
     [ "$(getprop persist.zlink.carplay.mac)" = "$wifi_mac" ] || skip saved_peer
 fi
 check_gates
@@ -268,8 +325,8 @@ check_gates
 no_active_session || skip decoder
 clock_now
 if [ "$mode" != early ]; then
-    if [ "$mode" = waiting-verify ]; then echo waiting_ready; exit 0; fi
-    set -- waiting "$classic" "$edge" "$pid" "$token"
+    case "$mode" in *-verify) echo waiting_ready; exit 0 ;; esac
+    set -- "$mode" "$classic" "$edge" "$pid" "$token"
 elif [ -n "${DASHCAM_RECONNECT_WAKE-}" ]; then
     set -- retry "$classic" "$DASHCAM_RECONNECT_WAKE"
 else
@@ -277,8 +334,14 @@ else
 fi
 # The helper owns the disconnect-to-reconnect window and its bounded waits.
 # Killing it from outside after the first operation could strand the phone.
-reply=$(app_process /system/bin com.dashcamstats.obdlogger.CarPlayPhoneBluetooth "$@" 2>/dev/null) || skip phone
+reply=$(app_process /system/bin com.dashcamstats.obdlogger.CarPlayPhoneBluetooth "$@" 2>/dev/null) || {
+    case "$reply" in
+        peer_unavailable|audio_or_profile_busy) skip peer_busy ;;
+        peer_changed|no_longer_waiting|wake_or_gate_changed) skip activity ;;
+        *) skip phone ;;
+    esac
+}
 case "$mode/$reply" in
-    early/reconnect_requested|waiting/waiting_connect_requested|waiting/waiting_cycle_requested) echo "$reply" ;;
+    early/reconnect_requested|waiting/waiting_connect_requested|waiting/waiting_cycle_requested|stalled/waiting_connect_requested|stalled/waiting_cycle_requested) echo "$reply" ;;
     *) skip phone ;;
 esac
