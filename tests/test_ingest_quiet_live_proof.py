@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from app import config
-from app.ingest import adb, radios
+from app.ingest import adb, maintenance, radios
 from app.ingest.status import get_status, reset_status_for_tests
 
 BOOT = "09255025-8fa6-4dd4-bede-607e8a2603bc"
@@ -32,7 +32,12 @@ def power(*, evidence=True, window=1200):
 
 
 @pytest.fixture
-def status(monkeypatch):
+def status(monkeypatch, tmp_path):
+    # Import maintenance before replacing get_config. A lazy first import would
+    # retain the status-only stub in later tests running on the same worker.
+    monkeypatch.setattr(
+        maintenance, "_controller", maintenance.MaintenanceController(tmp_path / "cancelled.json")
+    )
     reset_status_for_tests()
     status = get_status()
     status.try_begin()

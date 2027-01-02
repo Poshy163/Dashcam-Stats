@@ -75,3 +75,41 @@ test('shutdown and cross-ignition decoder summaries have different explanations'
   const cross = render({ videoSession: { ...mark, releaseScope: 'cross_ignition' } })
   assert.match(cross, /output cannot be assigned to one drive/)
 })
+
+test('a silent probe and vendor projection samples do not imply a working connection', () => {
+  const html = render({
+    watcherObserved: true,
+    recoveryChecks: [{ ...mark, stage: 'silent', reason: 'lease',
+      signals: ['saved_missing', 'minute_wait', 'discovery', 'iap_s=7', 'private-identifier'] }],
+    projectionSamples: [{ ...mark, active: true, checkpointS: 75, afterIgnitionS: 75 }],
+    missedCheckpointsS: [35],
+  })
+  assert.match(html, /CarPlay outcome unknown/)
+  assert.match(html, /Phone identity unverified/)
+  assert.match(html, /Extended connection check/)
+  assert.match(html, /Socket event about a minute/)
+  assert.match(html, /Bluetooth discovery active/)
+  assert.match(html, /Apple attempt at ~\+7 s/)
+  assert.match(html, /First on at \+75 s/)
+  assert.match(html, /Missed checks at 35 s/)
+  assert.match(html, /flag alone cannot confirm video/)
+  assert.doesNotMatch(html, /private-identifier|video confirmed/)
+})
+
+test('observing the app alone leaves the watcher and the phone outcome unconfirmed', () => {
+  const html = render({ projectionSamples: [{ ...mark, active: null }] })
+  assert.match(html, /Recovery watcher<\/dt><dd>Unconfirmed/)
+  assert.match(html, /Vendor projection flag<\/dt><dd>Unknown/)
+  assert.doesNotMatch(html, /Saved Wi-Fi address missing|Off when observed/)
+  assert.doesNotMatch(render({}), /Vendor projection flag|Phone identity unverified/)
+})
+
+test('socket timing alone does not diagnose a failed drive', () => {
+  const html = render({ socketWaits: [
+    { ...mark, event: 'error', durationS: 60.398 },
+    { ...mark, at: '2027-01-02T00:02:00Z', event: 'eof', durationS: 59.719 },
+  ] })
+  assert.match(html, /Socket error 60.398 s after the Apple attempt/)
+  assert.match(html, /Socket closed 59.719 s after the Apple attempt/)
+  assert.match(html, /CarPlay outcome unknown/)
+})

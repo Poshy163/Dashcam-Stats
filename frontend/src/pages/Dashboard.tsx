@@ -2,6 +2,7 @@ import { useContext } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Link } from 'react-router-dom'
 
+import { ReceiverHealth } from '@/components/ReceiverHealth'
 import Spinner from '@/components/Spinner'
 import { ActivityPanel } from '@/components/Activity'
 import { EmptyState, ErrorState, JobStateBadge, PageHeader, ProgressBar, StatTile } from '@/components/ui'
@@ -198,6 +199,8 @@ export default function Dashboard() {
           icon={<PlateIcon />}
         />
       </div>
+
+      <ReceiverHealth status={ingest.data} requestFailed={ingest.isError} />
 
       <div className="grid gap-4 xl:grid-cols-[minmax(0,1.65fr)_minmax(19rem,1fr)]">
         <section className="card cockpit-panel p-5 sm:p-6">

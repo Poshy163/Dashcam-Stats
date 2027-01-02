@@ -336,7 +336,47 @@ export interface IngestStatus {
   lastError: string | null
   lastStopReason?: IngestRunAccounting['stopReason']
   lastRadioRecoveryPending?: boolean
+  radioInventory?: ReceiverInventory
+  startupWatcher?: StartupWatcher
   obdInventoryClear?: boolean | null
+}
+
+export interface ReceiverInventory {
+  state: 'unknown' | 'unavailable' | 'partial' | 'available'
+  observedAt: string | null
+  stale: boolean
+  values: Partial<{
+    android: string
+    sdk: number
+    kernel: string
+    patch: string
+    vendorPatch: string
+    build: string
+    chip: string
+    driver: string
+    firmware: string
+    country: string
+    apCountry: string
+    bluetooth: 'ON' | 'OFF'
+    hci: string
+    revision: number
+    manufacturer: number
+    lmp: string
+    subversion: number
+    btCrashes: number
+    halCrashes: number
+    apCrashes: number
+    supplicantCrashes: number
+    wificondCrashes: number
+  }>
+}
+
+export interface StartupWatcher {
+  state: 'verified' | 'stale' | 'mismatch' | 'unverified' | 'disabled' | 'unavailable' | 'pending' | 'blocked' | 'degraded'
+  versionCode: number | null
+  watcherVersionCode: number | null
+  ageSeconds: number | null
+  checkedAt: string | null
 }
 
 export interface IngestRadioDeviceState {
@@ -797,7 +837,15 @@ export interface OBDCarPlayOutcome {
     releaseAfterStopS: number
   }) | null
   helper: (CarPlayMilestone & { action: 'early_retry' | 'waiting_connect' | 'waiting_cycle' }) | null
-  recoveryChecks: (CarPlayMilestone & { stage: 'early' | 'plan' | 'late' | 'stalled'; reason: string })[]
+  recoveryChecks: (CarPlayMilestone & {
+    stage: 'early' | 'plan' | 'late' | 'stalled' | 'silent'
+    reason: string
+    signals?: string[]
+  })[]
+  socketWaits?: (CarPlayMilestone & { event: 'error' | 'eof'; durationS: number })[]
+  watcherObserved?: true | null
+  projectionSamples?: (CarPlayMilestone & { active: boolean | null; checkpointS: number | null })[]
+  missedCheckpointsS?: number[]
   retryDue: (CarPlayMilestone & { outsideWindow: boolean }) | null
 }
 

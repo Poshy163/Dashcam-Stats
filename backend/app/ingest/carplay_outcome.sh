@@ -10,8 +10,60 @@ valid_peer() {
     } END {if(!ok || NR!=1)exit 1}'
 }
 root=/data/local/tmp/dashcam_wifi_startup
+# Read the previous file first so a boot or wake spanning rotation keeps its anchor.
+# Never transport a whole log line. Reconstruct only numeric and closed-vocabulary fields.
+read_journal() {
+    for file in "$@"; do
+        [ -f "$file" ] && [ ! -L "$file" ] || continue
+        tail -c 32768 "$file" 2>/dev/null
+        printf '\n'
+    done
+}
+if [ ! -L "$root" ]; then
+    read_journal "$root/zlink.previous.log" "$root/zlink.log" |
+    awk '
+        NF==6 && length($0)<=384 && length($1)==13 && $1~/^[0-9]+$/ &&
+          $2~/^wake_ms=[0-9]+$/ && length($2)==21 && $3~/^age_ms=[0-9]+$/ && length($3)<=13 &&
+          $4~/^stage=(watch|early|plan|late|stalled|silent)$/ &&
+          $5~/^reason=(on|ready|requested|handshake|progress|lease|stalled|recent|activity|peer_busy|peer|projection|foreground|bluetooth|backup|ignition|decoder|identity|gate|phone|clock|unknown)$/ &&
+          $6~/^evidence=/ && length($6)<=201 {
+            list=substr($6,10)
+            if (list!="-") {
+                n=split(list,tokens,","); valid=n>0 && n<=24
+                for(i=1;i<=n;i++) {
+                    token=tokens[i]
+                    if (token~/^(iap|lease|closed|due)_s=(0|[1-9][0-9]?[0-9]?)$/) {
+                        split(token,offset,"=")
+                        if (offset[2]+0<=240) continue
+                    }
+                    if (token!~/^(saved_missing|saved_invalid|saved_conflict|saved_present|enrolled|iap|iap_active|closed|no_lease|lease|progress|decoder|projection|recent|ambiguous|renewed|expired|watchdog|long_wait|no_iap|timeout|clock|no_video|no_progress|no_anchor|disabled|foreground|unknown|no_identity|backup|phone|activity|off|idle|busy|minute_wait|discovery|discovery_unknown|link_changing|defer_cycle|rfcomm|handoff_wait)$/) valid=0
+                }
+                if (!valid) next
+            }
+            print "watch", $1, substr($2,9), substr($3,8), substr($4,7), substr($5,8), list
+        }
+    ' | tail -n 192
+fi
+app=/sdcard/Android/data/com.dashcamstats.obdlogger/files/obd
+if [ ! -L "$app" ]; then
+    read_journal "$app/carplay-projection.previous.log" "$app/carplay-projection.log" |
+    awk '
+        NF==9 && length($0)<=240 && length($1)==21 && $1~/^wall_ms=[0-9]+$/ &&
+          $2~/^elapsed_ms=[0-9]+$/ && length($2)<=24 &&
+          $3~/^boot=(-1|[0-9]+)$/ && length($3)<=15 &&
+          $4~/^event=(SERVICE_START|ACC|FLAG|CHECKPOINT)$/ &&
+          $5~/^acc=(1|0|unknown)$/ && $6~/^projection_flag=(1|0|unknown)$/ &&
+          $7~/^age_ms=(-|[0-9]+)$/ && length($7)<=20 &&
+          $8~/^checkpoint_s=(-|35|75|110|150|210)$/ &&
+          $9~/^missed_s=(-|(35|75|110|150|210)(,(35|75|110|150|210))*)$/ && length($9)<=29 {
+            print "projection", substr($1,9), substr($2,12), substr($3,6), substr($4,7),
+                  substr($5,5), substr($6,17), substr($7,8), substr($8,14), substr($9,10)
+        }
+    ' | tail -n 256
+fi
 classic=
 if [ ! -L "$root" ] && [ -f "$root/carplay_peer" ] && [ ! -L "$root/carplay_peer" ] &&
+    awk 'END { exit !(NR==1 && NF==2 && $0==$1 " " $2) }' "$root/carplay_peer" &&
     IFS=' ' read -r enrolled enrolled_classic extra < "$root/carplay_peer" &&
     [ -z "$extra" ] && [ "$wifi" = "$enrolled" ] && valid_peer "$wifi" && valid_peer "$enrolled_classic"; then
     classic=$enrolled_classic
@@ -26,7 +78,9 @@ if [ ! -L "$root" ] && [ -f "$root/carplay_peer" ] && [ ! -L "$root/carplay_peer
         /DUMP TIMEOUT/ {partial=1}
         /^__read_ok__$/ && !partial {print "network_complete"}' | tail -n 257
 else
-    echo network_complete
+    # An unverified binding provides no per-phone network evidence. Leave
+    # the collector eligible for its second parked read.
+    echo identity_unavailable
 fi
 { dumpsys -t 3 media.metrics 2>/dev/null && echo __read_ok__; } |
     awk '/^[[:space:]]*[0-9]+: \{codec, \([^)]*\), \(com\.zjinnova\.zlink, / {
@@ -55,13 +109,26 @@ case "$pid" in ''|*[!0-9]*) pid=0;; esac
             if(index($7,"[zjBtService]device:")==1) {
                 saved=(toupper($7)=="[ZJBTSERVICE]DEVICE:" classic &&
                     $8=="uuid:00000000-deca-fade-deca-deafdecacafe")
-                closed=0; announced=$1+0
+                closed=0; socket_seen=0; announced=$1+0
                 if(saved) print "iap", $1
                 else if ($8=="uuid:00000000-deca-fade-deca-deafdecacafe") print "other_iap", $1
-            } else if(saved && $1+0>=announced && $1+0-announced<=15) {
-                if(index($0,"bt socket closed, read return: -1")) closed=1
-                else if(closed && index($0,"updateStates:CP")) {
-                    print "phone_handoff", $1; saved=0
+            } else if(index($0,"SystemEventsBroadcastReceiver ACTION_POWER_")) {
+                saved=0
+            } else if(saved && $1+0>=announced && $1+0-announced<=65.001) {
+                # This catches a first socket event between scheduled watcher probes.
+                # Never infer a failed drive or initiate recovery from the interval.
+                eof=index($0,"bt socket closed, read return: -1")
+                err=index($0,"java.io.IOException: read failed, socket might closed or timeout, read ret: -1")
+                if(!socket_seen && (eof || err)) {
+                    socket_seen=1
+                    ms=int((($1+0)-announced)*1000+0.5)
+                    if(ms>=55000 && ms<=65000) print (eof?"minute_eof":"minute_error"), $1, ms
+                }
+                if($1+0-announced<=15) {
+                    if(eof) closed=1
+                    else if(closed && index($0,"updateStates:CP")) {
+                        print "phone_handoff", $1; saved=0
+                    }
                 }
             }
         }
@@ -92,4 +159,5 @@ if [ ! -L "$root" ]; then
             print substr($2,7), stamp
     }' | tail -n 128
 fi
+[ "$(settings get global acc_status 2>/dev/null)" = 0 ] || exit 0
 echo done

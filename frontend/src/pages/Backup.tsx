@@ -3,6 +3,7 @@ import type { ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useSearchParams } from 'react-router-dom'
 
+import { ReceiverHealth } from '@/components/ReceiverHealth'
 import { BackupObd } from '@/components/BackupObd'
 import { MovementManifestCard } from '@/components/MovementManifestCard'
 import { MaintenanceWakeCard } from '@/components/MaintenanceWakeCard'
@@ -894,6 +895,8 @@ export default function Backup() {
           )}
         </details>
       )}
+
+      <ReceiverHealth status={data} requestFailed={status.isError} />
 
       {data?.recorderHealth && !data.recorderHealthOk && data.state !== 'disabled' && (
         <div className="card mb-3 border-state-warn/40 px-4 py-3 text-sm">

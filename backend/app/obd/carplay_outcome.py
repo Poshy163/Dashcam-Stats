@@ -125,6 +125,81 @@ async def _window(
     return None if prior_drive else (source, ignition, stop, off_sequence)
 
 
+def _startup_journal(
+    observations: list[Any], ignition: datetime, result: dict[str, Any]
+) -> list[Any]:
+    """Join on source + ignition cutoff + independent elapsed-time estimate of the edge.
+
+    .40 keeps the old "stalled" events.log tag even for a silent probe. Both logs
+    are written in order by the same watcher, milliseconds apart. Prefer the more
+    specific record, including when the legacy copy was collected in an earlier run.
+    """
+    checks: list[tuple[datetime, str, str]] = []
+    legacy: list[tuple[datetime, str, str]] = []
+    signals: dict[datetime, list[str]] = {}
+    samples = []
+    missed = set()
+    other = []
+    for at, kind, age in observations:
+        if not kind.startswith(("watch_", "probe_", "signal_", "projection_", "missed_")):
+            if at >= ignition:
+                if kind.startswith("check_"):
+                    _, stage, reason = kind.split("_", 2)
+                    legacy.append((at, stage, reason))
+                else:
+                    other.append((at, kind, age))
+            continue
+        # The shell samples ACC every 250 ms vs approximately 5 seconds in the
+        # logger. An app sample is made on the same feed as the ignition event.
+        tolerance = 8 if kind.startswith(("watch_", "probe_", "signal_")) else 3
+        if age is None or abs((at - ignition).total_seconds() - age / 1000) > tolerance:
+            continue
+        if kind == "watch_on":
+            result["watcher_observed"] = True
+        elif kind.startswith("probe_") and at >= ignition:
+            _, stage, reason = kind.split("_", 2)
+            checks.append((at, stage, reason))
+            result["watcher_observed"] = True
+        elif kind.startswith("signal_"):
+            signals.setdefault(at, []).append(kind.removeprefix("signal_"))
+        elif kind.startswith("projection_"):
+            _, state, *slot = kind.split("_")
+            samples.append(
+                {
+                    "at": at,
+                    "after_ignition_s": round((at - ignition).total_seconds(), 3),
+                    "active": {"1": True, "0": False}.get(state),
+                    "checkpoint_s": int(slot[0]) if slot else None,
+                }
+            )
+        elif kind.startswith("missed_"):
+            missed.add(int(kind.removeprefix("missed_")))
+    result["projection_samples"] = sorted(samples, key=lambda s: s["at"])[:64]
+    result["missed_checkpoints_s"] = sorted(missed)
+    merged = list(checks)
+    for at, stage, reason in legacy:
+        if not any(
+            other_reason == reason
+            and (stage == other_stage or (stage, other_stage) == ("stalled", "silent"))
+            and abs((other_at - at).total_seconds()) <= 1
+            for other_at, other_stage, other_reason in checks
+        ):
+            merged.append((at, stage, reason))
+    for at, stage, reason in sorted(merged)[:16]:
+        result["recovery_checks"].append(
+            {
+                "at": at,
+                "after_ignition_s": round((at - ignition).total_seconds(), 3),
+                "stage": stage,
+                "reason": reason,
+                "signals": sorted(signals.get(at, [])),
+            }
+        )
+    if merged:
+        result["watcher_observed"] = True
+    return other
+
+
 async def drive_carplay_outcome(session: AsyncSession, drive: OBDDrive) -> dict[str, Any]:
     result: dict[str, Any] = {
         "status": "unknown",
@@ -133,11 +208,15 @@ async def drive_carplay_outcome(session: AsyncSession, drive: OBDDrive) -> dict[
         "hotspot": None,
         "saved_phone_lease": None,
         "phone_handshake": None,
+        "socket_waits": [],
         "phone_handoff": None,
         "video_session": None,
         "helper": None,
         "recovery_checks": [],
         "retry_due": None,
+        "watcher_observed": None,
+        "projection_samples": [],
+        "missed_checkpoints_s": [],
     }
     window = await _window(session, drive)
     if window is None:
@@ -149,12 +228,14 @@ async def drive_carplay_outcome(session: AsyncSession, drive: OBDDrive) -> dict[
             await session.execute(
                 select(Observation.occurred_at, Observation.kind, Observation.duration_ms).where(
                     Observation.source_id_hash == source,
-                    Observation.occurred_at >= ignition,
+                    Observation.occurred_at >= ignition - timedelta(seconds=8),
                     Observation.occurred_at < stop,
                 )
             )
         ).all()
     )
+
+    observations = _startup_journal(observations, ignition, result)
 
     def milestone(at: datetime) -> dict[str, Any]:
         return {"at": at, "after_ignition_s": round((at - ignition).total_seconds(), 3)}
@@ -224,12 +305,26 @@ async def drive_carplay_outcome(session: AsyncSession, drive: OBDDrive) -> dict[
             result["hotspot"] = milestone(at)
         if kind == "iap":
             handshakes.append(at)
+        elif kind in {"minute_eof", "minute_error"} and duration is not None:
+            # A truncated history, another peer or an intervening ignition breaks
+            # attribution. Never promote timing to a confirmed failure or handoff.
+            if (
+                handshakes
+                and 55_000 <= duration <= 65_000
+                and at - handshakes[-1] == timedelta(milliseconds=duration)
+                and not any(handshakes[-1] <= other <= at for other in other_phones)
+                and len(result["socket_waits"]) < 8
+            ):
+                result["socket_waits"].append(
+                    {
+                        **milestone(at),
+                        "event": kind.removeprefix("minute_"),
+                        "duration_s": duration / 1000,
+                    }
+                )
         elif kind == "phone_handoff" and result["phone_handoff"] is None:
             if handshakes and at - handshakes[-1] <= timedelta(seconds=15):
                 result["phone_handoff"] = milestone(at)
-        elif kind.startswith("check_") and len(result["recovery_checks"]) < 16:
-            _, stage, reason = kind.split("_", 2)
-            result["recovery_checks"].append({**milestone(at), "stage": stage, "reason": reason})
         elif kind == "late_due" and duration is not None:
             due = at + timedelta(milliseconds=duration)
             if ignition <= due <= ignition + timedelta(seconds=200):

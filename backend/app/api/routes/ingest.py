@@ -22,7 +22,7 @@ from app.api.schemas import (
 )
 from app.core.logging import get_logger
 from app.db.models import IngestRadioTransition, IngestRun, UnifiCredential, utcnow
-from app.ingest import puller, radio_coordinator, unifi
+from app.ingest import puller, radio_coordinator, radio_inventory, unifi, wifi_startup
 from app.ingest.models import RunState
 from app.ingest.obd_storage import redact
 from app.ingest.status import get_status
@@ -35,6 +35,10 @@ router = APIRouter(prefix="/api", tags=["ingest"])
 @router.get("/ingest/status", summary="Live ingest progress")
 async def ingest_status() -> dict[str, object]:
     snapshot = get_status().snapshot()
+    snapshot["radio_inventory"] = radio_inventory.snapshot(
+        power_fresh=snapshot.get("unit_observation_fresh") is True
+    )
+    snapshot["startup_watcher"] = wifi_startup.watcher_status()
     for key in ("last_error", "radio_quieting_hold_reason"):
         if snapshot.get(key) is not None:
             snapshot[key] = redact(snapshot[key])

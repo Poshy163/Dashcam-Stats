@@ -156,7 +156,9 @@ logcat() {{ cat logs; }}
             [shell, "-s"],
             cwd=tmp_path,
             input=commands
-            + collector._SCRIPT.replace("root=/data/local/tmp/dashcam_wifi_startup", "root=."),
+            + collector._SCRIPT.replace(
+                "root=/data/local/tmp/dashcam_wifi_startup", "root=."
+            ).replace("app=/sdcard/Android/data/com.dashcamstats.obdlogger/files/obd", "app=."),
             text=True,
             capture_output=True,
             check=True,
@@ -167,6 +169,33 @@ logcat() {{ cat logs; }}
     parsed = collector.parse_snapshot(raw, NOW)
     assert {row["kind"] for row in parsed} == {"lease", "video_output", "iap", "phone_handoff"}
     assert len(parsed) == 4
+    # Real timing from two errors and one closure. Later errors in a burst,
+    # another phone, and a power cycle must not be attributed to this attempt.
+    error = "java.io.IOException: read failed, socket might closed or timeout, read ret: -1"
+    eof = "bt socket closed, read return: -1"
+    (tmp_path / "logs").write_text(
+        line(0, iap(CLASSIC))
+        + line(60.398, error)
+        + line(60.511, error)
+        + line(100, iap(CLASSIC))
+        + line(160.233, error)
+        + line(200, iap(CLASSIC))
+        + line(259.719, eof)
+        + line(300, iap(CLASSIC))
+        + line(353, iap(OTHER))
+        + line(360, error)
+        + line(400, iap(CLASSIC))
+        + line(450, "SystemEventsBroadcastReceiver ACTION_POWER_OFF")
+        + line(460, eof)
+        + line(500, iap(CLASSIC))
+        + line(501, eof)
+        + line(560, error)
+    )
+    snapshot = collector.parse_snapshot(run(setup), NOW)
+    assert [
+        (row["kind"], row["duration_ms"]) for row in snapshot if row["kind"].startswith("minute_")
+    ] == [("minute_error", 60398), ("minute_error", 60233), ("minute_eof", 59719)]
+    (tmp_path / "logs").write_text(LOG)
     decoder = next(row for row in parsed if row["kind"] == "video_output")
     assert decoder["occurred_at"] == datetime.fromisoformat("2026-11-27T10:53:12.829+10:30")
     assert decoder["duration_ms"] == 505029
@@ -208,6 +237,130 @@ logcat() {{ cat logs; }}
     } <= by_kind.keys()
     assert by_kind["late_due"]["duration_ms"] == 17_899
     assert by_kind["late_due"]["occurred_at"].microsecond == 101_000
+
+    wake = (now - 150) * 1_000
+    (tmp_path / "zlink.previous.log").write_text(
+        f"{wake} wake_ms={wake} age_ms=0 stage=watch reason=on evidence=-\n", newline="\n"
+    )
+    prefix = f"{wake + 84001} wake_ms={wake} age_ms=84001 stage=silent reason=lease evidence="
+    (tmp_path / "zlink.log").write_text(
+        prefix
+        + "saved_missing,minute_wait,iap_s=7,closed_s=67,discovery,link_changing\n"
+        + prefix
+        + f"saved_missing,{WIFI}\n"
+        + prefix
+        + "secret\n"
+        + prefix
+        + "iap_s=99999\n",
+        newline="\n",
+    )
+    (tmp_path / "carplay-projection.previous.log").write_text(
+        f"wall_ms={wake} elapsed_ms=15000 boot=4 event=ACC acc=1 projection_flag=0 "
+        "age_ms=0 checkpoint_s=- missed_s=-\n",
+        newline="\n",
+    )
+    sample = (
+        f"wall_ms={wake + 75000} elapsed_ms=90000 boot=4 event=CHECKPOINT acc=1 "
+        "projection_flag=1 age_ms=75000 checkpoint_s=75 missed_s=35\n"
+    )
+    (tmp_path / "carplay-projection.log").write_text(
+        sample + sample.replace("boot=4", "boot=secret"), newline="\n"
+    )
+    binding.unlink()
+    raw = run(setup)
+    assert all(s not in raw for s in (WIFI, CLASSIC, "secret", "99999", "network_complete"))
+    assert "identity_unavailable" in raw
+    by_kind = {row["kind"]: row for row in collector.parse_snapshot(raw, NOW)}
+    assert {
+        "watch_on",
+        "probe_silent_lease",
+        "signal_minute_wait",
+        "signal_iap_s=7",
+        "signal_closed_s=67",
+        "signal_saved_missing",
+        "signal_discovery",
+        "signal_link_changing",
+        "projection_0",
+        "projection_1_75",
+        "missed_35",
+    } <= by_kind.keys()
+    assert by_kind["projection_1_75"]["duration_ms"] == 75_000
+    assert not run(setup + "settings() { echo 1; }\n")
+    assert (
+        collector.parse_snapshot(
+            run(
+                setup + "logcat() { cat logs; }\n"
+                "settings() { if [ -f parked ]; then echo 1; else touch parked; echo 0; fi; }\n"
+            ),
+            NOW,
+        )
+        is None
+    )
+
+
+def test_projection_requires_same_boot_wake_elapsed_and_clock():
+    now = int(NOW.timestamp())
+    wake = (now - 150) * 1_000
+    header = f"clock {now} UTC\n"
+    anchor = f"projection {wake} 15000 4 ACC 1 unknown 0 - -\n"
+    sample = f"projection {wake + 35000} 50000 4 CHECKPOINT 1 1 35000 35 -\n"
+
+    def kinds(data):
+        return [row["kind"] for row in collector.parse_snapshot(header + data + "done", NOW)]
+
+    assert kinds(sample) == []
+    assert kinds(anchor + sample + sample) == ["projection_unknown", "projection_1_35"]
+    for bad in (
+        sample.replace(" 4 ", " 5 "),
+        sample.replace(" 50000 ", " 50002 "),
+        sample.replace(str(wake + 35000), str(wake + 39000)),
+        sample.replace(" 35 -", " 75 -"),
+        f"projection {wake + 10000} 25000 4 ACC 0 1 10000 - -\n" + sample,
+        f"projection {wake + 10000} 25000 4 SERVICE_START unknown 1 - - -\n" + sample,
+    ):
+        assert kinds(anchor + bad) == ["projection_unknown"]
+    assert kinds(anchor.replace(" 4 ", " -1 ") + sample) == []
+    assert (
+        kinds(
+            f"watch {wake + 1000} {wake} 84000 silent lease no_lease\n"
+            f"watch {wake + 84000} {wake} 84000 silent lease no_lease,secret\n"
+        )
+        == []
+    )
+
+
+async def test_journals_merge_duplicates_and_reject_another_wake(db_session, client, tmp_path):
+    await store_samples(tmp_path, [_sample(DRIVE, i) for i in range(40)])
+    async with session_scope() as s:
+        s.add_all(
+            [
+                event(1, -10, "acc_on"),
+                event(2, 0, "engine_detected", anchor=True),
+                event(3, 175, "acc_off"),
+                observation(-12, "watch_on", 0),
+                observation(74, "check_stalled_lease"),
+                observation(74.003, "probe_silent_lease", 84003),
+                observation(74.003, "signal_minute_wait", 84003),
+                observation(74.003, "signal_saved_missing", 84003),
+                observation(25, "projection_0_35", 35000),
+                observation(65, "projection_1_75", 75000),
+                observation(85, "projection_1", 22000),
+                observation(85, "probe_early_requested", 35000),
+                observation(100, "projection_0_110", 110000, source="other"),
+                observation(150, "missed_110", 160000),
+            ]
+        )
+    result = (await client.get(URL)).json()
+    assert result["status"] == "unknown"
+    assert result["video_session"] is result["phone_handoff"] is result["helper"] is None
+    assert result["watcher_observed"] is True
+    (check,) = result["recovery_checks"]
+    assert check["stage"] == "silent" and check["reason"] == "lease"
+    assert check["signals"] == ["minute_wait", "saved_missing"]
+    assert [
+        (sample["checkpoint_s"], sample["active"]) for sample in result["projection_samples"]
+    ] == [(35, False), (75, True)]
+    assert result["missed_checkpoints_s"] == [110]
 
 
 async def test_other_phone_and_decoder_spanning_next_ignition(db_session, client, tmp_path):
@@ -333,6 +486,7 @@ async def test_parked_read_once_and_idempotent_across_restart(db_session, monkey
         calls += 1
         return (
             f"clock {int(now.timestamp())} UTC\nhotspot {int(now.timestamp())}.000\n"
+            f"watch {int(now.timestamp())}000 {int(now.timestamp())}000 0 watch on -\n"
             "network_complete\nmetrics_complete\nlog_complete\ndone"
         )
 
@@ -353,7 +507,7 @@ async def test_parked_read_once_and_idempotent_across_restart(db_session, monkey
     collector.on_event_snapshot("unit", snap)
     await collector._task
     async with session_scope() as s:
-        assert await s.scalar(select(func.count()).select_from(OBDCarPlayObservation)) == 1
+        assert await s.scalar(select(func.count()).select_from(OBDCarPlayObservation)) == 2
     assert calls == 2
     await collector.shutdown()
 
@@ -485,3 +639,29 @@ def test_carplay_schema_replays_without_data_loss_and_rejects_a_collision(app_co
         conn.execute("CREATE TABLE obd_carplay_observations (unrelated INTEGER)")
     with pytest.raises(RuntimeError, match="incompatible schema"):
         command.upgrade(cfg, "0035")
+
+
+async def test_one_minute_requires_its_own_attempt_and_cannot_imply_outcome(
+    db_session, client, tmp_path
+):
+    await store_samples(tmp_path, [_sample(DRIVE, i) for i in range(18)])
+    async with session_scope() as s:
+        s.add_all(
+            [
+                event(1, -10, "acc_on"),
+                event(2, 0, "engine_detected", anchor=True),
+                event(3, 190, "acc_off"),
+                observation(-12, "iap"),
+                observation(48, "minute_error", 60000),
+                observation(0, "iap"),
+                observation(59.719, "minute_eof", 59719),
+                observation(75, "iap"),
+                observation(85, "other_iap"),
+                observation(135.233, "minute_error", 60233),
+            ]
+        )
+    result = (await client.get(URL)).json()
+    assert [(row["event"], row["duration_s"]) for row in result["socket_waits"]] == [
+        ("eof", 59.719)
+    ]
+    assert result["helper"] is result["phone_handoff"] is result["video_session"] is None

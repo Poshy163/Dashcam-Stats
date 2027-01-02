@@ -15,21 +15,19 @@ from app.db.dialect import dialect_insert
 from app.db.models import OBDCarPlayObservation, utcnow
 from app.db.session import session_scope
 from app.ingest import adb
+from app.ingest.carplay_journals import CHECK_PATTERN, journal_rows
 
 if TYPE_CHECKING:
     from app.ingest.obd_events import ValidatedEventSnapshot
 
 _SCRIPT = Path(__file__).with_suffix(".sh").read_text(encoding="utf-8")
 _LOCAL_KINDS = {"lease", "decoder", "video_output"}
-_CHECK = re.compile(
-    r"check_(early|plan|late|stalled)_(ready|requested|handshake|progress|lease|stalled|"
-    r"recent|activity|peer_busy|peer|projection|foreground|bluetooth|backup|ignition|"
-    r"decoder|identity|gate|phone|clock|unknown)"
-)
 _RELEASE_WAIT_S = 45
 _LOG_KINDS = {
     "iap",
     "other_iap",
+    "minute_eof",
+    "minute_error",
     "phone_handoff",
     "hotspot",
     "early_retry",
@@ -75,7 +73,8 @@ def _local_utc(value: str, zone: ZoneInfo | None, parked: datetime) -> datetime 
 
 def parse_snapshot(raw: str, received: datetime) -> list[dict[str, Any]] | None:
     lines = raw.splitlines()
-    if len(raw) > 65536 or not lines or len(lines) > 901 or lines[-1] != "done":
+    # Two 32 KiB rotations per journal, filtered and tailed separately by the unit.
+    if len(raw) > 147456 or not lines or len(lines) > 1400 or lines[-1] != "done":
         return None
     header = re.fullmatch(r"clock ([0-9]{10}) ([a-zA-Z0-9_+./-]{0,80})", lines[0])
     if not header:
@@ -87,20 +86,26 @@ def parse_snapshot(raw: str, received: datetime) -> list[dict[str, Any]] | None:
         zone = ZoneInfo(header[2])
     except (ZoneInfoNotFoundError, ValueError):
         zone = None
-    rows = []
+    rows = journal_rows(lines[1:-1], parked)
     for line in lines[1:-1]:
         fields = line.split()
         if not 2 <= len(fields) <= 3:
             continue
         kind, stamp = fields[:2]
         duration = None
-        if kind in _LOG_KINDS or _CHECK.fullmatch(kind) or kind == "late_due":
+        if kind in _LOG_KINDS or CHECK_PATTERN.fullmatch(kind) or kind == "late_due":
             if not re.fullmatch(r"[0-9]{10}\.[0-9]{3}", stamp):
                 continue
             at = datetime.fromtimestamp(int(stamp[:10]), UTC) + timedelta(
                 milliseconds=int(stamp[11:])
             )
-            if kind == "late_due":
+            if kind in {"minute_eof", "minute_error"}:
+                if len(fields) != 3 or not re.fullmatch(r"[0-9]{5}", fields[2]):
+                    continue
+                duration = int(fields[2])
+                if not 55_000 <= duration <= 65_000:
+                    continue
+            elif kind == "late_due":
                 if len(fields) != 3 or not re.fullmatch(r"[0-9]{10}", fields[2]):
                     continue
                 # Keep the due offset attached to the planner's own ignition window.

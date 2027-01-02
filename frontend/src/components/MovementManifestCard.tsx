@@ -17,6 +17,7 @@ const setupMessages: Record<string, string> = {
   storage_unavailable: 'The companion cannot publish a report until the memory card is available.',
   scan_failed: 'The companion could not finish reading clip metadata. Footage remains eligible for normal backup.',
   driving_or_power_unknown: 'Full clip analysis is waiting for confirmed parked conditions. Power and movement observations continue.',
+  thermal_deferred: 'Clip analysis is paused while the unit cools. Recording and normal backup can continue.',
   ingestion_deferred: 'Clip indexing is paused for backup coordination. Unverified footage remains eligible for normal backup.',
 }
 

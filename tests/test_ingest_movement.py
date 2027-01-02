@@ -604,7 +604,8 @@ async def test_inspection_timeout_can_update_unknown_ram_while_initial_disk_load
 
 
 @pytest.mark.parametrize(
-    "report_status", ["directory_required", "driving_or_power_unknown", "ingestion_deferred"]
+    "report_status",
+    ["directory_required", "driving_or_power_unknown", "ingestion_deferred", "thermal_deferred"],
 )
 async def test_api_exposes_directory_requirement_and_only_reads_cached_state(
     client, monkeypatch, tmp_path, manifest, report_status
@@ -625,7 +626,8 @@ async def test_api_exposes_directory_requirement_and_only_reads_cached_state(
 
 
 @pytest.mark.parametrize(
-    "movement_state", ["directory_required", "driving_or_power_unknown", "ingestion_deferred"]
+    "movement_state",
+    ["directory_required", "driving_or_power_unknown", "ingestion_deferred", "thermal_deferred"],
 )
 async def test_new_companion_movement_capability_and_fields_reach_obd_status(
     client, monkeypatch, movement_state

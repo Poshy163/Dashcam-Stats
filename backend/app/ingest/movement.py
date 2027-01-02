@@ -43,6 +43,7 @@ REPORT_STATUSES = {
     "scan_failed",
     "driving_or_power_unknown",
     "ingestion_deferred",
+    "thermal_deferred",
 }
 REASONS = {
     "validated_speed_positive",
