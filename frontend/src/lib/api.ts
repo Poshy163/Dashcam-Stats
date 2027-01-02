@@ -789,8 +789,16 @@ export interface OBDCarPlayOutcome {
   hotspot: CarPlayMilestone | null
   savedPhoneLease: CarPlayMilestone | null
   phoneHandshake: CarPlayMilestone | null
-  videoSession: (CarPlayMilestone & { outputConfirmed: boolean; durationS: number }) | null
+  phoneHandoff: CarPlayMilestone | null
+  videoSession: (CarPlayMilestone & {
+    outputConfirmed: boolean
+    durationS: number
+    releaseScope: 'during_drive' | 'shutdown' | 'cross_ignition' | 'outside_window'
+    releaseAfterStopS: number
+  }) | null
   helper: (CarPlayMilestone & { action: 'early_retry' | 'waiting_connect' | 'waiting_cycle' }) | null
+  recoveryChecks: (CarPlayMilestone & { stage: 'early' | 'plan' | 'late' | 'stalled'; reason: string })[]
+  retryDue: (CarPlayMilestone & { outsideWindow: boolean }) | null
 }
 
 /** Whether the camera's burned-in GPS stamp agrees with the engine that the car moved. */
@@ -824,7 +832,10 @@ export interface OBDIgnitionCoverageCounts {
 }
 
 export type OBDIgnitionCoverage = Record<'accOn' | 'accOff' | 'unknown' | 'total', OBDIgnitionCoverageCounts> & {
+  sampling?: { nominalCycleS: number; cumulativeExcessS: number | null }
   startup: {
+    firstSpeedAt?: string | null
+    accToFirstSpeedS?: number | null
     observedAccOnAt: string | null
     firstSpeedRpmAt: string | null
     accToFirstSpeedRpmS: number | null
@@ -833,6 +844,14 @@ export type OBDIgnitionCoverage = Record<'accOn' | 'accOff' | 'unknown' | 'total
     startupVoltageRechecks: number | null
     stages: { bluetoothReadyS?: number; adapterReadyS?: number; ecuReadyS?: number }
   }
+}
+
+export interface TemperatureAdvisory {
+  state: 'fresh' | 'missing' | 'stale' | 'invalid' | 'unavailable'
+  observedAt: string | null
+  socC: number | null
+  sustainedHot?: boolean
+  expiresAt?: string
 }
 
 export interface OBDStatus {
@@ -1226,6 +1245,7 @@ export const api = {
       request<CarPlayTimingOut>('/unit-logs/carplay-timing', { query }),
     temperature: (query: { hours: 1 | 6 | 24 | 168 }) =>
       request<DashcamTemperatureHistory>('/unit-logs/temperature', { query }),
+    temperatureAdvisory: () => request<TemperatureAdvisory>('/unit-logs/temperature/advisory'),
   },
 
   search: (q: string) => request<SearchResults>('/search', { query: { q } }),

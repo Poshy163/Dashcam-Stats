@@ -16,6 +16,19 @@ milestones and leaves missing evidence unknown. Journey details label incomplete
 GPS distances and show speed-derived OBD distance separately for a single
 well-matched drive. The route follows the camera's recorded positions.
 
+The drive view also shows the first valid speed reading independently of the
+first speed and RPM pair. Cumulative delay sums every positive difference between
+a recorded sample interval and the plan's nominal cycle. It can include many
+sub-second delays. Use the longest interval and transport gap totals to distinguish
+a single interruption from accumulated delay.
+
+Backup and maintenance show the latest companion chip temperature for up to
+90 seconds from capture. The advisory marks 95 °C as elevated and 100 °C as hot.
+Sustained heat requires at least one minute of consecutive readings at or above
+100 °C in the same sensor session. Missing readings, gaps and clock jumps break
+the sequence. These indicators use stored readings and leave the device's power,
+thermal and recording controls unchanged.
+
 The exact producer/validator contracts are [obd-bundle-schema-v1.md](obd-bundle-schema-v1.md)
 and [obd-app-event-schema-v1.md](obd-app-event-schema-v1.md).
 

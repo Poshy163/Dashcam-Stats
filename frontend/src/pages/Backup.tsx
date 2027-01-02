@@ -6,6 +6,7 @@ import { Link, useSearchParams } from 'react-router-dom'
 import { BackupObd } from '@/components/BackupObd'
 import { MovementManifestCard } from '@/components/MovementManifestCard'
 import { MaintenanceWakeCard } from '@/components/MaintenanceWakeCard'
+import { BackupTemperatureNotice } from '@/components/BackupTemperatureNotice'
 import { DashcamTemperatureCard } from '@/components/DashcamTemperatureCard'
 import Spinner from '@/components/Spinner'
 import { EmptyState, ErrorState, PageHeader, Pagination, ProgressBar, StatTile } from '@/components/ui'
@@ -504,6 +505,11 @@ export default function Backup() {
     enabled: transferPage > 1,
   })
   const history = transferPage > 1 ? older : recent
+  const temperature = useQuery({
+    queryKey: ['temperature-advisory'],
+    queryFn: api.unitLogs.temperatureAdvisory,
+    refetchInterval: 30_000, retry: 1,
+  })
   const wasRunning = useRef(false)
   useEffect(() => {
     if (!status.data) return
@@ -704,6 +710,7 @@ export default function Backup() {
         }
       />
       {status.isLoading && <Spinner label="Loading backup status…" />}
+      <BackupTemperatureNotice data={temperature.data} error={temperature.isError} />
       {status.isError && (
         <div className="mb-6 space-y-2">
           <ErrorState title="Could not refresh backup status" error={status.error} retry={() => void status.refetch()} />
@@ -1075,7 +1082,9 @@ export default function Backup() {
       </details>
 
       <h2 className="mb-3 text-lg font-semibold">Device and diagnostics</h2>
-      <MaintenanceWakeCard />
+      <MaintenanceWakeCard temperatureNotice={
+        <BackupTemperatureNotice data={temperature.data} error={temperature.isError} maintenance />
+      } />
       <details className="card mb-3" onToggle={e => setDeviceOpen(e.currentTarget.open)}>
         <summary className="cursor-pointer px-4 py-3 font-semibold">
           Camera diagnostics

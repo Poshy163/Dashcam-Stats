@@ -53,6 +53,7 @@ async function mount(t, {
     let body
     switch (request.pathname) {
       case '/api/ingest/status': body = await getStatus(); break
+      case '/api/unit-logs/temperature/advisory': body = { state: 'missing', observed_at: null, soc_c: null }; break
       case '/api/ingest/radio-status': body = await getRadioStatus(); break
       case '/api/ingest/cancel': body = await onCancel(); break
       case '/api/ingest/history': body = typeof history === 'function' ? history(Number(request.searchParams.get('page') || 1)) : paginated(history); break

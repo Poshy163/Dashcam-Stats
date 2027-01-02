@@ -157,9 +157,18 @@ synthetic peer identifiers and simulated Bluetooth actions.
 The Wireless CarPlay panel on an OBD drive shows available timings for hotspot
 readiness, the enrolled phone's lease and first handshake attempt, any helper request, and
 ZLink video. The server reads existing Android histories during a parked visit.
-The collector sends milestone times and decoder durations without phone addresses.
-Decoder start is estimated from a completed session. A missing observation leaves
-that milestone unknown.
+The collector sends milestone times, check outcomes and decoder durations without
+phone addresses. When the watcher reports a planned deadline, the panel shows it
+separately from an actual phone request. Earlier watchers can report a plan without
+a deadline. A missing observation leaves that milestone unknown.
+
+Android records codec metrics when a decoder closes. After an early parked read,
+the server allows one further read at 45 seconds after ignition-off, subject to
+the usual parked and transfer checks. Repeated observations share the existing
+source, time and event key. A decoder released during that short shutdown interval
+can confirm video for the drive. A session that crossed a later ignition or an
+unverified interval stays unassigned. Decoder start is estimated from the completed
+session and does not measure when the first frame appeared on the display.
 
 ### Wi-Fi guard diagnostics
 

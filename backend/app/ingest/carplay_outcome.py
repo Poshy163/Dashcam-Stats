@@ -21,6 +21,12 @@ if TYPE_CHECKING:
 
 _SCRIPT = Path(__file__).with_suffix(".sh").read_text(encoding="utf-8")
 _LOCAL_KINDS = {"lease", "decoder", "video_output"}
+_CHECK = re.compile(
+    r"check_(early|plan|late|stalled)_(ready|requested|handshake|progress|lease|stalled|"
+    r"recent|activity|peer_busy|peer|projection|foreground|bluetooth|backup|ignition|"
+    r"decoder|identity|gate|phone|clock|unknown)"
+)
+_RELEASE_WAIT_S = 45
 _LOG_KINDS = {
     "iap",
     "other_iap",
@@ -31,6 +37,7 @@ _LOG_KINDS = {
     "waiting_cycle",
 }
 _task: asyncio.Task[None] | None = None
+_waiting: asyncio.Task[None] | None = None
 _attempted: tuple[str, int] | None = None
 _attempts = 0
 _completed: tuple[str, int] | None = None
@@ -68,7 +75,7 @@ def _local_utc(value: str, zone: ZoneInfo | None, parked: datetime) -> datetime 
 
 def parse_snapshot(raw: str, received: datetime) -> list[dict[str, Any]] | None:
     lines = raw.splitlines()
-    if len(raw) > 65536 or not lines or len(lines) > 773 or lines[-1] != "done":
+    if len(raw) > 65536 or not lines or len(lines) > 901 or lines[-1] != "done":
         return None
     header = re.fullmatch(r"clock ([0-9]{10}) ([a-zA-Z0-9_+./-]{0,80})", lines[0])
     if not header:
@@ -87,10 +94,21 @@ def parse_snapshot(raw: str, received: datetime) -> list[dict[str, Any]] | None:
             continue
         kind, stamp = fields[:2]
         duration = None
-        if kind in _LOG_KINDS and len(fields) == 2 and re.fullmatch(r"[0-9]{10}\.[0-9]{3}", stamp):
+        if kind in _LOG_KINDS or _CHECK.fullmatch(kind) or kind == "late_due":
+            if not re.fullmatch(r"[0-9]{10}\.[0-9]{3}", stamp):
+                continue
             at = datetime.fromtimestamp(int(stamp[:10]), UTC) + timedelta(
                 milliseconds=int(stamp[11:])
             )
+            if kind == "late_due":
+                if len(fields) != 3 or not re.fullmatch(r"[0-9]{10}", fields[2]):
+                    continue
+                # Keep the due offset attached to the planner's own ignition window.
+                duration = int(fields[2]) * 1000 - int(stamp.replace(".", ""))
+                if abs(duration) > 190_000:
+                    continue
+            elif len(fields) != 2:
+                continue
         elif kind in _LOCAL_KINDS:
             if kind == "lease":
                 if len(fields) != 2 or len(stamp) != 23:
@@ -111,13 +129,12 @@ def parse_snapshot(raw: str, received: datetime) -> list[dict[str, Any]] | None:
     return rows
 
 
-async def _recover(address: str, key: tuple[str, int]) -> None:
-    global _completed
+async def _collect(address: str, key: tuple[str, int]) -> bool:
     try:
         raw = await adb.shell(address, _SCRIPT, timeout=12)
         rows = parse_snapshot(raw, utcnow())
         if rows is None:
-            return
+            return False
         async with session_scope() as session:
             if rows:
                 await session.execute(
@@ -129,17 +146,37 @@ async def _recover(address: str, key: tuple[str, int]) -> None:
                     OBDCarPlayObservation.occurred_at < utcnow() - timedelta(days=90)
                 )
             )
-        if {"network_complete", "metrics_complete", "log_complete"}.issubset(raw.splitlines()):
-            _completed = key
+        return {"network_complete", "metrics_complete", "log_complete"}.issubset(raw.splitlines())
     except Exception as exc:
         # Android and SQL error text may include system details or bound parameters.
         log.warning("parked CarPlay observations unavailable", category=type(exc).__name__)
+        return False
+
+
+async def _recover(address: str, key: tuple[str, int], parked_at: datetime) -> None:
+    global _completed, _waiting, _attempts
+    # media.metrics publishes only on codec release, observed 31–38 s after ACC-off.
+    # An early complete dump can therefore be missing the drive that just finished.
+    age = (utcnow() - parked_at).total_seconds()
+    complete = await _collect(address, key)
+    if -2 <= age < _RELEASE_WAIT_S and _attempts < 2:
+        _waiting = asyncio.current_task()
+        try:
+            delay = _RELEASE_WAIT_S - (utcnow() - parked_at).total_seconds()
+            await asyncio.sleep(min(_RELEASE_WAIT_S, max(0, delay)))
+        finally:
+            _waiting = None
+        enabled = get_settings_service().get_nowait("ingest.unit_logs")
+        if not enabled or adb.optional_requests_deferred(address):
+            return
+        _attempts += 1
+        complete = await _collect(address, key)
+    if complete:
+        _completed = key
 
 
 def on_event_snapshot(address: str, snapshot: "ValidatedEventSnapshot") -> None:
     global _task, _attempted, _attempts
-    if _task and not _task.done():
-        return
     last_acc = next(
         (
             e
@@ -150,16 +187,23 @@ def on_event_snapshot(address: str, snapshot: "ValidatedEventSnapshot") -> None:
         ),
         None,
     )
-    if last_acc is None or last_acc.reason_code != "acc_off":
-        return
-    if not get_settings_service().get_nowait("ingest.unit_logs"):
+    if last_acc is None:
         return
     key = (snapshot.source_id_hash, last_acc.sequence)
+    enabled = get_settings_service().get_nowait("ingest.unit_logs")
+    if _task and not _task.done():
+        if _waiting is not _task or (enabled and key == _attempted):
+            return
+        _task.cancel()
+    if not enabled or last_acc.reason_code != "acc_off" or adb.optional_requests_deferred(address):
+        return
     if key != _attempted:
         _attempted, _attempts = key, 0
     if key != _completed and _attempts < 2:
         _attempts += 1
-        _task = asyncio.create_task(_recover(address, key), name="ingest-carplay-outcome")
+        _task = asyncio.create_task(
+            _recover(address, key, last_acc.occurred_at), name="ingest-carplay-outcome"
+        )
 
 
 async def shutdown() -> None:

@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import os
 import shutil
@@ -181,6 +182,32 @@ logcat() {{ cat logs; }}
         "other_iap",
     }
     assert not run(setup + "settings() { echo 1; }\n")
+    now = int(NOW.timestamp())
+    (tmp_path / "events.previous.log").write_text(
+        f"{now - 50}708 zlink_check_early_handshake\n"
+        f"{now - 20}100 zlink_check_plan_ready\n"
+        f"{now - 20}101 zlink_late_due {now - 2}\n",
+        newline="\n",
+    )
+    (tmp_path / "events.log").write_text(
+        f"{now - 2}900 zlink_check_late_peer_busy\n"
+        f"{now - 2}901 zlink_phone_waiting_connect_requested\n"
+        f"{now - 2}902 zlink_check_plan_secret\n"
+        f"{now - 2}903 zlink_late_due secret\n"
+        f"{now - 2}904 zlink_check_late_handshake secret\n",
+        newline="\n",
+    )
+    raw = run(setup)
+    assert "secret" not in raw
+    by_kind = {row["kind"]: row for row in collector.parse_snapshot(raw, NOW)}
+    assert {
+        "check_early_handshake",
+        "check_plan_ready",
+        "check_late_peer_busy",
+        "waiting_connect",
+    } <= by_kind.keys()
+    assert by_kind["late_due"]["duration_ms"] == 17_899
+    assert by_kind["late_due"]["occurred_at"].microsecond == 101_000
 
 
 async def test_other_phone_and_decoder_spanning_next_ignition(db_session, client, tmp_path):
@@ -207,7 +234,73 @@ async def test_other_phone_and_decoder_spanning_next_ignition(db_session, client
         record.duration_ms = 50_000
     result = (await client.get(URL)).json()
     assert result["video_session"]["output_confirmed"] is False
+    assert result["video_session"]["release_scope"] == "cross_ignition"
     assert result["status"] == "decoder_observed"
+
+
+@pytest.mark.parametrize(
+    ("lag_ms", "wake", "scope"),
+    [
+        (31_462, None, "shutdown"),
+        (37_592, None, "shutdown"),
+        (45_001, None, "outside_window"),
+        (243_100, 133, "cross_ignition"),
+        (37_592, 30, "cross_ignition"),
+    ],
+)
+async def test_january_shutdown_lifetimes(db_session, client, tmp_path, lag_ms, wake, scope):
+    await store_samples(tmp_path, [_sample(DRIVE, i) for i in range(12)])
+    async with session_scope() as s:
+        s.add_all(
+            [
+                event(1, -20, "acc_on"),
+                event(2, 0, "engine_detected", anchor=True),
+                event(3, 40, "acc_off"),
+                observation(-14.332, "iap"),
+                observation(-9.729, "lease"),
+                observation(-2.365, "phone_handoff"),
+                observation(-2.777, "video_output", 42_777 + lag_ms),
+            ]
+        )
+        if wake:
+            s.add(event(4, 40 + wake, "acc_on"))
+    result = (await client.get(URL)).json()
+    assert result["phone_handoff"]["after_ignition_s"] == 17.635
+    video = result["video_session"]
+    assert video["release_scope"] == scope
+    assert video["release_after_stop_s"] == lag_ms / 1000
+    assert video["after_ignition_s"] == 17.223
+    assert video["output_confirmed"] == (scope == "shutdown")
+    assert result["status"] == ("carplay_video" if scope == "shutdown" else "carplay_session")
+
+
+async def test_noon_waiting_plan_is_distinct_from_request_or_handoff(db_session, client, tmp_path):
+    await store_samples(tmp_path, [_sample(DRIVE, i) for i in range(20)])
+    async with session_scope() as s:
+        s.add_all(
+            [
+                event(1, -24, "acc_on"),
+                event(2, 0, "engine_detected", anchor=True),
+                event(3, 78.221, "acc_off"),
+                observation(-12.457, "lease"),
+                observation(10.574, "check_early_handshake"),
+                observation(45.846, "check_plan_ready"),
+                observation(68.200, "check_stalled_stalled"),
+                observation(79, "waiting_connect"),
+            ]
+        )
+    result = (await client.get(URL)).json()
+    assert result["status"] == "saved_phone_joined"
+    assert [c["reason"] for c in result["recovery_checks"]] == ["handshake", "ready", "stalled"]
+    assert result["retry_due"] is None  # 0.3.38 did not emit the deadline
+    assert result["helper"] is result["phone_handoff"] is None
+    async with session_scope() as s:
+        # A synthetic 0.3.39 schedule for the same ignition.
+        s.add(observation(45.846, "late_due", 5_154))
+    result = (await client.get(URL)).json()
+    assert result["retry_due"]["after_ignition_s"] == 75
+    assert result["retry_due"]["outside_window"] is False
+    assert result["helper"] is result["phone_handoff"] is None
 
 
 def test_parser_rejects_truncation_clock_fold_unknown_zone_and_stale_rows():
@@ -265,8 +358,78 @@ async def test_parked_read_once_and_idempotent_across_restart(db_session, monkey
     await collector.shutdown()
 
 
+async def test_early_complete_snapshot_gets_one_delayed_read(db_session, monkeypatch):
+    await collector.shutdown()
+    now = datetime.now(UTC).replace(microsecond=0)
+    off = event(2, 0, "acc_off")
+    off.occurred_at = now
+    snap = SimpleNamespace(source_id_hash="saved", events=[off])
+    calls = []
+
+    async def read(address, command, timeout):
+        calls.append(now)
+        extra = ""
+        if len(calls) == 2:
+            extra = f"video_output {now:%m-%dT%H:%M:%S}.000 120000\n"
+        return f"clock {int(now.timestamp())} UTC\n{extra}network_complete\nmetrics_complete\nlog_complete\ndone"
+
+    async def delay(seconds):
+        nonlocal now
+        now += timedelta(seconds=seconds)
+
+    monkeypatch.setattr(collector, "utcnow", lambda: now)
+    monkeypatch.setattr(
+        collector,
+        "asyncio",
+        SimpleNamespace(
+            create_task=asyncio.create_task,
+            sleep=delay,
+            gather=asyncio.gather,
+            current_task=asyncio.current_task,
+        ),
+    )
+    monkeypatch.setattr(collector.adb, "shell", read)
+    monkeypatch.setattr(
+        collector, "get_settings_service", lambda: SimpleNamespace(get_nowait=lambda _: True)
+    )
+    for _ in range(3):
+        collector.on_event_snapshot("unit", snap)
+        await collector._task
+    assert calls == [off.occurred_at, off.occurred_at + timedelta(seconds=45)]
+    async with session_scope() as s:
+        assert (await s.scalar(select(OBDCarPlayObservation))).kind == "video_output"
+    await collector.shutdown()
+
+
+async def test_new_ignition_cancels_parked_follow_up(monkeypatch):
+    await collector.shutdown()
+    off = event(2, 0, "acc_off")
+    off.occurred_at = datetime.now(UTC)
+    snap = SimpleNamespace(source_id_hash="saved", events=[off])
+    calls = []
+
+    async def collect(address, key):
+        calls.append(key)
+        return True
+
+    monkeypatch.setattr(collector, "_collect", collect)
+    monkeypatch.setattr(
+        collector, "get_settings_service", lambda: SimpleNamespace(get_nowait=lambda _: True)
+    )
+    collector.on_event_snapshot("unit", snap)
+    await asyncio.sleep(0)
+    assert collector._waiting
+    snap.events.append(event(3, 5, "acc_on"))
+    collector.on_event_snapshot("unit", snap)
+    with pytest.raises(asyncio.CancelledError):
+        await collector._task
+    assert calls == [("saved", 2)]
+    await collector.shutdown()
+
+
+@pytest.mark.parametrize("request_at", [71, 95])
 async def test_late_request_with_original_lease_needs_subsequent_saved_phone_handoff(
-    db_session, client, tmp_path
+    db_session, client, tmp_path, request_at
 ):
     await store_samples(tmp_path, [_sample(DRIVE, i) for i in range(40)])
     async with session_scope() as s:
@@ -282,13 +445,13 @@ async def test_late_request_with_original_lease_needs_subsequent_saved_phone_han
         )
     assert (await client.get(URL)).json()["status"] == "zlink_video"
     async with session_scope() as s:
-        s.add(observation(95, "waiting_connect"))
+        s.add(observation(request_at, "waiting_connect"))
     result = (await client.get(URL)).json()
     assert result["status"] == "carplay_video"
     assert result["helper"] == {
         "action": "waiting_connect",
         "at": result["helper"]["at"],
-        "after_ignition_s": 100,
+        "after_ignition_s": request_at + 5,
     }
     async with session_scope() as s:
         s.add(observation(60, "other_iap"))

@@ -51,6 +51,25 @@ async def store_samples(path, samples):
         await store_validated_bundle(session, validate_bundle(bundle))
 
 
+async def test_overshoot_is_cumulative_and_first_speed_can_precede_rpm(
+    db_session, client, tmp_path
+):
+    samples = [
+        _sample(DRIVE, i, at=BASE + timedelta(seconds=offset))
+        for i, offset in enumerate([0, 5.7, 10, 17.8, 22.8])
+    ]
+    samples[0]["quality"]["missing_pids"] = [13]
+    samples[1].update(vehicle_speed=0, engine_rpm=None)
+    await store_samples(tmp_path, samples)
+    async with session_scope() as session:
+        session.add_all([event(1, -19, "acc_on"), event(2, 0, "engine_detected", anchor=True)])
+    result = (await client.get(URL)).json()
+    # The 0.7 s delay counts even though the next interval catches up.
+    assert result["sampling"] == {"nominal_cycle_s": 5, "cumulative_excess_s": 3.5}
+    assert result["startup"]["acc_to_first_speed_s"] == 24.7
+    assert result["startup"]["acc_to_first_speed_rpm_s"] == 29
+
+
 async def test_observed_shutdown_rows_and_late_journal(db_session, client, tmp_path):
     # Same shape as the short outbound trip. Static fields are carried into the
     # twelve shutdown rows, which only have a new adapter-voltage reading.
@@ -61,6 +80,8 @@ async def test_observed_shutdown_rows_and_late_journal(db_session, client, tmp_p
     before = (await client.get(URL)).json()
     assert before["unknown"] == before["total"]
     assert before["startup"]["acc_to_first_speed_rpm_s"] is None
+    assert before["startup"]["acc_to_first_speed_s"] is None
+    assert before["sampling"]["cumulative_excess_s"] == 0
     assert before["startup"]["drive_to_first_speed_rpm_s"] == 0
     assert before["total"]["rows"] == 70
     async with session_scope() as session:
@@ -210,6 +231,7 @@ async def test_gap_before_pair_and_restarted_recording_have_no_ignition_latency(
         )
     startup = (await client.get(URL)).json()["startup"]
     assert startup["acc_to_first_speed_rpm_s"] is None
+    assert startup["acc_to_first_speed_s"] is None
     assert startup["drive_to_first_speed_rpm_s"] == 10
     async with session_scope() as session:
         prior_drive = event(2, -10, "engine_detected", anchor=True)

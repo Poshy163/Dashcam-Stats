@@ -1046,6 +1046,42 @@ async def carplay_timing_samples(
     }
 
 
+@router.get("/unit-logs/temperature/advisory", summary="Latest parked-work temperature evidence")
+async def temperature_advisory(session: SessionDep) -> dict[str, object]:
+    """Bounded journal evidence. Never probe, wake, or control the camera."""
+    rows = (
+        await session.execute(
+            select(UnitLogEntry.occurred_at, UnitLogEntry.message)
+            .where(UnitLogEntry.tag == temperature_capture.TAG)
+            .order_by(UnitLogEntry.occurred_at.desc(), UnitLogEntry.id.desc())
+            .limit(4)
+        )
+    ).all()
+    if not rows:
+        return {"state": "missing", "observed_at": None, "soc_c": None}
+    at, message = rows[0]
+    sample = temperature_history.parse_observation(at, message)
+    age = (datetime.now(UTC) - at).total_seconds()
+    # A failed sensor read must supersede an older valid one. Transfer or import time
+    # cannot renew an old observation, even when this request itself just succeeded.
+    result = {"observed_at": at, "soc_c": None}
+    if not sample or sample.source != temperature_capture.SOURCE or sample.copied or age < 0:
+        return {**result, "state": "invalid"}
+    if age > temperature_history.GAP_THRESHOLD_S:
+        return {**result, "state": "stale"}
+    if sample.soc_c is None:
+        return {**result, "state": sample.quality}
+    return {
+        "state": "fresh",
+        "observed_at": at,
+        "soc_c": sample.soc_c,
+        "sustained_hot": temperature_history.sustained_hot(
+            [sample, *(temperature_history.parse_observation(*row) for row in rows[1:])]
+        ),
+        "expires_at": at + timedelta(seconds=temperature_history.GAP_THRESHOLD_S),
+    }
+
+
 @router.get("/unit-logs/temperature", summary="Temperature observations in retained device logs")
 async def unit_temperature_history(
     session: SessionDep, hours: int = Query(24)

@@ -131,6 +131,39 @@ def parse_observation(occurred_at: datetime, message: str) -> Observation | None
     )
 
 
+def sustained_hot(newest_first: list[Observation | None]) -> bool:
+    """At least a minute of consecutive hot journal samples ending at the fresh reading."""
+    previous = None
+    span_ms = 0
+    for sample in newest_first:
+        if (
+            sample is None
+            or sample.copied
+            or sample.source != "companion_temperature_v1"
+            or sample.soc_c is None
+            or sample.soc_c < 100
+            or sample.sequence is None
+            or sample.elapsed_ms is None
+        ):
+            break
+        if previous is not None:
+            step_ms = previous.elapsed_ms - sample.elapsed_ms
+            wall_ms = (previous.occurred_at - sample.occurred_at).total_seconds() * 1000
+            # The journal samples every 30 seconds. A duplicate, session boundary,
+            # skipped sequence or clock correction cannot establish continuous heat.
+            if (
+                sample.session_id != previous.session_id
+                or previous.sequence != sample.sequence + 1
+                or not 0 < step_ms <= 45_000
+                or not 0 < wall_ms <= 45_000
+                or abs(step_ms - wall_ms) > 2_000
+            ):
+                break
+            span_ms += step_ms
+        previous = sample
+    return span_ms >= 60_000
+
+
 def _unique(observations: list[Observation]) -> list[Observation]:
     primary: dict[str, list[Observation]] = defaultdict(list)
     copies: dict[str, list[Observation]] = defaultdict(list)

@@ -1,4 +1,4 @@
-# One read of Android's existing histories on a parked visit. No phone or logger controls.
+# Read Android's existing histories only when parked. No phone or logger controls.
 [ "$(settings get global acc_status 2>/dev/null)" = 0 ] || exit 0
 printf 'clock %s %s\n' "$(date +%s)" "$(getprop persist.sys.timezone)"
 wifi=$(getprop persist.zlink.carplay.mac | tr 'a-f' 'A-F')
@@ -74,4 +74,22 @@ case "$pid" in ''|*[!0-9]*) pid=0;; esac
         }
     }
     /^__read_ok__$/ {print "log_complete"}' | tail -n 257
+# Logcat rotates quickly. Keep the guard's own bounded, rotated event trail as well.
+# Only pass known action tags, check outcomes and timestamps through ADB.
+if [ ! -L "$root" ]; then
+    for file in "$root/events.previous.log" "$root/events.log"; do
+        [ -f "$file" ] && [ ! -L "$file" ] || continue
+        tail -c 65536 "$file" 2>/dev/null
+    done | awk 'length($1)==13 && $1~/^[0-9]+$/ {
+        stamp=substr($1,1,10) "." substr($1,11)
+        if (NF==3 && $2=="zlink_late_due" && length($3)==10 && $3~/^[0-9]+$/)
+            print "late_due", stamp, $3
+        if (NF!=2) next
+        if ($2=="zlink_phone_reconnect_requested") print "early_retry", stamp
+        if ($2=="zlink_phone_waiting_connect_requested") print "waiting_connect", stamp
+        if ($2=="zlink_phone_waiting_cycle_requested") print "waiting_cycle", stamp
+        if ($2~/^zlink_check_(early|plan|late|stalled)_(ready|requested|handshake|progress|lease|stalled|recent|activity|peer_busy|peer|projection|foreground|bluetooth|backup|ignition|decoder|identity|gate|phone|clock|unknown)$/)
+            print substr($2,7), stamp
+    }' | tail -n 128
+fi
 echo done

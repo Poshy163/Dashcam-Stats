@@ -15,7 +15,7 @@ import pytest
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import OperationalError
 
-from app.api.routes.system import unit_temperature_history
+from app.api.routes.system import temperature_advisory, unit_temperature_history
 from app.db.models import UnitLogEntry
 from app.db.session import get_engine
 from app.ingest import temperature_capture as capture
@@ -190,6 +190,63 @@ def test_chunk_hash_range_monotonicity_and_read_count_are_verified():
     raw, item = descriptor(rows)
     with pytest.raises(ValueError):
         capture.validate_chunk(raw, item)
+
+
+async def test_temperature_advisory_only_uses_latest_companion_observation(db_session):
+    assert (await temperature_advisory(db_session))["state"] == "missing"
+    now = datetime.now(UTC)
+
+    async def observe(index, age, value):
+        line = capture.parsed_line(reading(index, value=value))
+        db_session.add(
+            UnitLogEntry(
+                occurred_at=now - timedelta(seconds=age),
+                pid=0,
+                tid=0,
+                level="I",
+                tag=capture.TAG,
+                message=line.message,
+                line_hash=str(index),
+            )
+        )
+        await db_session.flush()
+        return await temperature_advisory(db_session)
+
+    old = await observe(1, 91, 106_300)
+    assert old["state"] == "stale" and old["soc_c"] is None
+    hot = await observe(2, 75, 101_000)
+    assert hot["state"] == "fresh" and hot["soc_c"] == 101
+    assert hot["expires_at"] == now + timedelta(seconds=15)
+    assert not hot["sustained_hot"]
+    assert not (await observe(3, 45, 102_000))["sustained_hot"]
+    assert (await observe(4, 15, 100_000))["sustained_hot"]
+    failed = await observe(5, 10, None)
+    assert failed["state"] == "unavailable" and failed["soc_c"] is None
+    future = await observe(6, -120, 80_000)
+    assert future["state"] == "invalid" and future["soc_c"] is None
+
+
+@pytest.mark.parametrize(
+    "middle",
+    [
+        {"sequence": 3},
+        {"session": "b" * 32},
+        {"elapsed": 30_000},
+        {"elapsed": 80_000},
+        {"value": 99_999},
+        {"value": None},
+        {"seconds": 0},
+        {"seconds": 50},
+    ],
+)
+def test_sustained_heat_requires_contiguous_observations(middle):
+    def sample(sequence, seconds, value=101_000, **kwargs):
+        line = capture.parsed_line(reading(sequence, value=value, **kwargs))
+        return temperature_history.parse_observation(AT + timedelta(seconds=seconds), line.message)
+
+    changed = sample(**{"sequence": 2, "seconds": 30, **middle})
+    assert not temperature_history.sustained_hot([sample(3, 60), changed, sample(1, 0)])
+    assert not temperature_history.sustained_hot([sample(3, 60), None, sample(1, 0)])
 
 
 async def test_changed_chunk_only_import_and_sqlite_deduplication(monkeypatch, db_session):

@@ -12,13 +12,13 @@ const directory = await mkdtemp(fileURLToPath(new URL('../node_modules/.movement
 after(() => rm(directory, { recursive: true, force: true }))
 await build({
   stdin: {
-    contents: `export { MovementManifestEvidence } from '@/components/MovementManifestCard'; export { MaintenanceWakeEvidence, MaintenanceWakeCard } from '@/components/MaintenanceWakeCard'; export { QueryClient, QueryClientProvider } from '@tanstack/react-query';`,
+    contents: `export { MovementManifestEvidence } from '@/components/MovementManifestCard'; export { MaintenanceWakeEvidence, MaintenanceWakeCard } from '@/components/MaintenanceWakeCard'; export { BackupTemperatureNotice } from '@/components/BackupTemperatureNotice'; export { QueryClient, QueryClientProvider } from '@tanstack/react-query';`,
     resolveDir: fileURLToPath(new URL('..', import.meta.url)), loader: 'tsx',
   },
   outfile: path.join(directory, 'evidence.mjs'), bundle: true, format: 'esm', platform: 'node', jsx: 'automatic',
   external: ['react', 'react/*'], alias: { '@': fileURLToPath(new URL('../src', import.meta.url)) },
 })
-const { MovementManifestEvidence, MaintenanceWakeEvidence, MaintenanceWakeCard, QueryClient, QueryClientProvider } = await import(pathToFileURL(path.join(directory, 'evidence.mjs')).href)
+const { MovementManifestEvidence, MaintenanceWakeEvidence, MaintenanceWakeCard, BackupTemperatureNotice, QueryClient, QueryClientProvider } = await import(pathToFileURL(path.join(directory, 'evidence.mjs')).href)
 const render = (component, props) => renderToStaticMarkup(React.createElement(component, props))
 const counts = { movingObserved: 7, sampledStationary: 19, accOffCandidate: 2, unknown: 3 }
 const report = {
@@ -137,9 +137,29 @@ test('cooling retries explain the wait without claiming quiet proof or an exclus
   assert.doesNotMatch(html, /2 clips .* excluded/)
 })
 
+test('heat advice uses the sample clock and never offers a power or transfer command', () => {
+  const now = Date.now()
+  const data = { state: 'fresh', socC: 100, observedAt: new Date(now - 30_000).toISOString(), expiresAt: new Date(now + 60_000).toISOString() }
+  const hot = render(BackupTemperatureNotice, { data })
+  assert.match(hot, /100\.0 °C · Hot/)
+  assert.doesNotMatch(hot, /Sustained heat/)
+  assert.match(render(BackupTemperatureNotice, { data: { ...data, sustainedHot: true } }), /Sustained heat/)
+  assert.doesNotMatch(render(BackupTemperatureNotice, { data: { ...data, state: 'stale', sustainedHot: true } }), /Sustained heat/)
+  assert.match(hot, /backup and radio recovery finish/)
+  assert.doesNotMatch(hot, /button/)
+  assert.match(render(BackupTemperatureNotice, { data, maintenance: true }), /Avoid extending parked recording/)
+  assert.match(render(BackupTemperatureNotice, { data: { ...data, socC: 95 } }), /Elevated/)
+  assert.doesNotMatch(render(BackupTemperatureNotice, { data: { ...data, socC: 94 } }), /Elevated|Hot/)
+  for (const props of [{ data, error: true }, { data: { ...data, state: 'missing' } },
+    { data: { ...data, expiresAt: new Date(now - 1).toISOString() } }, { data: { ...data, state: 'unavailable' } }]) {
+    assert.doesNotMatch(render(BackupTemperatureNotice, props), /°C|Hot|Elevated/)
+  }
+})
+
 test('an awake flag alone never renders as a verified maintenance lease', () => {
   const active = { active: true, verified: true, state: 'active', remainingS: 300, evidenceValidForS: 12 }
   assert.match(render(MaintenanceWakeEvidence, { data: active }), /Verified wake hold/)
+  assert.match(render(MaintenanceWakeEvidence, { data: { ...active, countdownCancelled: true } }), /Parked recording can keep heating/)
   for (const props of [
     { data: { ...active, verified: false } },
     { data: { ...active, remainingS: 0 } },

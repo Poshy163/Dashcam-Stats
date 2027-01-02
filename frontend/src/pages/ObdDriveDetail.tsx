@@ -910,11 +910,10 @@ export default function ObdDriveDetail() {
             <dd className="mt-0.5 tabular">{drive.connectionLossCount.toLocaleString()}</dd>
           </div>
           <div>
-            <dt className="text-xs text-content-faint">Transport gaps within this recording</dt>
+            <dt className="text-xs text-content-faint">Transport gap excess</dt>
             <dd className="mt-0.5 tabular">
-              {formatDuration(
-                drive.gapAnalysis?.transport.totalGapDurationS ?? drive.missingDataDurationS,
-              )}
+              {drive.gapAnalysis?.transport.totalGapDurationS != null
+                ? `${drive.gapAnalysis.transport.totalGapDurationS.toFixed(1)} s` : 'Unknown'}
             </dd>
           </div>
           <div>
@@ -1044,11 +1043,7 @@ export default function ObdDriveDetail() {
       <ObdRecordingGaps drive={drive} />
       <ObdCarPlayOutcome driveId={drive.driveId} />
       <ObdCameraGps driveId={drive.driveId} />
-      <ObdIgnitionCoverage driveId={drive.driveId} />
-      {drive.producerMissingDataDurationS != null && <p className="text-xs text-content-muted">
-        Camera-reported missing time: {formatDuration(drive.producerMissingDataDurationS)}.
-        {' '}This uses the camera&apos;s own definition and can differ from the server&apos;s within-recording gap threshold.
-      </p>}
+      <ObdIgnitionCoverage drive={drive} />
       {battery && <BatteryCard battery={battery} />}
 
       {drive.gapAnalysis && (

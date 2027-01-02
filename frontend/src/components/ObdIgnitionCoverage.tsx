@@ -1,7 +1,7 @@
 import { useQuery } from '@tanstack/react-query'
 
 import { ErrorState } from '@/components/ui'
-import { api, type OBDIgnitionCoverage } from '@/lib/api'
+import { api, type OBDDriveSummary, type OBDIgnitionCoverage } from '@/lib/api'
 import { formatDateTimeMillis } from '@/lib/format'
 
 const phases = [
@@ -26,6 +26,7 @@ function StartupTiming({ startup }: { startup: OBDIgnitionCoverage['startup'] })
           : 'Ignition timing unavailable for this recording.'}
       </p>
       <dl className="mt-2 flex flex-wrap gap-x-5 gap-y-1 text-xs tabular text-content-muted">
+        {startup.accToFirstSpeedS != null && <div><dt>Ignition to first valid speed</dt><dd>{startup.accToFirstSpeedS.toFixed(1)} s</dd></div>}
         {startup.observedAccOnAt && <div><dt>Observed ignition on</dt><dd>{formatDateTimeMillis(startup.observedAccOnAt)}</dd></div>}
         {milestones.map(([label, seconds]) => seconds != null && (
           <div key={label}><dt>{label}</dt><dd>+{seconds.toFixed(1)} s</dd></div>
@@ -39,7 +40,33 @@ function StartupTiming({ startup }: { startup: OBDIgnitionCoverage['startup'] })
   )
 }
 
-export function ObdIgnitionCoverage({ driveId }: { driveId: string }) {
+export function SamplingEvidence({ drive, sampling }: {
+  drive: Pick<OBDDriveSummary, 'gapAnalysis' | 'producerMissingDataDurationS'>
+  sampling?: OBDIgnitionCoverage['sampling']
+}) {
+  const transport = drive.gapAnalysis?.transport
+  const producer = drive.producerMissingDataDurationS
+  return (
+    <div className="mb-4 border-b border-border pb-4">
+      <h2 className="section-title">Sampling delays</h2>
+      <dl className="mt-2 flex flex-wrap gap-x-5 gap-y-1 text-sm tabular">
+        <div><dt>Longest row interval</dt><dd>{transport?.maximumCadenceS != null ? `${transport.maximumCadenceS.toFixed(1)} s` : 'Unknown'}</dd></div>
+        <div><dt>Transport gap excess</dt><dd>{transport?.totalGapDurationS != null ? `${transport.totalGapDurationS.toFixed(1)} s` : 'Unknown'}</dd></div>
+        <div><dt>Cumulative sampling delay</dt><dd>{sampling?.cumulativeExcessS != null ? `${sampling.cumulativeExcessS.toFixed(1)} s` : 'Unknown'}</dd></div>
+        {producer != null && <div><dt>Camera estimate</dt><dd>{producer.toFixed(1)} s</dd></div>}
+      </dl>
+      <p className="mt-2 text-xs text-content-muted">
+        {sampling && <>Cumulative delay adds every interval’s excess over {sampling.nominalCycleS} s, including small delays followed by a shorter interval. </>}
+        {transport && <>Only intervals longer than {transport.gapThresholdS} s count toward transport gap excess. </>}
+        {producer != null && <>The camera estimate depends on the logger version. </>}
+        These totals can overlap. They do not establish continuous time offline.
+      </p>
+    </div>
+  )
+}
+
+export function ObdIgnitionCoverage({ drive }: { drive: OBDDriveSummary }) {
+  const driveId = drive.driveId
   const query = useQuery({
     queryKey: ['obd-ignition-coverage', driveId],
     queryFn: () => api.obd.ignitionCoverage(driveId),
@@ -48,6 +75,7 @@ export function ObdIgnitionCoverage({ driveId }: { driveId: string }) {
   const coverage = query.data
   return (
     <section className="card overflow-x-auto p-4">
+      <SamplingEvidence drive={drive} sampling={coverage?.sampling} />
       {coverage?.startup && <StartupTiming startup={coverage.startup} />}
       <h2 className="section-title">Speed and RPM coverage</h2>
       <p className="mt-1 text-xs text-content-muted">

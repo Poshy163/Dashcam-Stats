@@ -50,3 +50,28 @@ test('an ambiguous ignition has no attributed timeline', () => {
   assert.match(html, /could not link this recording to one ignition start/)
   assert.doesNotMatch(html, /Hotspot active/)
 })
+
+test('a plan and veto reasons are distinct from requests and handoff', () => {
+  const html = render({
+    status: 'saved_phone_joined',
+    recoveryChecks: [
+      { ...mark, stage: 'early', reason: 'handshake', afterIgnitionS: 34.6 },
+      { ...mark, stage: 'plan', reason: 'ready', afterIgnitionS: 69.8 },
+      { ...mark, stage: 'stalled', reason: 'stalled', afterIgnitionS: 92.2 },
+    ],
+    retryDue: { ...mark, afterIgnitionS: 102, outsideWindow: true },
+  })
+  assert.match(html, /No qualifying handshake/)
+  assert.match(html, /No confirmed stall/)
+  assert.match(html, /\+102 s \(outside the observed drive\)/)
+  assert.match(html, /No recorded request/)
+  assert.match(html, /CarPlay handoff<\/dt><dd>Unobserved/)
+  assert.doesNotMatch(html, /video confirmed/)
+})
+
+test('shutdown and cross-ignition decoder summaries have different explanations', () => {
+  const html = render({ videoSession: { ...mark, releaseScope: 'shutdown', releaseAfterStopS: 31.462 } })
+  assert.match(html, /31.5 s after ignition off/)
+  const cross = render({ videoSession: { ...mark, releaseScope: 'cross_ignition' } })
+  assert.match(cross, /output cannot be assigned to one drive/)
+})

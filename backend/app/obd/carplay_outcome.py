@@ -12,7 +12,9 @@ from app.db.models import OBDDrive, OBDLoggerEvent
 _ACTIONS = {"early_retry", "waiting_connect", "waiting_cycle"}
 
 
-async def _window(session: AsyncSession, drive: OBDDrive) -> tuple[str, datetime, datetime] | None:
+async def _window(
+    session: AsyncSession, drive: OBDDrive
+) -> tuple[str, datetime, datetime, int | None] | None:
     event = OBDLoggerEvent
     anchor = or_(
         event.kind == "obd.poll_health",
@@ -66,6 +68,7 @@ async def _window(session: AsyncSession, drive: OBDDrive) -> tuple[str, datetime
     )
     ignition = previous = None
     stop = drive.finished_at
+    off_sequence = None
     try:
         async for row in events:
             at = row.occurred_at
@@ -82,6 +85,7 @@ async def _window(session: AsyncSession, drive: OBDDrive) -> tuple[str, datetime
                 if row.reason_code == "acc_off":
                     if at >= drive.started_at:
                         stop = at
+                        off_sequence = row.sequence
                         break
                     ignition = None
                 elif row.reason_code == "acc_on" and ignition is None and at <= drive.started_at:
@@ -105,6 +109,7 @@ async def _window(session: AsyncSession, drive: OBDDrive) -> tuple[str, datetime
         if later_session <= drive.started_at:
             return None
         stop = later_session
+        off_sequence = None
     # A second recording beginning within this interval can represent a restart or
     # interrupted export. Never reuse an earlier recording's startup milestones.
     prior_drive = await session.scalar(
@@ -117,7 +122,7 @@ async def _window(session: AsyncSession, drive: OBDDrive) -> tuple[str, datetime
         )
         .limit(1)
     )
-    return None if prior_drive else (source, ignition, stop)
+    return None if prior_drive else (source, ignition, stop, off_sequence)
 
 
 async def drive_carplay_outcome(session: AsyncSession, drive: OBDDrive) -> dict[str, Any]:
@@ -128,13 +133,16 @@ async def drive_carplay_outcome(session: AsyncSession, drive: OBDDrive) -> dict[
         "hotspot": None,
         "saved_phone_lease": None,
         "phone_handshake": None,
+        "phone_handoff": None,
         "video_session": None,
         "helper": None,
+        "recovery_checks": [],
+        "retry_due": None,
     }
     window = await _window(session, drive)
     if window is None:
         return result
-    source, ignition, stop = window
+    source, ignition, stop, off_sequence = window
     result.update(ignition_at=ignition, observed_until=stop)
     observations = list(
         (
@@ -160,13 +168,19 @@ async def drive_carplay_outcome(session: AsyncSession, drive: OBDDrive) -> dict[
     late_requests = [
         at for at, kind, _ in observations if kind in {"waiting_connect", "waiting_cycle"}
     ]
-    # Android may publish a decoder a few seconds into shutdown. A lifetime spanning
-    # another ignition, or much beyond the observed window, has an ambiguous frame count.
-    output_limit = stop + timedelta(seconds=30)
-    if any(
-        duration is not None and at + timedelta(milliseconds=duration) > stop
-        for at, _, duration in observations
-    ):
+    # A release may lag ACC-off by 31–38 s. Only extend a known ACC-off boundary.
+    # Search the full lifetime for intervening wakes even beyond the grace period.
+    output_limit = stop + timedelta(seconds=45 if off_sequence is not None else 0)
+    last_release = max(
+        (
+            at + timedelta(milliseconds=duration)
+            for at, kind, duration in observations
+            if kind in {"decoder", "video_output"} and duration is not None
+        ),
+        default=stop,
+    )
+    next_wake = None
+    if last_release > stop:
         next_wake = await session.scalar(
             select(OBDLoggerEvent.occurred_at)
             .where(
@@ -174,13 +188,35 @@ async def drive_carplay_outcome(session: AsyncSession, drive: OBDDrive) -> dict[
                 OBDLoggerEvent.kind == "app.service",
                 OBDLoggerEvent.outcome == "observed",
                 OBDLoggerEvent.reason_code == "acc_on",
-                OBDLoggerEvent.occurred_at.between(stop, output_limit),
+                OBDLoggerEvent.occurred_at.between(stop, last_release),
             )
             .order_by(OBDLoggerEvent.occurred_at)
             .limit(1)
         )
-        if next_wake:
-            output_limit = next_wake - timedelta(microseconds=1)
+        if off_sequence is not None:
+            tail = await session.execute(
+                select(OBDLoggerEvent.sequence, OBDLoggerEvent.occurred_at)
+                .where(
+                    OBDLoggerEvent.source_id_hash == source,
+                    OBDLoggerEvent.occurred_at > stop,
+                    OBDLoggerEvent.occurred_at <= min(output_limit, last_release),
+                )
+                .order_by(OBDLoggerEvent.occurred_at, OBDLoggerEvent.sequence)
+            )
+            previous_at = stop
+            for expected, row in enumerate(tail, off_sequence + 1):
+                if row.sequence != expected:
+                    output_limit = previous_at
+                    break
+                previous_at = row.occurred_at
+
+    def release_scope(release: datetime) -> str:
+        if next_wake is not None and release >= next_wake:
+            return "cross_ignition"
+        if release > output_limit:
+            return "outside_window"
+        return "shutdown" if release > stop else "during_drive"
+
     for at, kind, duration in sorted(observations, key=lambda row: row[0]):
         if kind in names and result[names[kind]] is None:
             result[names[kind]] = milestone(at)
@@ -188,10 +224,23 @@ async def drive_carplay_outcome(session: AsyncSession, drive: OBDDrive) -> dict[
             result["hotspot"] = milestone(at)
         if kind == "iap":
             handshakes.append(at)
+        elif kind == "phone_handoff" and result["phone_handoff"] is None:
+            if handshakes and at - handshakes[-1] <= timedelta(seconds=15):
+                result["phone_handoff"] = milestone(at)
+        elif kind.startswith("check_") and len(result["recovery_checks"]) < 16:
+            _, stage, reason = kind.split("_", 2)
+            result["recovery_checks"].append({**milestone(at), "stage": stage, "reason": reason})
+        elif kind == "late_due" and duration is not None:
+            due = at + timedelta(milliseconds=duration)
+            if ignition <= due <= ignition + timedelta(seconds=200):
+                result["retry_due"] = {**milestone(due), "outside_window": due >= stop}
         elif kind in _ACTIONS and result["helper"] is None:
             result["helper"] = {**milestone(at), "action": kind}
         elif kind in {"decoder", "video_output"} and duration is not None:
-            if at + timedelta(milliseconds=duration) > output_limit:
+            if release_scope(at + timedelta(milliseconds=duration)) in {
+                "cross_ignition",
+                "outside_window",
+            }:
                 kind = "decoder"
             video.append((at, kind, duration))
     # A codec may release as ACC switches off. Its stored time is the start calculated
@@ -203,11 +252,11 @@ async def drive_carplay_outcome(session: AsyncSession, drive: OBDDrive) -> dict[
             at, kind, _ = row
             nearby_iap = [peer for peer in handshakes if -1 <= (at - peer).total_seconds() <= 12]
             new_lease = any(-1 <= (at - lease).total_seconds() <= 90 for lease in leases)
-            # A late helper can only act after the lease is 90 seconds old. Accept the
+            # The waiting helper can act once the lease is 60 seconds old. Accept the
             # existing lease if the saved phone then handshakes, with no other Apple peer
             # between that grant and decoder startup. The request is not proof of recovery.
             late_chain = any(
-                90 <= (request - lease).total_seconds() <= 200
+                60 <= (request - lease).total_seconds() <= 200
                 and any(request <= peer <= request + timedelta(seconds=30) for peer in nearby_iap)
                 and not any(lease <= other <= at + timedelta(seconds=3) for other in other_phones)
                 for request in late_requests
@@ -222,10 +271,13 @@ async def drive_carplay_outcome(session: AsyncSession, drive: OBDDrive) -> dict[
             return (int(kind != "video_output"), not apple, at)
 
         at, kind, duration = min(video, key=rank)
+        release = at + timedelta(milliseconds=duration)
         result["video_session"] = {
             **milestone(at),
             "output_confirmed": kind == "video_output",
             "duration_s": duration / 1000,
+            "release_scope": release_scope(release),
+            "release_after_stop_s": round((release - stop).total_seconds(), 3),
         }
         if kind == "video_output":
             result["status"] = "zlink_video" if rank((at, kind, duration))[1] else "carplay_video"

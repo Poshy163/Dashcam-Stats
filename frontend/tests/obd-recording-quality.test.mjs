@@ -11,13 +11,13 @@ const directory = await mkdtemp(fileURLToPath(new URL('../node_modules/.obd-reco
 after(() => rm(directory, { recursive: true, force: true }))
 await build({
   stdin: {
-    contents: `export { ObdRecordingGaps } from '@/components/ObdRecordingGaps'; export { ObdPollTiming } from '@/components/ObdPollTiming';`,
+    contents: `export { ObdRecordingGaps } from '@/components/ObdRecordingGaps'; export { ObdPollTiming } from '@/components/ObdPollTiming'; export { SamplingEvidence } from '@/components/ObdIgnitionCoverage';`,
     resolveDir: fileURLToPath(new URL('..', import.meta.url)), loader: 'tsx',
   },
   outfile: path.join(directory, 'quality.mjs'), bundle: true, format: 'esm', platform: 'node', jsx: 'automatic',
   external: ['react', 'react/*'], alias: { '@': fileURLToPath(new URL('../src', import.meta.url)) },
 })
-const { ObdRecordingGaps, ObdPollTiming } = await import(pathToFileURL(path.join(directory, 'quality.mjs')).href)
+const { ObdRecordingGaps, ObdPollTiming, SamplingEvidence } = await import(pathToFileURL(path.join(directory, 'quality.mjs')).href)
 const render = (component, props) => renderToStaticMarkup(React.createElement(component, props))
 const gap = overrides => ({
   previousDriveId: 'previous-drive', nextDriveId: 'next-drive',
@@ -25,6 +25,20 @@ const gap = overrides => ({
   observationIntervalS: 35.068787, nominalIntervalS: 5, unobservedExcessS: 30.068787,
   classification: 'likely_reconnect', interruptionReason: 'command_timeout',
   movingBefore: true, movingAfter: true, timestampBasis: 'row_observation', ...overrides,
+})
+
+test('cumulative delay, longest interval and transport excess are distinct even with a legacy producer total', () => {
+  const drive = { producerMissingDataDurationS: 43 }
+  const sampling = { nominalCycleS: 5, cumulativeExcessS: 43.2 }
+  const transport = { maximumCadenceS: 7.8, totalGapDurationS: 2.8, gapThresholdS: 7.5 }
+  const html = render(SamplingEvidence, { drive: { ...drive, gapAnalysis: { transport } }, sampling })
+  assert.match(html, /Longest row interval<\/dt><dd>7\.8 s/)
+  assert.match(html, /Transport gap excess<\/dt><dd>2\.8 s/)
+  assert.match(html, /Cumulative sampling delay<\/dt><dd>43\.2 s/)
+  assert.match(html, /Only intervals longer than 7\.5 s/)
+  const legacy = render(SamplingEvidence, { drive })
+  assert.match(legacy, /Transport gap excess<\/dt><dd>Unknown/)
+  assert.match(legacy, /Camera estimate<\/dt><dd>43\.0 s/)
 })
 
 test('a reconnect interval remains visible even with zero gaps inside the segment', () => {
